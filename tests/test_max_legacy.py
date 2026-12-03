@@ -26,6 +26,7 @@ from source.import_max import (  # noqa: E402
     Mesh3d,
     apply_edit_mesh,
     apply_unwrap,
+    create_mesh,
     create_shape,
     delete_sequence,
     draw_shape,
@@ -195,6 +196,28 @@ class MeshRobustnessTests(unittest.TestCase):
         entry.append_kids(16)
 
         self.assertEqual(entry.kids, [])
+
+    def test_creates_marker_helper_as_empty(self):
+        marker = Node(0x001E, guid=import_max.MARKER)
+        node = Node(0x0001, guid=0x0001)
+        sentinel = object()
+
+        with (
+            patch.object(import_max, "get_guid", side_effect=lambda chunk: chunk.guid),
+            patch.object(import_max, "create_dummy_object", return_value=sentinel) as dummy,
+        ):
+            created, uid = create_mesh(
+                object(),
+                ("legacy.max", {"EMPTY"}, True, object()),
+                node,
+                marker,
+                None,
+                object(),
+            )
+
+        self.assertEqual(created, [sentinel])
+        self.assertEqual(uid, import_max.MARKER)
+        dummy.assert_called_once()
 
 
 def unwrap_modifier(vertices, faces):

@@ -110,6 +110,8 @@ VTWO_MTL = 0x11731B4B6066686A  # VRay2SidedMtl
 SHEL_MTL = 0x0000000046EE536A  # Shellac
 BOOLEAN = 0x1BBAC5F7BC209AF  # Boolean
 DUMMY = 0x0000000000876234  # Dummy
+MARKER = 0x06AAFA23024C2C25  # Marker helper
+POINT_HELPER = 0x0000000000002013  # Point helper
 PLANE = 0x77566F65081F1DFC  # Plane
 CONE = 0x00000000A86C23DD  # Cone
 
@@ -3048,7 +3050,7 @@ def create_mesh(context, settings, node, msh, mat, mtx):
             created = create_plane(context, settings, node, msh, mat, mtx)
         elif (uid in {0x2032, 0x2033}):
             created = create_shell(context, settings, node, msh, mat, mtx)
-        elif (uid == DUMMY and 'EMPTY' in settings[1]):
+        elif (uid in {DUMMY, MARKER, POINT_HELPER} and 'EMPTY' in settings[1]):
             created = [create_dummy_object(context, node, uid)]
         elif (uid == BIPED_OBJ and 'ARMATURE' in settings[1]):
             created = [create_dummy_object(context, node, uid)]
