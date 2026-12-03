@@ -15,8 +15,11 @@ texture discovery, and researcher-facing format documentation.
   scene variants.
 - Editable Mesh, Editable Poly, PolyMeshObject, Boolean, and Shell geometry.
 - Box, sphere, cylinder, torus, cone, and plane primitives.
-- Object names, hierarchy, pivots, object offsets, UV maps, and per-face
-  material IDs.
+- Object names, hierarchy, pivots, object offsets, and per-face material IDs.
+- Every stored map channel under its MAX channel number: channel 1 as
+  `UVMap`, channel *n* as `UVMap_n` (W in `UVMap_n_W`), vertex color and
+  illumination as `Color` and `Illumination` color attributes, and vertex
+  alpha as `max_vertex_alpha`.
 - UVW Map modifiers applied directly to the base object, with planar, box,
   and cylindrical projections, gizmo transforms, tiling, and flips.
 - Unwrap UVW and UnwrapUVW+ texture coordinates when the Unwrap's faces still

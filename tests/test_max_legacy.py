@@ -26,9 +26,11 @@ from source.import_max import (  # noqa: E402
     Mesh3d,
     apply_edit_mesh,
     apply_unwrap,
+    channel_one_layer,
     create_mesh,
     create_shape,
     delete_sequence,
+    draw_maps,
     draw_shape,
     face_sources,
     get_context_matrix,
@@ -36,6 +38,8 @@ from source.import_max import (  # noqa: E402
     get_unwrap_uvs,
     get_legacy_standard_material,
     get_paramblock_values,
+    read_mesh_map_channels,
+    read_poly_map_channels,
     remap_material_indices,
     sanitize_faces,
 )
@@ -157,13 +161,18 @@ class MeshRobustnessTests(unittest.TestCase):
         )
         mesh.mats = np.arange(5, dtype=np.int32)
         mesh.smoothing = np.arange(10, 15, dtype=np.uint32)
-        mesh.uvids = [np.arange(15).reshape(5, 3)]
+        mesh.maps = {
+            1: (np.zeros(45, dtype=np.float32), np.arange(15).reshape(5, 3)),
+            0: (np.zeros(3, dtype=np.float32), np.zeros((2, 3), dtype=np.uint32)),
+        }
 
         self.assertEqual(sanitize_faces(mesh), 2)
         np.testing.assert_array_equal(mesh.faces, ((0, 1, 2), (2, 1, 0), (1, 2, 3)))
         np.testing.assert_array_equal(mesh.mats, (0, 1, 4))
         np.testing.assert_array_equal(mesh.smoothing, (10, 11, 14))
-        np.testing.assert_array_equal(mesh.uvids[0], ((0, 1, 2), (3, 4, 5), (12, 13, 14)))
+        np.testing.assert_array_equal(mesh.maps[1][1], ((0, 1, 2), (3, 4, 5), (12, 13, 14)))
+        # A channel whose face list never matched is left for draw_maps to reject.
+        self.assertEqual(len(mesh.maps[0][1]), 2)
 
         shape = draw_shape("double sided", mesh, mesh.faces)
         shape.update(calc_edges=True)
@@ -333,9 +342,9 @@ class EditMeshTests(unittest.TestCase):
         ).ravel()
         mesh.faces = np.asarray(((0, 1, 2), (2, 3, 0), (4, 5, 6), (6, 7, 4)), dtype=np.uint32)
         mesh.smoothing = np.asarray((1, 1, 2, 2), dtype=np.uint32)
-        mesh.maps = [0]
-        mesh.cords = [np.asarray([(i / 10, i / 20, 0) for i in range(8)], dtype=np.float32).ravel()]
-        mesh.uvids = [mesh.faces.copy()]
+        coords = np.asarray([(i / 10, i / 20, 0) for i in range(8)], dtype=np.float32).ravel()
+        colors = np.asarray([(i / 8, 0.5, 2.0) for i in range(8)], dtype=np.float32).ravel()
+        mesh.maps = {1: (coords, mesh.faces.copy()), 0: (colors, mesh.faces.copy())}
         node = SimpleNamespace(get_first=lambda chunk_type: None)
         settings = ("scene.max", {"UV"}, False, None)
         return create_shape(bpy.context, settings, node, mesh, None)[-1]
@@ -388,6 +397,11 @@ class EditMeshTests(unittest.TestCase):
         self.assertEqual(tuple(mesh.vertices[0].co), (5.0, 0.0, 0.0))
         uv = np.empty(len(mesh.loops) * 2); mesh.uv_layers[0].data.foreach_get("uv", uv)
         np.testing.assert_allclose(uv.reshape(-1, 2)[0], (0.4, 0.2), atol=1e-6)
+        # Vertex color (channel 0) follows the same corners, saved values intact.
+        self.assertEqual(mesh.color_attributes.active_color.name, "Color")
+        color = np.empty(len(mesh.loops) * 4, dtype=np.float32)
+        mesh.color_attributes["Color"].data.foreach_get("color", color)
+        np.testing.assert_allclose(color.reshape(-1, 4)[0], (0.5, 0.5, 2.0, 1.0), atol=1e-6)
         groups = np.empty(2, dtype=np.int32)
         mesh.attributes["max_smoothing_group"].data.foreach_get("value", groups)
         np.testing.assert_array_equal(groups, (4, 4))
@@ -401,6 +415,124 @@ class EditMeshTests(unittest.TestCase):
         app = edit_mesh_app(8, 4)
         app.children[0].children[1].children.append(Node(0x2771, data=bytes(12)))
         self.assertIsNone(get_edit_mesh(app, 8, 4))
+
+
+def points(*xyz):
+    return struct.pack("<I", len(xyz)) + b"".join(struct.pack("<3f", *p) for p in xyz)
+
+
+def tri_faces(*faces, header=True):
+    body = b"".join(struct.pack("<3I", *face) for face in faces)
+    return (struct.pack("<I", len(faces)) + body) if header else body
+
+
+def u32(value):
+    return struct.pack("<i", value)
+
+
+class MapChannelTests(unittest.TestCase):
+    TRI = ((0, 1, 2),)
+    UV = ((0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0))
+
+    def tearDown(self):
+        for mesh in list(bpy.data.meshes):
+            bpy.data.meshes.remove(mesh)
+
+    def test_max3_legacy_channel_ignores_0924(self):
+        geometry = Node(0x08FE, [
+            Node(0x0916, data=points(*self.UV)),
+            Node(0x0918, data=tri_faces(*self.TRI, header=False)),
+            Node(0x0924, data=u32(1065353216)),
+        ])
+        maps = read_mesh_map_channels(geometry, 1)
+        self.assertEqual(sorted(maps), [1])
+        np.testing.assert_array_equal(maps[1][1], self.TRI)
+
+    def test_max5_legacy_color_and_unnumbered_group(self):
+        geometry = Node(0x08FE, [
+            Node(0x0916, data=points(*self.UV)),
+            Node(0x0918, data=tri_faces(*self.TRI, header=False)),
+            Node(0x0938, data=points((1, 0, 0), (0, 1, 0), (0, 0, 1))),
+            Node(0x0942, data=tri_faces(*self.TRI, header=False)),
+            Node(0x0924, data=u32(-65536)),
+            Node(0x0956, data=u32(4)),
+            Node(0x0958, data=u32(1)),
+            Node(0x2398, data=u32(1)),
+            Node(0x2394, data=points(*self.UV)),
+            Node(0x2396, data=tri_faces(*self.TRI)),
+        ])
+        self.assertEqual(sorted(read_mesh_map_channels(geometry, 1)), [0, 1, 3])
+
+    def test_numbered_groups(self):
+        children = [Node(0x0956, data=u32(3))]
+        for channel in (0, 1, 2):
+            children += [
+                Node(0x0959, data=u32(channel)),
+                Node(0x2398, data=u32(1)),
+                Node(0x2394, data=points(*self.UV)),
+                Node(0x2396, data=tri_faces(*self.TRI)),
+            ]
+        maps = read_mesh_map_channels(Node(0x08FE, children), 1)
+        self.assertEqual(sorted(maps), [0, 1, 2])
+
+    def test_poly_channels(self):
+        polygon = struct.pack("<4I", 3, 0, 1, 2)
+        geometry = Node(0x08FE, [
+            Node(0x0124, data=u32(-2)),
+            Node(0x0128, data=points((0.5, 0.5, 0.5), (1, 1, 1), (0, 0, 0))),
+            Node(0x012B, data=polygon),
+            Node(0x0124, data=u32(1)),
+            Node(0x0128, data=points(*self.UV)),
+            Node(0x012B, data=polygon),
+            Node(0x0124, data=u32(2)),  # incomplete: no faces
+            Node(0x0128, data=points(*self.UV)),
+        ])
+        self.assertEqual(sorted(read_poly_map_channels(geometry)), [-2, 1])
+
+    def _triangle(self, maps):
+        mesh = Mesh3d()
+        mesh.verts = np.asarray(self.UV, dtype=np.float32).ravel()
+        mesh.faces = np.asarray(self.TRI, dtype=np.uint32)
+        shape = draw_shape("maps", mesh, mesh.faces)
+        draw_maps(shape, maps, "maps")
+        return shape
+
+    def test_draws_each_channel_kind(self):
+        faces = np.asarray(self.TRI, dtype=np.uint32)
+        uvw = np.asarray(((0, 0, 0), (1, 0, 0.5), (0, 1, 0)), dtype=np.float32).ravel()
+        shape = self._triangle({
+            3: (uvw, faces),
+            -1: (np.full(9, 0.25, dtype=np.float32), faces),
+            0: (np.asarray(((1, 0, 0), (0, 1, 0), (0, 0, 1)), dtype=np.float32).ravel(), faces),
+            -2: (np.asarray(((0.5,) * 3, (1.75,) * 3, (0,) * 3), dtype=np.float32).ravel(), faces),
+            1: (uvw, faces),
+            -5: (uvw, faces),
+            2: (uvw, np.zeros((2, 3), dtype=np.uint32)),  # wrong face count
+        })
+        self.assertEqual([layer.name for layer in shape.uv_layers], ["UVMap", "UVMap_3"])
+        self.assertIn("UVMap_W", shape.attributes)
+        self.assertIn("UVMap_3_W", shape.attributes)
+        self.assertNotIn("UVMap_2", shape.attributes)
+        color = [tuple(item.color) for item in shape.color_attributes["Color"].data]
+        self.assertEqual(color, [(1, 0, 0, 0.5), (0, 1, 0, 1.75), (0, 0, 1, 0)])
+        self.assertEqual(shape.color_attributes.active_color.name, "Color")
+        self.assertEqual(tuple(shape.color_attributes["Illumination"].data[0].color), (0.25, 0.25, 0.25, 1))
+        self.assertEqual([item.value for item in shape.attributes["max_vertex_alpha"].data], [0.5, 1.75, 0])
+
+    def test_channels_past_uv_limit_become_vector_attributes(self):
+        faces = np.asarray(self.TRI, dtype=np.uint32)
+        uvw = np.asarray(self.UV, dtype=np.float32).ravel()
+        shape = self._triangle({channel: (uvw, faces) for channel in range(1, 11)})
+        self.assertEqual(len(shape.uv_layers), 8)
+        self.assertEqual(shape.attributes["UVMap_10"].data_type, 'FLOAT_VECTOR')
+
+    def test_channel_one_layer_is_found_by_name(self):
+        faces = np.asarray(self.TRI, dtype=np.uint32)
+        shape = self._triangle({2: (np.asarray(self.UV, dtype=np.float32).ravel(), faces)})
+        layer = channel_one_layer(shape)
+        self.assertEqual(layer.name, "UVMap")
+        self.assertEqual(len(shape.uv_layers), 2)
+        self.assertEqual(shape.uv_layers.active.name, "UVMap")
 
 
 class UVWMapTests(unittest.TestCase):

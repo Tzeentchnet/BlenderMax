@@ -87,16 +87,47 @@ low flag bits are not yet documented.
 
 ### Mapping channels
 
-Two families have been observed:
+**Corroborated** across 14,232 Editable Meshes from the Max 3-era and Max
+5-2013 corpora (chunk order per mesh), with the channel-group layout matching
+Ryzom Core's corpus-derived `geom_buffers.cpp`:
 
-| Purpose | One variant | Other variants |
-|---|---:|---:|
-| Mapping-channel declaration | `0x0924` | `0x0959` |
-| Mapping coordinates | `0x0916` | `0x2394` |
-| Per-face mapping indices | `0x0918` | `0x2396` |
+| Chunk | Meaning |
+|---:|---|
+| `0x0916` / `0x0918` | Channel 1: texture vertices / per-face indices |
+| `0x0938` / `0x0942` | Channel 0 (vertex color): color vertices / per-face indices |
+| `0x0956` | `uint32` number of map channels |
+| `0x0958` | `uint32`; always `0x0956 - 3` when observed; meaning **Unknown** |
+| `0x0959` | `uint32` channel number; opens a channel group |
+| `0x2398` | `uint32` support flag, always 1; opens a group when `0x0959` is absent |
+| `0x2394` / `0x2396` | Group vertices / per-face indices |
 
 Coordinate payloads use the same count-plus-`float32[3]` form as positions.
-Mapping-index data is read as `uint32` triples after its leading value.
+`0x0918` and `0x0942` may omit the leading face count and hold exactly three
+`uint32` indices per face; `0x2396` always carries the count.
+
+Observed layouts:
+
+- **3ds Max 3:** only `0x0916`/`0x0918`.
+- **3ds Max 5-7:** legacy channels 1 and 0, then `0x0956`, `0x0958` and one
+  unnumbered group. In all 74 such meshes the group is channel `0x0956 - 1`,
+  so unnumbered groups are numbered to end at that channel. A file with
+  several unnumbered groups has not been observed.
+- **Later releases:** `0x0956`, then one `0x0959`-numbered group per channel,
+  channels 0 and 1 included, and no legacy chunks.
+
+`0x0924` follows the channel-1 chunks in every layout but its value is not a
+channel number (observed values include the bit pattern of `1.0f`).
+
+Editable Poly stores each channel as `0x0124` (`int32` channel number),
+`0x0128` (count plus `float32[3]`) and `0x012B` (per-polygon count and
+indices).
+
+BlenderMax imports channel 1 as `UVMap` and channel *n* as `UVMap_n`; a
+nonzero W goes to a `<name>_W` corner attribute, and channels past Blender's
+eight UV maps become `FLOAT_VECTOR` corner attributes. Channel 0 becomes the
+`Color` color attribute and channel -1 `Illumination`, both as float colors
+with the saved values unchanged (some exporters store data outside 0-1 there).
+Channel -2 (alpha) becomes `max_vertex_alpha` and the alpha of `Color`.
 
 ## Editable Poly
 
@@ -584,7 +615,7 @@ faces.
 - Smoothing groups outside the confirmed Editable Mesh `0x0912` and Editable
   Poly `0x011A` variants.
 - N-gon boundary and hidden-edge semantics in every Editable Poly version.
-- Multiple UV channels outside the currently observed mapping families.
+- More than one unnumbered `0x2394` channel group in one Editable Mesh.
 - Edit Mesh vertex/face creation, map-channel edits, the `0x4000` delta
   layout, and Edit Mesh on primitive or Editable Poly bases.
 - Sub-object selections that limit a UVW Map, and Unwrap UVW data on stacks

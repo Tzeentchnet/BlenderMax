@@ -804,9 +804,9 @@ class Mesh3d(object):
         self.verts = []
         self.faces = []
         self.polys = []
-        self.cords = []
-        self.uvids = []
-        self.maps = []
+        # Map channel number -> (flat XYZ coordinates, per-face corner indices).
+        # 1 is the first UV channel, 0 vertex color, -1 illumination, -2 alpha.
+        self.maps = {}
         self.mats = []
         self.smoothing = []
         self.points = None
@@ -814,11 +814,11 @@ class Mesh3d(object):
         self.face_source = None
 
     def __str__(self):
-        coordsize = [len(crds) // 3 for crds in self.cords]
+        channels = sorted(self.maps)
         return "[%d-%s][%d][%d-%s]" % (len(self.verts) // 3,
-                                       '/'.join("%d" % c for c in coordsize),
+                                       '/'.join("%d" % (len(self.maps[c][0]) // 3) for c in channels),
                                        len(self.polys) // 2, len(self.faces),
-                                       '/'.join("%d" % len(u) for u in self.uvids))
+                                       '/'.join("%d" % len(self.maps[c][1]) for c in channels))
 
     def set(self, indices):
         for point in indices:
@@ -2176,7 +2176,7 @@ def sanitize_faces(mesh):
     """Drop faces Blender cannot represent and keep per-face data aligned.
 
     Faces with out-of-range or repeated vertex indices are removed together
-    with their material ID, smoothing mask, and UV faces. Coincident faces,
+    with their material ID, smoothing mask, and map-channel faces. Coincident faces,
     such as the opposite-facing copies used for double-sided walls, are kept:
     ``Mesh.validate()`` would delete them and leave the per-face arrays longer
     than the polygon list.
@@ -2220,7 +2220,10 @@ def sanitize_faces(mesh):
     mesh.faces = filtered(faces)
     mesh.mats = filtered(mesh.mats)
     mesh.smoothing = filtered(mesh.smoothing)
-    mesh.uvids = [filtered(uvids) for uvids in mesh.uvids]
+    mesh.maps = {
+        channel: (coords, filtered(faces))
+        for channel, (coords, faces) in mesh.maps.items()
+    }
     return removed
 
 
@@ -2302,21 +2305,122 @@ def apply_smoothing_groups(shape, smoothing_groups):
     return shape
 
 
-def draw_map(shape, uvmap, uvcoords, uvwids):
-    uvlayer = shape.uv_layers.new(do_init=True)
-    if (uvlayer):
-        if (uvmap > 0):
-            uvlayer.name = 'UVMap_%d' % uvmap
-        uvcord = np.asarray(uvcoords, dtype=np.float32).reshape(-1, 3)[:, :2]
-        try:
-            uvindices = np.concatenate(
-                [np.asarray(face, dtype=np.int32) for face in uvwids]
-            )
-            uvloops = uvcord[uvindices].reshape(-1)
-            uvlayer.data.foreach_set("uv", uvloops)
-        except Exception as exc:
-            print('\tArrayLengthMismatchError: %s' % exc)
+MAP_ALPHA = -2
+MAP_ILLUM = -1
+MAP_COLOR = 0
+
+
+def uv_map_name(channel):
+    """Blender layer name for a positive MAX map channel."""
+    return "UVMap" if channel == 1 else "UVMap_%d" % channel
+
+
+def map_draw_order(channel):
+    # Channel 1 first so it becomes the active and rendered UV map; alpha
+    # before color so it can fill the color attribute's alpha component.
+    if channel > 0:
+        return (0, channel)
+    return (1, {MAP_ALPHA: 0, MAP_COLOR: 1, MAP_ILLUM: 2}.get(channel, 3))
+
+
+def map_corner_values(coords, faces, polygon_sizes):
+    """Return one XYZ row per mesh corner, or a reason the channel does not fit."""
+    points = np.asarray(coords, dtype=np.float32)
+    if points.size % 3:
+        return None, "coordinate buffer is not XYZ triples"
+    points = points.reshape(-1, 3)
+    if len(faces) != len(polygon_sizes):
+        return None, "%d map faces for %d polygons" % (len(faces), len(polygon_sizes))
+    if isinstance(faces, np.ndarray) and faces.ndim == 2:
+        if (polygon_sizes != faces.shape[1]).any():
+            return None, "map faces have a different corner count"
+        corners = faces.reshape(-1).astype(np.int64)
+    else:
+        if any(len(face) != size for face, size in zip(faces, polygon_sizes)):
+            return None, "map faces have a different corner count"
+        corners = (
+            np.concatenate([np.asarray(face, dtype=np.int64) for face in faces])
+            if len(faces)
+            else np.empty(0, dtype=np.int64)
+        )
+    if corners.size and (corners.min() < 0 or corners.max() >= len(points)):
+        return None, "map face refers past %d map vertices" % len(points)
+    values = points[corners]
+    if not np.isfinite(values).all():
+        return None, "non-finite map coordinates"
+    return values, None
+
+
+def draw_map(shape, channel, values, alpha=None):
+    """Write one map channel's per-corner values to Blender mesh data.
+
+    Channel 1 and up become UV maps (W, when used, in ``<name>_W``); vertex
+    color (0) and illumination (-1) become float color attributes holding the
+    saved values unchanged, and alpha (-2) the ``max_vertex_alpha`` attribute.
+    Returns a short description of what was skipped, or None.
+    """
+    if channel == MAP_ALPHA:
+        layer = shape.attributes.new(name="max_vertex_alpha", type='FLOAT', domain='CORNER')
+        layer.data.foreach_set("value", values[:, 0])
+        return None
+    if channel in (MAP_COLOR, MAP_ILLUM):
+        rgba = np.ones((len(values), 4), dtype=np.float32)
+        rgba[:, :3] = values
+        if channel == MAP_COLOR and alpha is not None:
+            rgba[:, 3] = alpha
+        name = "Color" if channel == MAP_COLOR else "Illumination"
+        layer = shape.color_attributes.new(name=name, type='FLOAT_COLOR', domain='CORNER')
+        layer.data.foreach_set("color", rgba.ravel())
+        if channel == MAP_COLOR:
+            shape.color_attributes.active_color = layer
+            shape.color_attributes.render_color_index = shape.color_attributes.find(name)
+        return None
+    if channel < 0:
+        return "hidden map channel %d is not imported" % channel
+    name = uv_map_name(channel)
+    try:
+        layer = shape.uv_layers.new(name=name, do_init=False)
+    except RuntimeError:
+        layer = None
+    if layer is None:
+        # Blender caps UV maps at eight; keep the rest as plain corner data.
+        attribute = shape.attributes.new(name=name, type='FLOAT_VECTOR', domain='CORNER')
+        attribute.data.foreach_set("vector", values.ravel())
+        return "map channel %d stored as a corner vector attribute (UV map limit)" % channel
+    layer.data.foreach_set("uv", values[:, :2].ravel())
+    if values[:, 2].any():
+        depth = shape.attributes.new(name=name + "_W", type='FLOAT', domain='CORNER')
+        depth.data.foreach_set("value", values[:, 2])
+    return None
+
+
+def draw_maps(shape, maps, meshname):
+    polygon_sizes = np.empty(len(shape.polygons), dtype=np.int32)
+    shape.polygons.foreach_get("loop_total", polygon_sizes)
+    alpha = None
+    for channel in sorted(maps, key=map_draw_order):
+        coords, faces = maps[channel]
+        values, problem = map_corner_values(coords, faces, polygon_sizes)
+        if values is None:
+            print("\tMapWarning: skipped map channel %d of '%s': %s" % (channel, meshname, problem))
+            continue
+        problem = draw_map(shape, channel, values, alpha)
+        if channel == MAP_ALPHA:
+            alpha = values[:, 0]
+        if problem:
+            print("\tMapWarning: '%s': %s" % (meshname, problem))
     return shape
+
+
+def channel_one_layer(mesh):
+    """The UV map that holds MAX map channel 1, created when missing."""
+    layer = mesh.uv_layers.get("UVMap")
+    if layer is None:
+        layer = mesh.uv_layers.new(name="UVMap")
+    if layer is not None:
+        mesh.uv_layers.active = layer
+        layer.active_render = True
+    return layer
 
 
 def create_shape(context, settings, node, mesh, mat):
@@ -2331,8 +2435,7 @@ def create_shape(context, settings, node, mesh, mat):
     meshobject = draw_shape(meshname, mesh, mesh.faces)
     face_sources[meshobject.as_pointer()] = mesh.face_source
     if ('UV' in obtypes and mesh.maps):
-        for idx, uvm in enumerate(mesh.maps[:min(len(mesh.cords), len(mesh.uvids))]):
-            meshobject = draw_map(meshobject, idx, mesh.cords[idx], mesh.uvids[idx])
+        draw_maps(meshobject, mesh.maps, meshname)
     meshobject.update(calc_edges=True)
     apply_smoothing_groups(meshobject, mesh.smoothing)
     meshobject.update()
@@ -2377,11 +2480,110 @@ def create_light_object(context, node, light_type):
     return obj
 
 
+def _chunk_int(chunk):
+    data = chunk.data if chunk is not None else None
+    if isinstance(data, bytes) and len(data) == 4:
+        return struct.unpack("<i", data)[0]
+    return None
+
+
+def _read_map(channel, read_coords, coords_chunk, read_faces, faces_chunk):
+    try:
+        return read_coords(coords_chunk), read_faces(faces_chunk)
+    except (struct.error, ValueError, TypeError) as exc:
+        print("\tMapWarning: unreadable map channel %d: %s" % (channel, exc))
+        return None
+
+
+def read_mesh_map_channels(meshchunk, face_count):
+    """Map channels of an Editable Mesh geometry chunk (0x08FE).
+
+    Layouts seen across the Max 3-era ONI and Max 5-2013 corpora:
+
+    * 0x0916/0x0918 hold channel 1 and 0x0938/0x0942 channel 0 (vertex
+      color). Their face chunks may omit the leading count.
+    * 0x0956 holds the number of channels. Each further channel is a
+      0x2398 (support flag), 0x2394 (vertices), 0x2396 (faces) group.
+      Newer files open every group with 0x0959 holding its channel number,
+      channels 0 and 1 included.
+    * Max 5-7 files write no 0x0959; their single extra group always sits
+      at 0x0956 - 1 (0x0958 then holds 0x0956 - 3). Unnumbered groups are
+      therefore numbered so the last one is channel 0x0956 - 1.
+
+    0x0924 follows the channel 1 chunks but is not a channel number.
+    """
+    def read_faces(chunk):
+        return get_uvw_coords(chunk, face_count)
+
+    maps = {}
+    children = meshchunk.children
+    for channel, coords_type, faces_type in ((1, 0x0916, 0x0918), (MAP_COLOR, 0x0938, 0x0942)):
+        coords = meshchunk.get_first(coords_type)
+        faces = meshchunk.get_first(faces_type)
+        if coords is not None and faces is not None:
+            entry = _read_map(channel, get_point_array, coords.data, read_faces, faces)
+            if entry is not None:
+                maps[channel] = entry
+
+    groups = []  # [channel number or None, vertices chunk, faces chunk]
+    for chunk in children:
+        if chunk.types == 0x0959:
+            groups.append([_chunk_int(chunk), None, None])
+        elif chunk.types in (0x2398, 0x2394):
+            # Without 0x0959, a group starts at its support flag or vertices.
+            if not groups or groups[-1][1] is not None:
+                groups.append([None, None, None])
+            if chunk.types == 0x2394:
+                groups[-1][1] = chunk
+        elif chunk.types == 0x2396 and groups:
+            groups[-1][2] = chunk
+    channel_count = _chunk_int(meshchunk.get_first(0x0956))
+    unnumbered = [group for group in groups if group[0] is None]
+    if unnumbered:
+        if channel_count is None or channel_count - len(unnumbered) < 0:
+            print("\tMapWarning: %d map channel groups without a channel number" % len(unnumbered))
+        else:
+            first = channel_count - len(unnumbered)
+            for offset, group in enumerate(unnumbered):
+                group[0] = first + offset
+    for channel, coords, faces in groups:
+        if channel is None or coords is None or faces is None:
+            continue
+        entry = _read_map(channel, get_point_array, coords.data, read_faces, faces)
+        if entry is not None:
+            maps[channel] = entry
+    return maps
+
+
+def read_poly_map_channels(polychunk):
+    """Editable Poly map channels: 0x0124 channel, 0x0128 vertices, 0x012B faces."""
+    maps = {}
+    channel = coords = faces = None
+
+    def flush():
+        if channel is not None and coords is not None and faces is not None:
+            entry = _read_map(channel, calc_point_float, coords.data, get_poly_data, faces)
+            if entry is not None:
+                maps[channel] = entry
+
+    for chunk in polychunk.children:
+        if chunk.types == 0x0124:
+            flush()
+            channel, coords, faces = _chunk_int(chunk), None, None
+        elif chunk.types == 0x0128:
+            coords = chunk
+        elif chunk.types == 0x012B:
+            faces = chunk
+    flush()
+    return maps
+
+
 def create_editable_poly(context, settings, node, msh, mat):
     polychunk = msh.get_first(0x08FE)
     created = []
     if (polychunk):
         mesh = Mesh3d()
+        mesh.maps = read_poly_map_channels(polychunk)
         for child in polychunk.children:
             if isinstance(child.data, tuple):
                 created = create_shape(context, settings, node, mesh, mat)
@@ -2397,12 +2599,6 @@ def create_editable_poly(context, settings, node, msh, mat):
                 face, matid = get_face_chunks(child) 
                 mesh.faces.append(face)
                 mesh.mats.append(matid)
-            elif (child.types == 0x0124):
-                mesh.maps.append(get_long(child.data, 0)[0])
-            elif (child.types == 0x0128):
-                mesh.cords.append(calc_point_float(child.data))
-            elif (child.types == 0x012B):
-                mesh.uvids.append(get_poly_data(child))
             elif (child.types == 0x0310):
                 mesh.polys = get_poly_data(child)
         if (mesh.points is not None):
@@ -2420,14 +2616,6 @@ def create_editable_mesh(context, settings, node, msh, mat):
     created = []
     if (meshchunk):
         editmesh = Mesh3d()
-        # Legacy meshes store UVs in 0x0916/0x0918, newer ones in 0x2394/0x2396.
-        # Detect by presence: the class ID alone does not tell them apart.
-        legacy_uv = (
-            get_guid(msh) == 0x019
-            or meshchunk.get_first(0x0916) is not None
-        )
-        cnt = 0x0916 if legacy_uv else 0x2394
-        uvm = 0x0918 if legacy_uv else 0x2396
         vertex_chunk = meshchunk.get_first(0x0914)
         faceid_chunk = meshchunk.get_first(0x0912)
         if (vertex_chunk and faceid_chunk):
@@ -2435,17 +2623,7 @@ def create_editable_mesh(context, settings, node, msh, mat):
             editmesh.faces, editmesh.mats, editmesh.smoothing = get_mesh_polys(
                 faceid_chunk.data
             )
-            for chunk in meshchunk.children:
-                if (chunk.types in {0x0924, 0x0959}):
-                    editmesh.maps.append(get_long(chunk.data, 0)[0])
-                elif (chunk.types == cnt):
-                    editmesh.cords.append(get_point_array(chunk.data))
-                elif (chunk.types == uvm):
-                    editmesh.uvids.append(
-                        get_uvw_coords(chunk, len(editmesh.faces))
-                    )
-            if editmesh.cords and not editmesh.maps:
-                editmesh.maps.append(0)
+            editmesh.maps = read_mesh_map_channels(meshchunk, len(editmesh.faces))
             created += create_shape(context, settings, node, editmesh, mat)
     return created
 
@@ -2528,7 +2706,9 @@ def apply_unwrap(obj, unwrap):
     if len(kept) != len(mesh.polygons) or (loop_total != 3).any():
         return False
     corners = faces[kept].reshape(-1)
-    layer = mesh.uv_layers[0] if len(mesh.uv_layers) else mesh.uv_layers.new(name="UVMap")
+    layer = channel_one_layer(mesh)
+    if layer is None:
+        return False
     layer.data.foreach_set("uv", vertices[corners, :2].astype(np.float32).ravel())
     return True
 
@@ -2648,6 +2828,51 @@ def get_edit_mesh(mod_app, vertex_count, face_count):
     }
 
 
+CORNER_DATA_FIELDS = {
+    'FLOAT': ("value", 1, np.float32),
+    'INT': ("value", 1, np.int32),
+    'FLOAT2': ("vector", 2, np.float32),
+    'FLOAT_VECTOR': ("vector", 3, np.float32),
+    'FLOAT_COLOR': ("color", 4, np.float32),
+    'BYTE_COLOR': ("color", 4, np.float32),
+}
+
+
+def copy_corner_data(mesh, new, corner_loops):
+    """Copy UV maps, color and other face-corner attributes to a rebuilt mesh.
+
+    ``corner_loops`` gives, for each corner of ``new``, the source loop.
+    UV maps are copied first and in order so channel 1 keeps index 0.
+    """
+    uv_names = [layer.name for layer in mesh.uv_layers]
+    names = uv_names + [
+        attribute.name for attribute in mesh.attributes
+        if attribute.domain == 'CORNER'
+        and not attribute.name.startswith(".")
+        and attribute.name not in uv_names
+    ]
+    for name in names:
+        attribute = mesh.attributes[name]
+        field = CORNER_DATA_FIELDS.get(attribute.data_type)
+        if field is None:
+            continue
+        key, width, dtype = field
+        values = np.empty(len(mesh.loops) * width, dtype=dtype)
+        attribute.data.foreach_get(key, values)
+        target = new.attributes.new(name=name, type=attribute.data_type, domain='CORNER')
+        target.data.foreach_set(key, values.reshape(-1, width)[corner_loops].ravel())
+    if mesh.uv_layers.active is not None and mesh.uv_layers.active.name in new.uv_layers:
+        new.uv_layers.active = new.uv_layers[mesh.uv_layers.active.name]
+    active_color = mesh.color_attributes.active_color
+    if active_color is not None and active_color.name in new.color_attributes:
+        new.color_attributes.active_color = new.color_attributes[active_color.name]
+    render = mesh.color_attributes.render_color_index
+    if 0 <= render < len(mesh.color_attributes):
+        found = new.color_attributes.find(mesh.color_attributes[render].name)
+        if found >= 0:
+            new.color_attributes.render_color_index = found
+
+
 def apply_edit_mesh(obj, edit):
     """Rebuild obj's mesh as the Edit Mesh output. Returns True when applied.
 
@@ -2716,11 +2941,7 @@ def apply_edit_mesh(obj, edit):
     shape.verts = positions[alive_vertices].astype(np.float32).ravel()
     new = draw_shape(mesh.name, shape, faces)
     corner_loops = np.asarray(corner_loops, dtype=np.int64)
-    for layer in mesh.uv_layers:
-        uv = np.empty(len(mesh.loops) * 2, dtype=np.float32)
-        layer.data.foreach_get("uv", uv)
-        new_layer = new.uv_layers.new(name=layer.name)
-        new_layer.data.foreach_set("uv", uv.reshape(-1, 2)[corner_loops].ravel())
+    copy_corner_data(mesh, new, corner_loops)
     for material in mesh.materials:
         new.materials.append(material)
     new.update(calc_edges=True)
@@ -2793,7 +3014,9 @@ def apply_uvw_mappings(obj, mappings):
     mesh.polygons.foreach_get("loop_total", loop_total)
     for mapping, transform in mappings:
         uvw = map_corners(mapping, transform, positions, loop_vertices, loop_start, loop_total)
-        layer = mesh.uv_layers[0] if len(mesh.uv_layers) else mesh.uv_layers.new(name="UVMap")
+        layer = channel_one_layer(mesh)
+        if layer is None:
+            return
         layer.data.foreach_set("uv", uvw[:, :2].astype(np.float32).ravel())
 
 
