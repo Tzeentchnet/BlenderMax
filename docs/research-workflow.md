@@ -189,7 +189,7 @@ blocks can change independently of the 3ds Max release.
 
 ## Evidence required for Skin and explicit normals
 
-Native Skin (`0x000156660095C6A3`) and Character Studio Physique are distinct
+Native Skin (`0x000156660095C723`) and Character Studio Physique are distinct
 modifier classes with distinct local-data formats. Physique is class
 `(0x100, 0)` with superclass `0x810`; its documented `0x2506 -> 0x0989`
 records must not be used to infer native Skin. A minimum authorized Skin

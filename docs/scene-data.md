@@ -216,7 +216,7 @@ Relevant modifier class IDs are:
 
 | Combined class ID | Class |
 |---:|---|
-| `0x000156660095C6A3` | Native Skin |
+| `0x000156660095C723` | Native Skin |
 | `0x0000000000000100` with superclass `0x810` | Character Studio Physique |
 | `0x35CA1CDE4AA52AE3` | Edit Normals |
 | `0x00000000000F72B1` | UVW Map |
