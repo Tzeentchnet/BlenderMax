@@ -14,7 +14,14 @@ texture discovery, and researcher-facing format documentation.
 - Support for `ClassDirectory`, `ClassDirectory2`, and `ClassDirectory3`
   scene variants.
 - Editable Mesh, Editable Poly, PolyMeshObject, Boolean, and Shell geometry.
-- Box, sphere, cylinder, torus, cone, and plane primitives.
+- Box, sphere, cylinder, torus, cone, plane, GeoSphere, Capsule, and Tube
+  primitives. Other mesh-producing classes fall back to the triangle mesh
+  cached in the scene when one is stored.
+- Line, Circle, Rectangle, Ellipse, NGon, Star, Donut, and Editable Spline
+  shapes as Blender curves; Text and TextPlus as Blender text objects that
+  keep the string, size, and font name.
+- Layers as Blender collections, shared instance meshes for MAX instances,
+  and the `max_group_head` flag on group-head dummies.
 - Object names, hierarchy, pivots, object offsets, and per-face material IDs.
 - Every stored map channel under its MAX channel number: channel 1 as
   `UVMap`, channel *n* as `UVMap_n` (W in `UVMap_n_W`), vertex color and
@@ -32,8 +39,19 @@ texture discovery, and researcher-facing format documentation.
 - Editable Mesh and Editable Poly smoothing masks, preserved as the
   `max_smoothing_group` face attribute and reconstructed as Blender smooth
   faces, sharp edges, and split normals.
-- Camera, camera-target, omni-light, and direct-light reconstruction,
-  including camera look-at constraints.
+- Saved explicit normals from Editable Mesh and Editable Poly normal
+  specifications and the Edit Normals modifier, as custom split normals.
+- Free, target, and Physical cameras with field of view, orthographic
+  projection, clipping, and Physical lens focal length, plus look-at
+  constraints.
+- Omni, spot, direct, and photometric lights with color, multiplier, spot
+  cone, and on/off state.
+- Native Skin weights as vertex groups on one `MAX Skin` armature per file,
+  with the bind pose read from the Skin modifier when its matrices agree
+  with the scene.
+- Morpher channels as shape keys, with animated channel weights.
+- A **MAX Import Report** text datablock that lists every warning by node
+  and category.
 
 ### Performance and transforms
 
@@ -56,6 +74,9 @@ texture discovery, and researcher-facing format documentation.
   from nearby `materialsrc`, `materials`, `textures`, or `maps`
   directories, and by re-rooting the stored absolute path's trailing
   directories under the scene's parent folders when a source depot moved.
+- Asset paths read from `FileAssetMetaData2` and `FileAssetMetaData3`
+  (UTF-16, including non-Latin paths), and UDIM tile sets loaded as tiled
+  images.
 - Base-color, roughness, specular, opacity, normal, emission, metallic, and
   refraction inputs mapped to Blender's Principled BSDF where available.
 
@@ -78,23 +99,31 @@ Support is necessarily class- and version-specific.
 
 ### Objects and geometry
 
-- Unsupported or unknown plug-in object classes are skipped with a console
-  diagnostic.
+- Unsupported or unknown plug-in object classes are skipped and listed in
+  the import report.
 - Modifier stacks are evaluated bottom-up for Edit Mesh, UVW Map, and Unwrap
   UVW only. Evaluation of geometry stops at the first other modifier; all
-  modifiers that were not applied are reported in the console.
+  modifiers that were not applied are listed in the import report.
 - Edit Mesh vertex/face creation and map edits, Edit Mesh on primitive or
   Editable Poly bases, and face selections that limit a UVW Map above an
   Edit Mesh are not reproduced.
 - Unwrap UVW is skipped on primitive bases and when unevaluated modifiers
   below it change the face count.
 - UVW Map spherical, shrink-wrap, and face projections are not evaluated.
-- Native Skin and Character Studio Physique weights, morph targets, authored
-  explicit vertex normals, splines, particles, and renderer proxies are not
-  yet reconstructed.
-- Smoothing-derived normals are supported for the confirmed Editable Mesh and
-  Editable Poly layouts. Authored normal specifications and the Edit Normals
-  modifier are not decoded.
+- Character Studio Physique weights, particles, and renderer proxies are
+  not reconstructed.
+- Skin, Morpher, and saved-normal decoding are checked against synthetic
+  chunk layouts only; no sample scene in the test corpora uses them. Skin
+  bones must be imported scene nodes; a vertex without stored weights is
+  bound to its closest bone instead of evaluating envelopes; only the topmost
+  Skin is imported. Bezier Morpher weight keys use Blender's automatic
+  handles, and progressive or vertex-selection Morpher channels are skipped.
+- Edit Normals is skipped when an Edit Mesh or another modifier that changes
+  topology sits below it.
+- Sliced Tube and Capsule primitives are built whole, without the slice;
+  both are listed in the import report.
+- Text objects use the stored string, size, and font name; MAX's own glyph
+  layout, kerning, and spline outlines are not reproduced.
 - Character Studio Biped objects can appear as hierarchy helpers, but they are
   not converted into a complete Blender armature and skin.
 
@@ -117,10 +146,12 @@ Support is necessarily class- and version-specific.
 
 - Renderer-specific materials are approximated with a Principled BSDF graph;
   exact V-Ray, Corona, Arnold, or legacy renderer parity is not possible.
-- Procedural textures, complex layered shader behavior, and renderer-specific
-  camera or light parameters are not reconstructed.
+- Procedural textures, complex layered shader behavior, and
+  renderer-specific camera or light parameters beyond those listed above are
+  not reconstructed.
 - Missing external image files remain unresolved and must be relinked
-  manually or supplied through the texture-directory option.
+  manually or supplied through the texture-directory option; each one is
+  listed in the import report.
 
 ## Format research
 
@@ -139,7 +170,7 @@ indexed in [docs/README.md](docs/README.md).
    ```
 
 2. In Blender 5.2, open **Edit > Preferences > Get Extensions**, use
-**Install from Disk**, and select `dist\blender_3dsmax-2.1.1.zip`.
+**Install from Disk**, and select `dist\blender_3dsmax-2.2.0.zip`.
 3. Import a file with **File > Import > BlenderMax / Autodesk MAX (.max)**.
 
 The Python operator is `bpy.ops.import_scene.blender_max`.
@@ -153,8 +184,10 @@ The Python operator is `bpy.ops.import_scene.blender_max`.
   from before trying the stored path or a recursive search. An explicitly set
   **Texture Directory** (including its subfolders when Image Search is on)
   always wins. Useful for source depots that keep textures beside the scenes.
-- **Object Filter** controls materials, UV maps, primitives, empties, and
-  armature helpers.
+- **Object Filter** controls materials, UV maps, primitives, shapes,
+  empties, and armature helpers.
+- **Layers as Collections** puts each object in a collection named after its
+  MAX layer (on by default).
 - **Apply Matrix** applies MAX object/pivot transforms.
 - **Transform Animation** enables supported PRS animation.
 - **Sampling**
@@ -180,7 +213,7 @@ The Python operator is `bpy.ops.import_scene.blender_max`.
 & "D:\Blender Foundation\Blender 5.2\blender.exe" -c extension build `
   --source-dir=source --output-dir=dist
 & "D:\Blender Foundation\Blender 5.2\blender.exe" -c extension validate `
-  dist\blender_3dsmax-2.1.1.zip
+  dist\blender_3dsmax-2.2.0.zip
 ```
 
 `tools\inspect_max.py` can dump bounded scene-node, geometry, modifier, and
@@ -196,7 +229,9 @@ controller evidence for format research:
 
 BlenderMax remains based on work by Sebastian Schrand, Jens M. Plonka, and
 Philippe Lagadec, including code derived from FreeCAD Importer3D and the
-`olefile` parser.
+`olefile` parser. The saved-normal, GeoSphere, Capsule, Tube, shape, camera,
+and light decoders are adapted from FengLvv's
+[io_scene_max](https://github.com/FengLvv/io_scene_max).
 
 See [LICENSE](LICENSE). The project is licensed under GPL-3.0-or-later.
 Contributions must remain compatible with this license.

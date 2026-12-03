@@ -5,12 +5,14 @@
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path, PureWindowsPath
 
 from bpy_extras.image_utils import load_image
 
 
 _TEXTURE_DIRECTORIES = ("materialsrc", "materials", "textures", "maps")
+UDIM_TOKEN = "<UDIM>"
 _INDEX_CACHE: dict[Path, dict[str, Path]] = {}
 
 
@@ -34,6 +36,7 @@ class TextureResolver:
         self.roots = self._build_roots(texture_directory)
         self._source_listing: dict[str, Path] | None = None
         self._relocated: dict[str, Path | None] | None = None
+        self._missing: set[str] = set()
 
     def _build_roots(self, texture_directory: str) -> tuple[Path, ...]:
         roots = []
@@ -59,6 +62,8 @@ class TextureResolver:
     def resolve(self, texture: str | None) -> Path | None:
         if not texture:
             return None
+        if texture.count(UDIM_TOKEN) == 1:
+            return self._resolve_udim(texture)
 
         texture_path = _normalized_path(texture)
         if self.override_root is not None:
@@ -98,10 +103,44 @@ class TextureResolver:
                 return match
         return None
 
+    def _resolve_udim(self, texture: str) -> Path | None:
+        """A UDIM tile set: the stored name with <UDIM> kept as the token.
+
+        The set is found through its first tile (1001 when present, else the
+        lowest tile beside the stored path, the scene, or a texture root).
+        """
+        name = _normalized_path(texture).name
+        if UDIM_TOKEN not in name:
+            return None
+        head, tail = name.split(UDIM_TOKEN)
+        start = len(head)
+        first = self.resolve(texture.replace(UDIM_TOKEN, "1001"))
+        if first is not None:
+            return first.with_name(first.name[:start] + UDIM_TOKEN + first.name[start + 4:])
+        pattern = re.compile(re.escape(head) + r"(1[0-9]{3})" + re.escape(tail), re.IGNORECASE)
+        directories = [_normalized_path(texture).parent, self.source_file.parent, *self.roots]
+        for directory in directories:
+            try:
+                names = os.listdir(directory)
+            except OSError:
+                continue
+            tiles = sorted((m.group(1), n) for n in names if (m := pattern.fullmatch(n)))
+            if tiles:
+                found = tiles[0][1]
+                return Path(directory) / (found[:start] + UDIM_TOKEN + found[start + 4:])
+        return None
+
     def load(self, texture: str | None, *, data: bool = False):
         resolved = self.resolve(texture)
         if resolved is None:
+            if texture and texture not in self._missing:
+                self._missing.add(texture)
+                from .max_report import note
+
+                note("Texture", "not found: %s" % texture, node="")
             return None
+        if UDIM_TOKEN in resolved.name:
+            return self._load_tiles(resolved, data)
         image = load_image(
             resolved.name,
             str(resolved.parent),
@@ -110,6 +149,21 @@ class TextureResolver:
             check_existing=True,
         )
         if image is not None and data:
+            image.colorspace_settings.name = "Non-Color"
+        return image
+
+    @staticmethod
+    def _load_tiles(resolved: Path, data: bool):
+        import bpy
+
+        try:
+            image = bpy.data.images.load(str(resolved), check_existing=True)
+        except RuntimeError:
+            return None
+        if image.source != 'TILED':
+            image.source = 'TILED'
+            image.reload()
+        if data:
             image.colorspace_settings.name = "Non-Color"
         return image
 

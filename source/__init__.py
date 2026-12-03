@@ -4,7 +4,7 @@
 
 
 __author__ = "BlenderMax contributors; Sebastian Sille; Jens M. Plonka; Philippe Lagadec"
-__version__ = "2.1.1"
+__version__ = "2.2.0"
 __date__ = "3 Dec 2026"
 
 
@@ -26,6 +26,11 @@ from bpy.props import (
 )
 
 from . import (
+    max_report,
+    max_primitives,
+    max_scene_objects,
+    max_normals,
+    max_rig,
     max_uvwmap,
     max_materials,
     max_animation,
@@ -35,6 +40,11 @@ from . import (
 if _needs_reload:
     import importlib
     # Reload dependencies before import_max, which imports from them.
+    max_report = importlib.reload(max_report)
+    max_primitives = importlib.reload(max_primitives)
+    max_scene_objects = importlib.reload(max_scene_objects)
+    max_normals = importlib.reload(max_normals)
+    max_rig = importlib.reload(max_rig)
     max_uvwmap = importlib.reload(max_uvwmap)
     max_materials = importlib.reload(max_materials)
     max_animation = importlib.reload(max_animation)
@@ -105,14 +115,20 @@ class ImportBlenderMax(bpy.types.Operator, ImportHelper):
                ('ARMATURE', "Armature".rjust(11), "", 'ARMATURE_DATA', 0x10),
                ('CAMERA', "Camera".rjust(11), "", 'CAMERA_DATA', 0x20),
                ('LIGHT', "Light".rjust(10), "", 'LIGHT_DATA', 0x40),
+               ('SHAPE', "Shape".rjust(11), "", 'CURVE_DATA', 0x80),
                ),
         description="Object types to import",
-        default={'MATERIAL', 'UV', 'PRIMITIVE', 'EMPTY', 'ARMATURE', 'CAMERA', 'LIGHT'},
+        default={'MATERIAL', 'UV', 'PRIMITIVE', 'EMPTY', 'ARMATURE', 'CAMERA', 'LIGHT', 'SHAPE'},
     )
     use_collection: BoolProperty(
         name="Collection",
         description="Create a new collection",
         default=False,
+    )
+    use_layers: BoolProperty(
+        name="Layers as Collections",
+        description="Put objects on named MAX layers into collections of the same name",
+        default=True,
     )
     use_apply_matrix: BoolProperty(
         name="Apply Matrix",
@@ -182,6 +198,7 @@ def import_include(layout, operator):
         layrow.label(text="", icon='OUTLINER_OB_IMAGE' if operator.use_image_search else 'IMAGE_DATA')
         layout.prop(operator, "texture_directory")
         layout.column().prop(operator, "object_filter")
+        layout.prop(operator, "use_layers")
         layrow = layout.row(align=True)
         layrow.prop(operator, "use_collection")
         layrow.label(text="", icon='OUTLINER_COLLECTION' if operator.use_collection else 'GROUP')

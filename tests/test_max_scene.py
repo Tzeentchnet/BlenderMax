@@ -1,0 +1,615 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+"""Scene objects beyond meshes: import report, extra primitives, shapes,
+cameras and lights, layers, saved normals, Skin, Morpher and asset paths.
+
+Run with:
+    blender --background --factory-startup --python tests/test_max_scene.py
+"""
+
+from __future__ import annotations
+
+import math
+import struct
+import sys
+import unittest
+from contextlib import ExitStack
+from pathlib import Path
+from unittest.mock import patch
+
+import bpy
+
+
+REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
+if str(REPOSITORY_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPOSITORY_ROOT))
+
+from source import import_max, max_report, max_scene_objects  # noqa: E402
+from source.import_max import Mesh3d, stored_mesh_layout  # noqa: E402
+from source.max_primitives import (  # noqa: E402
+    build_capsule,
+    build_geosphere,
+    build_tube,
+    get_primitive_parameters,
+)
+
+
+class Node:
+    """Chunk stand-in: ordered children, references, and class IDs."""
+
+    def __init__(self, types, children=(), data=b"", guid=None, super_id=0, refs=None, keyed=None):
+        self.types = types
+        self.children = list(children)
+        self.data = data
+        self.raw_data = data if isinstance(data, bytes) else None
+        self.guid = types if guid is None else guid
+        self.super_id = super_id
+        self.refs = list(refs or ())
+        self.keyed = keyed or {}
+
+    def get_first(self, types):
+        return next((child for child in self.children if child.types == types), None)
+
+
+def stub_chunk_access(stack):
+    """Route import_max's class and reference lookups to Node attributes."""
+    for name, function in (
+        ("get_guid", lambda chunk: chunk.guid if chunk is not None else 0),
+        ("get_super_id", lambda chunk: chunk.super_id if chunk is not None else 0),
+        ("get_references", lambda chunk: chunk.refs if chunk is not None else []),
+        ("get_reference", lambda chunk: chunk.keyed if chunk is not None else {}),
+        ("get_cls_name", lambda chunk: "'Stub'"),
+    ):
+        stack.enter_context(patch.object(import_max, name, side_effect=function))
+
+
+def u32(value):
+    return struct.pack("<I", value)
+
+
+def i32(value):
+    return struct.pack("<i", value)
+
+
+def f32(value):
+    return struct.pack("<f", value)
+
+
+def legacy_parameter(index, value):
+    """One legacy IParamBlock entry (0x0002) with an inline value."""
+    children = [Node(0x0003, data=i32(index))]
+    if isinstance(value, tuple):
+        children.append(Node(0x0102, data=value))
+    elif isinstance(value, int):
+        children.append(Node(0x0101, data=i32(value)))
+    else:
+        children.append(Node(0x0100, data=f32(value)))
+    return Node(0x0002, children)
+
+
+def legacy_block(values):
+    return Node(0x0008, [legacy_parameter(i, v) for i, v in values.items()], super_id=0x8)
+
+
+def pb2_parameter(index, value):
+    """Packed ParamBlock2 record (0x100E): ID, type, flags, value at the end."""
+    packed = i32(value) if isinstance(value, int) else f32(value)
+    return Node(0x100E, data=struct.pack("<H", index) + bytes(13) + packed)
+
+
+class ReportTests(unittest.TestCase):
+    def setUp(self):
+        max_report.clear()
+
+    def tearDown(self):
+        max_report.clear()
+        text = bpy.data.texts.get(max_report.REPORT_NAME)
+        if text is not None:
+            bpy.data.texts.remove(text)
+
+    def test_groups_notes_by_file_and_node(self):
+        max_report.begin_file("C:/scenes/a.max")
+        max_report.set_node("Box01")
+        max_report.note("Mesh", "removed 2 degenerate faces")
+        max_report.note("Texture", "not found: wall.bmp", node="")
+        max_report.begin_file("C:/scenes/b.max")
+        max_report.note("Object", "skipped", node="Line01")
+
+        text = max_report.format_report().splitlines()
+
+        self.assertEqual(text[0], "a.max")
+        self.assertIn("  [Mesh] Box01: removed 2 degenerate faces", text)
+        self.assertIn("  [Texture] not found: wall.bmp", text)
+        self.assertIn("b.max", text)
+        self.assertIn("  [Object] Line01: skipped", text)
+
+    def test_publish_replaces_previous_report(self):
+        self.assertIsNone(max_report.publish())
+        max_report.begin_file("a.max")
+        max_report.note("Mesh", "first")
+        max_report.publish()
+        max_report.clear()
+        max_report.begin_file("a.max")
+        max_report.note("Mesh", "second")
+        text = max_report.publish()
+
+        self.assertEqual(text.name, max_report.REPORT_NAME)
+        self.assertNotIn("first", text.as_string())
+        self.assertIn("second", text.as_string())
+
+
+class PrimitiveTests(unittest.TestCase):
+    def test_reads_packed_and_legacy_parameters(self):
+        block = Node(0x0008, [pb2_parameter(0, 2.5), pb2_parameter(3, 16)])
+        primitive = Node(0x0010, refs=[block])
+        parameters = get_primitive_parameters(primitive, lambda c: c.refs, lambda c: c.keyed)
+        self.assertEqual(struct.unpack("<f", parameters[0])[0], 2.5)
+        self.assertEqual(struct.unpack("<i", parameters[3])[0], 16)
+
+        block = legacy_block({0: 1.5, 1: 8})
+        parameters = get_primitive_parameters(Node(0x10, refs=[block]), lambda c: c.refs, lambda c: c.keyed)
+        self.assertEqual(struct.unpack("<f", parameters[0])[0], 1.5)
+        self.assertEqual(struct.unpack("<i", parameters[1])[0], 8)
+
+    def test_geosphere_matches_max_vertex_count(self):
+        # Icosahedron base, two segments: 10 * s^2 + 2 vertices.
+        parameters = {0: f32(2.0), 1: i32(2), 2: i32(2), 3: i32(0), 4: i32(1), 5: i32(0), 6: i32(1)}
+        shape = build_geosphere("Geo", parameters, True)
+        try:
+            self.assertEqual(len(shape.vertices), 42)
+            self.assertEqual(len(shape.polygons), 80)
+            self.assertIn("UVMap", shape.uv_layers)
+            radii = {round(vertex.co.length, 4) for vertex in shape.vertices}
+            self.assertEqual(radii, {2.0})
+        finally:
+            bpy.data.meshes.remove(shape)
+
+    def test_geosphere_rejects_unknown_base(self):
+        parameters = {0: f32(2.0), 1: i32(2), 2: i32(7), 3: i32(0), 4: i32(1), 5: i32(0), 6: i32(1)}
+        self.assertIsNone(build_geosphere("Geo", parameters, True))
+
+    def test_capsule_profile_and_uvs(self):
+        mesh = Mesh3d()
+        parameters = {0: f32(1.0), 1: f32(4.0), 3: i32(8), 4: i32(1), 9: i32(1)}
+        self.assertTrue(build_capsule(mesh, parameters, True))
+        heights = [mesh.verts[i + 2] for i in range(0, len(mesh.verts), 3)]
+        self.assertAlmostEqual(min(heights), 0.0)
+        self.assertAlmostEqual(max(heights), 4.0)
+        coords, faces = mesh.maps[1]
+        self.assertEqual(len(faces), len(mesh.faces))
+        self.assertTrue(all(len(f) == len(uv) for f, uv in zip(mesh.faces, faces)))
+
+    def test_tube_is_closed_ring(self):
+        mesh = Mesh3d()
+        parameters = {0: f32(1.0), 1: f32(2.0), 2: f32(3.0), 3: i32(12), 4: i32(1), 5: i32(1)}
+        self.assertTrue(build_tube(mesh, parameters, False))
+        # Outer wall, top cap, inner wall, bottom cap: four quad rings.
+        self.assertEqual(len(mesh.faces), 4 * 12)
+        self.assertEqual(len(mesh.verts) // 3, 4 * 12)
+
+
+class StoredMeshTests(unittest.TestCase):
+    def test_recognizes_triangle_and_poly_layouts(self):
+        tri = Node(0x08FE, [Node(0x0914, data=u32(3) + bytes(36)), Node(0x0912, data=u32(1) + bytes(20))])
+        poly = Node(0x08FE, [Node(0x0100, data=u32(3) + bytes(48)), Node(0x0108, data=u32(1) + bytes(24))])
+        with ExitStack() as stack:
+            stub_chunk_access(stack)
+            self.assertEqual(stored_mesh_layout(Node(0x77, [tri], super_id=0x10)), 'TRI')
+            self.assertEqual(stored_mesh_layout(Node(0x77, [poly], super_id=0x10)), 'POLY')
+            self.assertIsNone(stored_mesh_layout(Node(0x77, [tri], super_id=0x40)))
+            truncated = Node(0x08FE, [Node(0x0914, data=u32(9) + bytes(36)), Node(0x0912, data=u32(1) + bytes(20))])
+            self.assertIsNone(stored_mesh_layout(Node(0x77, [truncated], super_id=0x10)))
+
+
+def knot_record(point, in_vec, out_vec, knot_type=1, line_type=1):
+    return struct.pack("<2If9fI", knot_type, line_type, 0.0, *point, *in_vec, *out_vec, 0)
+
+
+class ShapeTests(unittest.TestCase):
+    def tearDown(self):
+        for curve in list(bpy.data.curves):
+            bpy.data.curves.remove(curve)
+
+    def test_compact_knots(self):
+        points = [(0, 0, 0), (1, 0, 0), (1, 1, 0)]
+        records = b"".join(knot_record(p, p, p) for p in points)
+        spline = Node(0x1010, [Node(0x2900, data=u32(3)), Node(0x290A, data=records),
+                               Node(0x290D, data=u32(1))])
+        curves = max_scene_objects.compact_splines(Node(0x0A, [Node(0x2000, [spline])]))
+        self.assertEqual(len(curves), 1)
+        knots, closed = curves[0]
+        self.assertTrue(closed)
+        self.assertEqual([tuple(k[0]) for k in knots], [tuple(map(float, p)) for p in points])
+
+    def test_max3_split_knots(self):
+        points = [(0, 0, 0), (2, 0, 0)]
+        types = b"".join(struct.pack("<2If", 1, 1, 0.0) for _ in points)
+        coords = b"".join(struct.pack("<9f", *p, *p, *p) for p in points)
+        spline = Node(0x1010, [Node(0x2900, data=u32(2)), Node(0x2904, data=u32(0)),
+                               Node(0x2908, data=types), Node(0x290C, data=coords),
+                               Node(0x290D, data=u32(0))])
+        selection = Node(0x1020, [Node(0x1000, data=u32(1))])
+        curves = max_scene_objects.compact_splines(Node(0x1040, [Node(0x2000, [spline, selection])]))
+        self.assertEqual(len(curves), 1)
+        self.assertFalse(curves[0][1])
+        data = max_scene_objects.build_curve("Line", curves)
+        points = data.splines[0].bezier_points
+        # Straight segments get handles a third of the way along.
+        self.assertAlmostEqual(points[0].handle_right.x, 2 / 3, places=5)
+
+    def test_rejects_inconsistent_knots(self):
+        spline = Node(0x1010, [Node(0x2900, data=u32(3)), Node(0x290A, data=bytes(52)),
+                               Node(0x290D, data=u32(0))])
+        with self.assertRaises(ValueError):
+            max_scene_objects.compact_splines(Node(0x0A, [spline]))
+
+    def test_rectangle_from_parameters(self):
+        source = Node(0x1065, keyed={0: legacy_block({0: 2.0, 1: 4.0, 2: 0.0})}, super_id=0x40)
+        with ExitStack() as stack:
+            stub_chunk_access(stack)
+            curves = max_scene_objects.parametric_splines(source, max_scene_objects.RECTANGLE)
+        knots, closed = curves[0]
+        self.assertTrue(closed)
+        self.assertEqual(sorted({(abs(k[0].x), abs(k[0].y)) for k in knots}), [(2.0, 1.0)])
+
+    def test_text_becomes_text_object(self):
+        source = Node(0x1993, [
+            Node(0x1000, data=u32(6) + b"Arial\0"),
+            Node(0x1010, data=struct.pack("<H", 6) + b"top\r\n\0"),
+        ], keyed={0: legacy_block({0: 25.0, 1: 0.0, 2: 0.0})}, super_id=0x40)
+        with ExitStack() as stack:
+            stub_chunk_access(stack)
+            data = max_scene_objects.create_shape_data("Text01", source, max_scene_objects.TEXT)
+        self.assertEqual(data.body, "top\n")
+        self.assertEqual(data["max_font"], "Arial")
+        self.assertEqual(data.size, 25.0)
+
+
+class CameraLightTests(unittest.TestCase):
+    def tearDown(self):
+        for light in list(bpy.data.lights):
+            bpy.data.lights.remove(light)
+        for camera in list(bpy.data.cameras):
+            bpy.data.cameras.remove(camera)
+
+    def test_spot_light_parameters(self):
+        source = Node(0x1012, [Node(0x2580, data=b"\x01\x00")], super_id=0x30,
+                      keyed={0: legacy_block({0: (1.0, 0.5, 0.25), 1: 2.0, 4: 30.0, 5: 60.0})})
+        with ExitStack() as stack:
+            stub_chunk_access(stack)
+            light = max_scene_objects.create_light("Spot", source, 0x1012)
+        self.assertEqual(light.type, 'SPOT')
+        self.assertEqual(tuple(round(c, 3) for c in light.color), (1.0, 0.5, 0.25))
+        self.assertAlmostEqual(light.spot_size, math.radians(60.0), places=5)
+        self.assertAlmostEqual(light.spot_blend, 0.5, places=5)
+        self.assertEqual(light["max_multiplier"], 2.0)
+
+    def test_switched_off_light_has_no_energy(self):
+        source = Node(0x1011, [Node(0x2580, data=b"\x00\x00")], super_id=0x30,
+                      keyed={0: legacy_block({1: 1.0})})
+        with ExitStack() as stack:
+            stub_chunk_access(stack)
+            light = max_scene_objects.create_light("Omni", source, 0x1011)
+        self.assertEqual(light.energy, 0.0)
+
+    def test_free_orthographic_camera_with_manual_clip(self):
+        fov = math.radians(45.0)
+        source = Node(0x1001, [Node(0x268C), Node(0x2686)], super_id=0x20,
+                      keyed={0: legacy_block({0: fov, 1: 100.0, 2: 1.0, 3: 500.0})})
+        camera = max_scene_objects.create_camera("Camera01")
+        with ExitStack() as stack:
+            stub_chunk_access(stack)
+            max_scene_objects.finalize_camera(camera, source, 0x1001, None, 0.5)
+        self.assertEqual(camera.type, 'ORTHO')
+        self.assertAlmostEqual(camera.angle, fov, places=5)
+        self.assertAlmostEqual(camera.ortho_scale, 2 * 50.0 * math.tan(fov / 2), places=4)
+        self.assertAlmostEqual(camera.clip_start, 0.5, places=5)
+        self.assertAlmostEqual(camera.clip_end, 250.0, places=3)
+
+
+def normal_spec(vectors, faces, face_count, flags=3, explicit=None, poly=False):
+    """A MeshNormalSpec/MNNormalSpec chunk: vectors plus per-face corner IDs."""
+    children = [
+        Node(0x0130, data=u32(1)),
+        Node(0x0100, data=u32(flags)),
+        Node(0x0110, data=u32(len(vectors)) + b"".join(struct.pack("<3f", *v) for v in vectors)),
+        Node(0x0120, data=u32(face_count)),
+    ]
+    if explicit is not None:
+        bits = bytearray((len(vectors) + 7) // 8)
+        for index in explicit:
+            bits[index // 8] |= 1 << (index % 8)
+        children.append(Node(0x0114, [Node(0x2700, data=u32(len(vectors)) + bytes(bits))]))
+    for face, ids in faces.items():
+        corner = (u32(len(ids)) if poly else b"") + struct.pack("<%di" % len(ids), *ids)
+        children += [Node(0x0124, data=u32(face)), Node(0x0128, [Node(0x0200, data=corner)])]
+    return Node(0x23A0 if not poly else 0x0300, children)
+
+
+class SavedNormalTests(unittest.TestCase):
+    def setUp(self):
+        # Two triangles of a unit quad; MAX face 1 (a degenerate face) was dropped.
+        self.mesh = bpy.data.meshes.new("Normals")
+        self.mesh.from_pydata([(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0)], [], [(0, 1, 2), (0, 2, 3)])
+        self.face_source = (3, [0, 2])
+
+    def tearDown(self):
+        bpy.data.meshes.remove(self.mesh)
+
+    def apply(self, source, base, topology=True):
+        from source import max_normals
+
+        return max_normals.apply_saved_normals(
+            self.mesh, source, base, False, mathutils_identity(), self.face_source, topology,
+            lambda c: c.guid, lambda c: c.refs, {import_max.UVW_MAP_MODIFIER},
+        )
+
+    def corner_normals(self):
+        return [tuple(round(c, 3) for c in n.vector) for n in self.mesh.corner_normals]
+
+    def test_base_spec_maps_through_kept_faces(self):
+        tilt = (0.0, 0.6, 0.8)
+        spec = normal_spec([(0, 0, 1), tilt], {0: (0, 0, 0), 2: (1, 1, 1)}, 3)
+        base = Node(0xE44F10B3, [Node(0x08FE, [spec])])
+
+        applied, message = self.apply(base, base)
+
+        self.assertTrue(applied)
+        self.assertIsNone(message)
+        self.assertEqual(self.corner_normals()[3:], [tilt] * 3)
+        self.assertEqual(self.corner_normals()[:3], [(0.0, 0.0, 1.0)] * 3)
+
+    def test_invalidated_normals_keep_only_explicit_vectors(self):
+        tilt = (0.0, 0.6, 0.8)
+        spec = normal_spec([(1, 0, 0), tilt], {0: (0, 0, 0), 2: (1, 1, 1)}, 3, flags=0, explicit=[1])
+        base = Node(0xE44F10B3, [Node(0x08FE, [spec])])
+
+        self.assertTrue(self.apply(base, base)[0])
+        normals = self.corner_normals()
+        self.assertEqual(normals[3:], [tilt] * 3)
+        self.assertNotIn((1.0, 0.0, 0.0), normals)
+
+    def test_edit_normals_above_uvw_map_wins_over_base(self):
+        up, tilt = (0.0, 0.0, 1.0), (0.6, 0.0, 0.8)
+        base = Node(0xE44F10B3, [Node(0x08FE, [normal_spec([up], {0: (0, 0, 0), 2: (0, 0, 0)}, 3)])])
+        edit = normal_spec([tilt], {0: (0, 0, 0), 2: (0, 0, 0)}, 3)
+        edit.types = 0x0250
+        local = Node(0x2500, [Node(0x2512, [edit])])
+        stack = [Node(0x1, guid=import_max.EDIT_NORMALS_MODIFIER), Node(0x2, guid=import_max.UVW_MAP_MODIFIER)]
+        derived = Node(0x2032, [local, Node(0x2500)], refs=[*stack, base])
+
+        applied, message = self.apply(derived, base)
+
+        self.assertTrue(applied)
+        self.assertEqual(set(self.corner_normals()), {tilt})
+
+    def test_edit_normals_skipped_after_edit_mesh(self):
+        base = Node(0xE44F10B3, [Node(0x08FE, [normal_spec([(0, 0, 1)], {}, 3)])])
+        stack = [Node(0x1, guid=import_max.EDIT_NORMALS_MODIFIER)]
+        local = Node(0x2500, [Node(0x2512, [Node(0x0250)])])
+        derived = Node(0x2032, [local], refs=[*stack, base])
+
+        applied, message = self.apply(derived, base, topology=False)
+
+        self.assertFalse(applied)
+        self.assertIn("Edit Mesh", message)
+
+    def test_rejects_face_count_mismatch(self):
+        spec = normal_spec([(0, 0, 1)], {0: (0, 0, 0)}, 5)
+        base = Node(0xE44F10B3, [Node(0x08FE, [spec])])
+        applied, message = self.apply(base, base)
+        self.assertFalse(applied)
+        self.assertIn("face count", message)
+
+
+def matrix3(matrix):
+    """A 4x4 column-convention matrix saved as MAX Matrix3 rows (0x03E8)."""
+    rows = matrix.transposed()
+    return Node(0x0000, [Node(0x03E8, data=struct.pack("<12f", *(v for row in rows for v in row[:3])))])
+
+
+def skin_modifier(bones, weights, bone_matrices=None, mesh_matrix=None):
+    """A Skin modifier plus its local data for ``weights`` (one dict per vertex)."""
+    table = b""
+    for slot in range(len(bones)):
+        table += struct.pack("<i", 0) + struct.pack("<BBi", 0, 0, slot) + bytes(8)
+    children = [Node(0x0020, data=u32(len(bones))), Node(0x0030, data=table)]
+    if bone_matrices is not None:
+        for matrix in bone_matrices:
+            node = matrix3(matrix)
+            node.types = 0x0480
+            inverse = matrix3(matrix.inverted())
+            inverse.types = 0x0025
+            children += [node, inverse]
+    modifier = Node(0x0100, children, guid=import_max.SKIN_MODIFIER, super_id=0x810, refs=bones)
+    records = b""
+    for row in weights:
+        records += struct.pack("<iI", len(row), 0)
+        for bone, weight in row.items():
+            records += struct.pack("<if", bone, weight) + bytes(36)
+    local = [Node(0x0040, data=u32(len(weights))), Node(0x0490, data=records)]
+    if mesh_matrix is not None:
+        pose = matrix3(mesh_matrix)
+        pose.types = 0x0010
+        local.append(pose)
+    application = Node(0x2500, [Node(0x2512, local)])
+    return modifier, application
+
+
+class SkinTests(unittest.TestCase):
+    def setUp(self):
+        from mathutils import Matrix
+
+        self.collection = bpy.context.scene.collection
+        self.bone_nodes = [Node(0x1, guid=0x1), Node(0x1, guid=0x1)]
+        self.bone_matrices = [Matrix.Identity(4), Matrix.Translation((0, 0, 2))]
+        self.empties = []
+        for index, matrix in enumerate(self.bone_matrices):
+            empty = bpy.data.objects.new("Bone%d" % index, None)
+            self.collection.objects.link(empty)
+            empty.matrix_world = matrix
+            self.empties.append(empty)
+        mesh = bpy.data.meshes.new("Skinned")
+        mesh.from_pydata([(0, 0, 0), (0, 0, 2)], [(0, 1)], [])
+        self.mesh = bpy.data.objects.new("Skinned", mesh)
+        self.collection.objects.link(self.mesh)
+
+    def tearDown(self):
+        for obj in list(bpy.data.objects):
+            bpy.data.objects.remove(obj)
+        for armature in list(bpy.data.armatures):
+            bpy.data.armatures.remove(armature)
+        for mesh in list(bpy.data.meshes):
+            bpy.data.meshes.remove(mesh)
+
+    def run_skin(self, modifier, application):
+        from mathutils import Matrix
+
+        base = Node(0xE44F10B3)
+        derived = Node(0x2032, [application], refs=[modifier, base])
+        mesh_node = Node(0x1, guid=0x1)
+        objects = {mesh_node: [self.mesh], self.bone_nodes[0]: [self.empties[0]],
+                   self.bone_nodes[1]: [self.empties[1]]}
+        names = {id(mesh_node): "Skinned", id(self.bone_nodes[0]): "Bone0", id(self.bone_nodes[1]): "Bone1"}
+        max_report.clear()
+        from source import max_rig
+
+        armature = max_rig.import_skins(
+            bpy.context, objects, Matrix.Identity(4),
+            lambda c: c.guid if c is not None else 0,
+            lambda c: c.super_id if c is not None else 0,
+            lambda c: c.refs if c is not None else [],
+            lambda n: (None, derived, None, None) if n is mesh_node else (None, None, None, None),
+            lambda n: names.get(id(n), "Node"),
+        )
+        return armature
+
+    def deformed(self):
+        bpy.context.view_layer.update()
+        evaluated = self.mesh.evaluated_get(bpy.context.evaluated_depsgraph_get())
+        return [tuple(round(c, 4) for c in (self.mesh.matrix_world @ v.co)) for v in evaluated.data.vertices]
+
+    def test_weights_bind_and_follow_bones(self):
+        from mathutils import Matrix
+
+        modifier, application = skin_modifier(
+            self.bone_nodes, [{0: 1.0}, {0: 1.0, 1: 3.0}], self.bone_matrices, Matrix.Identity(4))
+        armature = self.run_skin(modifier, application)
+
+        self.assertIsNotNone(armature)
+        self.assertEqual(sorted(g.name for g in self.mesh.vertex_groups), ["Bone0", "Bone1"])
+        weight = self.mesh.data.vertices[1].groups
+        self.assertAlmostEqual(sorted(g.weight for g in weight)[1], 0.75, places=5)
+        self.assertEqual(self.deformed(), [(0, 0, 0), (0, 0, 2)])
+        self.assertFalse(any(entry[2] == "Skin" for entry in max_report.entries()))
+
+        self.empties[1].location.x += 1.0
+        self.assertEqual(self.deformed(), [(0, 0, 0), (0.75, 0, 2)])
+
+    def test_unverified_bind_uses_imported_pose(self):
+        from mathutils import Matrix
+
+        modifier, application = skin_modifier(
+            self.bone_nodes, [{0: 1.0}, {1: 1.0}], self.bone_matrices, Matrix.Translation((5, 0, 0)))
+        self.run_skin(modifier, application)
+
+        self.assertTrue(any("bind pose" in entry[3] for entry in max_report.entries()))
+        self.assertEqual(self.deformed(), [(0, 0, 0), (0, 0, 2)])
+
+    def test_vertex_count_mismatch_skips_skin(self):
+        modifier, application = skin_modifier(self.bone_nodes, [{0: 1.0}])
+        self.assertIsNone(self.run_skin(modifier, application))
+        self.assertTrue(any("vertices" in entry[3] for entry in max_report.entries()))
+
+
+class MorpherTests(unittest.TestCase):
+    def tearDown(self):
+        for obj in list(bpy.data.objects):
+            bpy.data.objects.remove(obj)
+        for mesh in list(bpy.data.meshes):
+            bpy.data.meshes.remove(mesh)
+
+    def test_channel_becomes_animated_shape_key(self):
+        from source import max_rig
+
+        mesh = bpy.data.meshes.new("Face")
+        mesh.from_pydata([(0, 0, 0), (1, 0, 0), (0, 1, 0)], [], [(0, 1, 2)])
+        obj = bpy.data.objects.new("Face", mesh)
+        bpy.context.scene.collection.objects.link(obj)
+
+        deltas = struct.pack("<9f", 0, 0, 0.01, 0, 0, 0.02, 0, 0, 0)
+        state = struct.pack("<4I2fI", 1, 1, 0, 0, 0.0, 0.0, 1)
+        channel = Node(0x0200, [
+            Node(0x0101, data=u32(3)),
+            Node(0x0120, data="Smile".encode("utf-16-le")),
+            Node(0x0160, data=deltas),
+            Node(0x0130, data=state),
+        ])
+        keys = struct.pack("<iIf", 0, 0, 0.0) + struct.pack("<iIf", 4800, 0, 50.0)
+        controller = Node(0x10, [Node(0x2511, data=keys)], guid=max_rig.LINEAR_FLOAT)
+        block = Node(0x8, refs=[controller])
+        morpher = Node(0x20, [channel], guid=max_rig.MORPHER, super_id=0x810, keyed={1: block})
+        derived = Node(0x2032, [Node(0x2500)], refs=[morpher, Node(0xE44F10B3)])
+
+        added = max_rig.import_morphers(
+            obj, derived, None, (30.0, 0.0),
+            lambda c: c.guid if c is not None else 0,
+            lambda c: c.super_id if c is not None else 0,
+            lambda c: c.refs if c is not None else [],
+            lambda c: c.keyed if c is not None else {},
+        )
+
+        self.assertEqual(added, 1)
+        smile = mesh.shape_keys.key_blocks["Smile"]
+        self.assertAlmostEqual(smile.data[0].co.z, 1.0, places=5)
+        self.assertAlmostEqual(smile.data[1].co.z, 2.0, places=5)
+        bpy.context.scene.frame_set(30)
+        self.assertAlmostEqual(smile.value, 0.5, places=4)
+        bpy.context.scene.frame_set(15)
+        self.assertAlmostEqual(smile.value, 0.25, places=4)
+
+
+def mathutils_identity():
+    from mathutils import Matrix
+
+    return Matrix.Identity(4)
+
+
+def asset_record(guid, *fields):
+    data = guid
+    for field in fields:
+        data += u32(len(field)) + field.encode("utf-16-le") + b"\0\0"
+    return data
+
+
+class AssetPathTests(unittest.TestCase):
+    def tearDown(self):
+        import_max.META_DATA = []
+
+    def test_reads_version_2_and_3_tables(self):
+        first, second = bytes(range(16)), bytes(range(16, 32))
+        table = (asset_record(first, "Bitmap", "D:\\Tanks\\Польша\\hull_d.png")
+                 + asset_record(second, "Bitmap", "D:\\x\\deck.png"))
+        paths = import_max.read_asset_paths(table, 2, Path("."))
+        self.assertEqual(paths[first], "D:\\Tanks\\Польша\\hull_d.png")
+
+        table = asset_record(first, "Bitmap", "", "C:\\resolved\\hull.png")
+        paths = import_max.read_asset_paths(table, 3, Path("."))
+        self.assertEqual(paths[first], "C:\\resolved\\hull.png")
+
+    def test_rejects_truncated_table(self):
+        table = asset_record(bytes(16), "Bitmap", "a.png")[:-3]
+        with self.assertRaises(ValueError):
+            import_max.read_asset_paths(table, 2, Path("."))
+
+    def test_lookup_by_guid_and_unambiguous_word(self):
+        first, second = bytes(range(16)), bytes(range(16, 32))
+        import_max.META_DATA = {first: "a.png", second: "b.png"}
+        self.assertEqual(import_max.get_metadata(second), "b.png")
+        self.assertEqual(import_max.get_metadata(first[-4:]), "a.png")
+        self.assertIsNone(import_max.get_metadata(b"\xff" * 16))
+        self.assertIsNone(import_max.get_metadata(7))
+
+
+if __name__ == "__main__":
+    unittest.main(argv=[sys.argv[0]], exit=False)

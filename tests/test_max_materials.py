@@ -94,6 +94,22 @@ class TextureResolverTests(unittest.TestCase):
         self.assertEqual(found.resolve(), expected.resolve())
         self.assertIsNone(resolver.resolve(r"X:\Studio\Game\Level\Textures\missing.bmp"))
 
+    def test_udim_set_found_through_first_tile(self):
+        for tile in (1001, 1002):
+            (self.source_dir / ("Hull_%d.png" % tile)).write_bytes(b"")
+        resolver = TextureResolver(str(self.max_file), recursive=False)
+        found = resolver.resolve(r"D:\Old\Textures\hull_<UDIM>.png")
+        self.assertEqual(found.parent.resolve(), self.source_dir.resolve())
+        self.assertEqual(found.name.casefold(), "hull_<udim>.png")
+
+    def test_udim_set_starting_past_1001(self):
+        (self.source_dir / "deck.1003.tga").write_bytes(b"")
+        (self.source_dir / "deck.1005.tga").write_bytes(b"")
+        resolver = TextureResolver(str(self.max_file), recursive=False)
+        found = resolver.resolve("deck.<UDIM>.tga")
+        self.assertEqual(found.name, "deck.<UDIM>.tga")
+        self.assertIsNone(resolver.resolve("absent.<UDIM>.tga"))
+
 
 if __name__ == "__main__":
     unittest.main(argv=[sys.argv[0]])

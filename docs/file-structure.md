@@ -48,6 +48,7 @@ The following streams have been observed and are used by the importer:
 | `ClassDirectory` | Older unnumbered class table variant | Confirmed |
 | `Config` | Scene timing and other global configuration | Confirmed in part |
 | `DllDirectory` | Plug-in/DLL names referenced by class entries | Confirmed in part |
+| `FileAssetMetaData2`, `FileAssetMetaData3` | Asset GUID to path table (3ds Max 2010 and later); see [texture paths](scene-data.md#texture-paths) | Confirmed |
 | `Scene` | Serialized object graph | Confirmed in part |
 | `VideoPostQueue` | Video-post configuration | Parsed, semantics mostly unknown |
 

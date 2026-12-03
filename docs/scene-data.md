@@ -40,15 +40,44 @@ The table uses the combined 64-bit form
 | `0x00000000E44F10B3` | Editable Mesh |
 | `0x192F60981BF8338D` | Editable Poly |
 | `0x000000005D21369A` | PolyMeshObject |
-| `0x0000000000001002` | Camera |
+| `0x0000000000001001` | Free camera |
+| `0x0000000000001002` | Target camera |
+| `0x28E8008D46697218` | Physical camera |
 | `0x0000000000001011` | Omni light |
+| `0x0000000000001012` | Target spot light |
 | `0x0000000000001013` | Free direct light |
+| `0x0000000000001014` | Free spot light |
+| `0x0000000000001015` | Target direct light |
 | `0x0000000000001020` | Camera target |
 | `0x0000000000876234` | Dummy helper |
 | `0x0000000000009125` | Character Studio Biped object |
+| `0x2ECCA84028BF6E8D` | Bone object (Max 4 and later) |
+| `0x1DBA1DF07E9858FE` | Layer (Max 5 and later) |
 | `0x77566F65081F1DFC` | Plane primitive |
 | `0x00000000A86C23DD` | Cone primitive |
+| `0x00007F9E00000000` | GeoSphere primitive |
+| `0x79C939A96D3D77AC` | Capsule primitive |
+| `0x0000000000007B21` | Tube primitive |
 | `0x01BBAC5F7BC209AF` | Boolean object |
+| `0x000000000000000A` | Editable Spline |
+| `0x0000000000001040` | Line |
+| `0x0000000000001050` | NGon |
+| `0x0000000000001060` | Donut |
+| `0x0000000000001065` | Rectangle |
+| `0x0000000000001097` | Ellipse |
+| `0x0000000000001993` | Text |
+| `0x0000000000001995` | Star |
+| `0x0000000000001999` | Circle |
+| `0x11634EB86C3600A5` | TextPlus |
+
+Photometric lights use eight class IDs, two per emitter shape (rectangle,
+disk, sphere, point); see `PHOTOMETRIC_SHAPES` in
+`source/max_scene_objects.py`.
+
+Geometry classes that BlenderMax does not rebuild are imported from their
+cached mesh when their `0x08FE` container holds a complete Editable Mesh
+(`0x0914` and `0x0912`) or Editable Poly (`0x0100` and `0x011A`) layout. Bone
+objects are excluded, because their cached mesh is only the display shape.
 
 Several built-in primitive IDs also fit in the low 16 bits and are interpreted
 contextually. A class ID alone does not imply that every historical parameter
@@ -225,6 +254,53 @@ In the legacy `0x2830` packed face-attribute stream, bit 28 means to apply
 the corresponding value from `0x2840`. BlenderMax does not yet evaluate Edit
 Mesh deltas, so these modifier-local changes are reported but not applied.
 
+## Shapes
+
+Shape objects save their evaluated BezierShape. Newer files store each spline
+in a container holding `0x2900` (knot count), `0x290A` (52-byte knot records:
+knot type, line type, auxiliary float, then point, in vector, and out vector),
+and `0x290D` (closed flag). 3ds Max 3 splits the same knots across `0x2908`
+(12 bytes: knot type, line type, auxiliary float) and `0x290C` (36 bytes:
+point, in vector, out vector). Both layouts are **confirmed** on corpus
+scenes and become Blender Bezier curves.
+
+Text objects do not save a laid-out shape. They store the string in `0x1010`
+(`uint16` byte count, then ANSI text), the font name in `0x1000` (`uint32`
+count, then text), the size as parameter 0 of the first parameter block, and
+a per-glyph outline cache in font units (`0x1030` per character). BlenderMax
+creates a Blender text object from the string, size, and font name and keeps
+the font name in the `max_font` property.
+
+## Cameras and lights
+
+The camera parameter block holds field of view in radians (0), target
+distance (1), and near and far clipping planes (2, 3). The presence of chunk
+`0x268C` makes the camera orthographic; the ortho scale is
+`2 * distance * tan(fov / 2)`, with the target distance for target cameras.
+The presence of `0x2686` enables manual clipping. The Physical camera's film
+width and focal length are parameters 4 and 5 of its ParamBlock2.
+
+Standard lights keep color (0), multiplier (1), hotspot (4), and falloff (5)
+in their parameter block. A two-byte `0x2580` chunk holding zero marks a light
+that is switched off; BlenderMax sets its power to zero and the
+`max_light_off` property. Photometric lights keep their intensity, unit, and
+color temperature as custom properties, because Blender's power is only an
+approximation of them.
+
+## Layers, instances, and groups
+
+From 3ds Max 5 on, each node references a Layer object (`0x1DBA1DF07E9858FE`).
+Its `0x1010` chunk holds the name as UTF-8, or as UTF-16 in some files. Layer
+`0` is the default layer. BlenderMax creates one collection per other layer.
+
+Instanced nodes share the same geometry object in the reference graph.
+BlenderMax reuses one Blender mesh for nodes that share geometry, material,
+and object offset. Node flag `0x40` in the second `uint32` of `0x0960` marks a
+group head; such empties get the `max_group_head` property.
+
+Node names are not unique in MAX scenes. Parent, transform, and target
+lookups are keyed by the node itself, never by name.
+
 ## Derived objects and modifier data
 
 Object-space and world-space derived wrappers use fixed Scene chunk types
@@ -250,6 +326,7 @@ Relevant modifier class IDs are:
 | `0x000156660095C723` | Native Skin |
 | `0x0000000000000100` with superclass `0x810` | Character Studio Physique |
 | `0x35CA1CDE4AA52AE3` | Edit Normals |
+| `0xA5CBA2A317BB6854` | Morpher |
 | `0x00000000000F72B1` | UVW Map |
 | `0x72BA4E1F02DF2E3A` | Unwrap UVW (3ds Max 3) |
 | `0x72BA4F2902DF2E3A` | UnwrapUVW+ |
@@ -261,10 +338,58 @@ stack's state at that point, that is, while every modifier below them was
 evaluated. Unwrap UVW replaces the whole channel by face index, so it is
 applied whenever its face count matches the current mesh. Evaluation of
 geometry-dependent modifiers stops at the first modifier that cannot be
-reproduced; every modifier that was not applied is reported in the console. It does not interpret
-native Skin's `0x2512` payload or create speculative vertex groups. Native
-Skin and Character Studio Physique use different formats and must not share a
-decoder merely because both represent deformation weights.
+reproduced; every modifier that was not applied is listed in the import
+report. Skin, Morpher, and Edit Normals are handled separately (see below)
+and do not stop the evaluation. Native Skin and Character Studio Physique use
+different formats and must not share a decoder merely because both represent
+deformation weights.
+
+### Native Skin
+
+The Skin layouts were ported from FengLvv/io_scene_max, whose author checked
+them against Autodesk sample scenes. No scene in the BlenderMax test corpora
+uses a native Skin, so BlenderMax verifies them only with synthetic chunks.
+**Plausible, unconfirmed here.**
+
+On the modifier:
+
+| Chunk | Interpretation |
+|---:|---|
+| `0x0020` | `uint32` bone count |
+| `0x0030` | Bone table: per bone, `int32` section count, 12 bytes per section, then a 14-byte record whose first byte holds the deleted flag `0x40` and whose `int32` at offset 2 is the bone's reference slot |
+| `0x0480` | One per bone: container with `0x03E8`, the bind `Matrix3` as 12 floats |
+| `0x0025` | One per bone: container with `0x03E8`, the inverse bind `Matrix3` |
+
+In the ModApp `0x2512` payload:
+
+| Chunk | Interpretation |
+|---:|---|
+| `0x0010`, `0x0500` | Containers with `0x03E8`: the mesh transform at bind time |
+| `0x0040` | `uint32` vertex count |
+| `0x0490` | Per vertex: `int32` influence count, 4 more bytes, then 44 bytes per influence starting with `int32` bone index and `float` weight |
+| `0x0540` | Per vertex `int32` closest bone, used when a vertex has no stored weight |
+
+BlenderMax uses the saved bind matrices only when the saved mesh transform
+matches the imported mesh and each bind matrix agrees with its saved inverse.
+Otherwise the imported pose becomes the bind pose, and the import report says
+so.
+
+### Morpher
+
+Morpher channels are `0x0200` + *n* containers on the modifier (*n* < 100):
+
+| Chunk | Interpretation |
+|---:|---|
+| `0x0101` | `uint32` vertex count; zero for an empty channel |
+| `0x0120` | Channel name (UTF-16 or ANSI) |
+| `0x0130` | 28-byte state: enabled, modded, unknown, use vertex selection, two floats, override |
+| `0x0160` | Per-vertex `float32` XYZ deltas, per percent of the channel weight |
+| `0x0180` | Progressive target count; non-zero targets are not imported |
+
+Reference *n* + 1 is the channel's weight controller. Linear Float keys
+(`0x2511`, 12 bytes: tick, flags, value) and Bezier Float keys (`0x2525`,
+28 bytes) give the weight in percent. These layouts are also ported from
+FengLvv/io_scene_max and verified only with synthetic chunks.
 
 ### UVW Map modifier
 
@@ -425,9 +550,27 @@ ModApp payload distinguishes:
 
 The low three bits of `0x0260` are transient undo state and should not be
 treated as durable file semantics. Cached meshes and in-progress editing
-buffers are not persisted. The internal normal vectors, specified/explicit
-flags, and per-face-corner normal IDs inside `0x0240` and `0x0250` remain
-externally encoded, so BlenderMax does not decode them.
+buffers are not persisted.
+
+The normal specification inside `0x0240` and `0x0250` has the same layout as
+the one an Editable Mesh (`0x23A0`) or Editable Poly (`0x0300`) can save
+inside its `0x08FE` geometry:
+
+| Chunk | Interpretation |
+|---:|---|
+| `0x0130` | `uint32` version, 1 |
+| `0x0100` | `uint32` flags; bits `0x03` mean every cached vector is valid |
+| `0x0110` | `uint32` count, then XYZ `float32` normal vectors |
+| `0x0114` | Container with `0x2700`: `uint32` bit count and the explicit-normal bit array |
+| `0x0120` | `uint32` face count, equal to the mesh's face count |
+| `0x0124` | `uint32` face index, followed by its `0x0128` |
+| `0x0128` | Container with `0x0200`: per-corner `int32` normal IDs, after a `uint32` degree for poly meshes |
+
+BlenderMax sets these as custom split normals. When the cached vectors were
+invalidated before saving, only explicit normals are kept. Edit Normals is
+used only when every modifier below it keeps the topology. This layout comes
+from FengLvv/io_scene_max and is verified only with synthetic chunks, because
+neither test corpus contains saved normals.
 
 ### Character Studio Physique weight records
 
@@ -589,8 +732,19 @@ Texture paths can be inline strings, linked metadata, or properties reachable
 through reference graphs. The importer has observed:
 
 - Inline path strings in `0x1230`.
-- Linked metadata under `0x1260`.
+- Linked metadata under `0x1260`, holding a 16-byte asset GUID in files with
+  an asset table and a legacy integer index in older ones.
 - Renderer property graphs containing a UTF-16 property named `filename`.
+
+From 3ds Max 2010 on, the `FileAssetMetaData2` or `FileAssetMetaData3` stream
+maps asset GUIDs to paths. Each record is the GUID followed by two (version
+2) or three (version 3) UTF-16 strings, each a `uint32` character count, the
+characters, and a NUL. The second string is the stored path; version 3 adds a
+resolved path, used when the stored path is missing.
+
+A path containing `<UDIM>` names a UDIM tile set. The resolver finds the set
+through tile 1001, or the lowest tile present, and Blender loads it as a tiled
+image.
 
 Absolute source paths usually refer to another machine. The trailing
 directories are often still meaningful, because source depots tend to move as
@@ -609,9 +763,12 @@ faces.
 
 ## Known gaps
 
-- Native Skin weights, bone reconstruction, and modifier-stack evaluation.
+- Real-file confirmation of the Skin, Morpher, and saved-normal layouts.
+- Skin envelopes, Skin bones that are not scene nodes, and more than one Skin
+  in a stack.
 - Character Studio Physique weights and link-tree/Biped reconstruction.
-- Authored explicit normals and Edit Normals modifier data.
+- Edit Normals above modifiers that change the topology.
+- Tube and Capsule slices, and MAX's own Text glyph layout.
 - Smoothing groups outside the confirmed Editable Mesh `0x0912` and Editable
   Poly `0x011A` variants.
 - N-gon boundary and hidden-edge semantics in every Editable Poly version.

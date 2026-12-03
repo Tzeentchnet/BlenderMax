@@ -37,6 +37,27 @@ from .max_animation import (
     sample_transform,
 )
 from .max_materials import TextureResolver, clear_texture_cache
+from .max_primitives import (
+    CAPSULE,
+    GEOSPHERE,
+    TUBE,
+    build_capsule,
+    build_geosphere,
+    build_tube,
+    get_primitive_parameters,
+)
+from . import max_report
+from .max_report import note
+from . import max_normals
+from . import max_rig
+from . import max_scene_objects
+from .max_scene_objects import (
+    CAMERA_TYPES,
+    PHOTOMETRIC_SHAPES,
+    SHAPE_TYPES,
+    STANDARD_LIGHTS,
+    TEXT_PLUS,
+)
 from .max_uvwmap import (
     PB_MAPTYPE,
     SUPPORTED_MAP_TYPES,
@@ -80,9 +101,6 @@ BIPED_ANIM = 0x78C6B2A6B147369  # Biped SubAnim
 EDIT_MESH = 0x00000000E44F10B3  # Editable Mesh
 EDIT_POLY = 0x192F60981BF8338D  # Editable Poly
 POLY_MESH = 0x000000005D21369A  # PolyMeshObject
-CAMERA = 0x0000000000001002  # Camera
-OMNI_LIGHT = 0x0000000000001011  # Omni
-DIRECT_LIGHT = 0x0000000000001013  # Free Direct
 CAMERA_TARGET = 0x0000000000001020  # Camera Target
 LAYER_MTL = 0x8425554E65486584  # CoronaLayeredMtl
 COPHY_MTL = 0x871517206912AB89  # CoronaPhysicalMtl
@@ -110,6 +128,8 @@ VTWO_MTL = 0x11731B4B6066686A  # VRay2SidedMtl
 SHEL_MTL = 0x0000000046EE536A  # Shellac
 BOOLEAN = 0x1BBAC5F7BC209AF  # Boolean
 DUMMY = 0x0000000000876234  # Dummy
+LAYER = 0x1DBA1DF07E9858FE  # Layer (Max 5 and later)
+BONE_OBJECT = 0x2ECCA84028BF6E8D  # Bone (Max 4 and later)
 MARKER = 0x06AAFA23024C2C25  # Marker helper
 POINT_HELPER = 0x0000000000002013  # Point helper
 PLANE = 0x77566F65081F1DFC  # Plane
@@ -140,9 +160,14 @@ SCENE_LIST = []
 
 object_list = []
 face_sources = {}  # Blender mesh pointer -> (MAX face count, kept MAX face indices)
-parent_dict = {}
-matrix_dict = {}
-target_dict = {}
+camera_sources = {}  # Blender camera object name -> (MAX camera object, class ID)
+offset_dict = {}  # object name -> MAX object offset kept outside the data (text)
+instance_meshes = {}  # (MAX object, material, offset) -> shared Blender mesh
+edit_mesh_outputs = set()  # pointers of meshes rebuilt by an Edit Mesh modifier
+import_options = {"use_layers": True}
+parent_dict = {}  # MAX node -> parent node
+matrix_dict = {}  # MAX node -> local transform matrix
+target_dict = {}  # MAX node -> Look At target node
 
 
 def get_valid_name(name):
@@ -345,8 +370,8 @@ class MaxFileDirEntry:
         elif child_sid >= len(self.maxfile.direntries):
             # Truncated directory stream: the sibling tree points past the
             # last stored entry. Keep the entries that are readable.
-            print("\tOLEWarning: directory entry %d out of range (%d entries)"
-                  % (child_sid, len(self.maxfile.direntries)))
+            note("OLE", "directory entry %d out of range (%d entries)"
+                 % (child_sid, len(self.maxfile.direntries)), node="")
             return
         else:
             child = self.maxfile._load_direntry(child_sid)
@@ -548,7 +573,7 @@ class ImportMaxFile:
         try:
             self.fp.seek(self.sectorsize * (sect + 1))
         except:
-            print('IndexError: Sector index out of range')
+            note("OLE", "sector index %d out of range" % sect, node="")
         sector = self.fp.read(self.sectorsize)
         return sector
 
@@ -675,6 +700,7 @@ class ByteArrayChunk(MaxChunk):
             self.data = metadict
 
     def set_data(self, data):
+        self.raw_data = data
         if (self.types in TYP_NAME):
             self.set_string(data)
         elif (self.types in TYP_LINK):
@@ -907,18 +933,92 @@ def get_dll(chunk):
     return None
 
 
-def get_metadata(index):
+def get_metadata(reference):
+    """Asset path for a bitmap's asset reference, or None.
+
+    ``reference`` is the raw reference (16-byte asset GUID or a 4-byte
+    word) or a legacy integer index.
+    """
     global META_DATA
+    if isinstance(META_DATA, dict):
+        if not isinstance(reference, bytes):
+            return None
+        if len(reference) >= 16 and reference[:16] in META_DATA:
+            return META_DATA[reference[:16]]
+        # Some layouts keep one GUID word; use it only when unambiguous.
+        word = reference[-4:]
+        matches = {path for uid, path in META_DATA.items() if word in (uid[:4], uid[-4:])}
+        return matches.pop() if len(matches) == 1 else None
+    if isinstance(reference, bytes):
+        if len(reference) < 4:
+            return None
+        reference = struct.unpack_from("<I", reference, len(reference) - 4)[0]
     pathdata = META_DATA[0].data if META_DATA else None
-    if pathdata:
-        pathname = pathdata.get(index)
+    if isinstance(pathdata, dict):
+        pathname = pathdata.get(reference)
         if pathname is None:
             for key, uid in pathdata.items():
-                if index in uid[2]:
+                if len(uid) > 2 and reference in uid[2]:
                     return uid[0][1]
         else:
             return pathname[0][1]
-    return pathdata
+    return None
+
+
+def read_asset_paths(data, version, directory):
+    """GUID -> path from FileAssetMetaData2/3 (Max 2010 and later).
+
+    Each record is a 16-byte asset GUID followed by ``version`` counted
+    UTF-16 strings (u32 character count, characters, NUL). Field 1 is the
+    stored path; version 3 adds a resolved path in field 2, used when it
+    exists and the stored path does not. Ported from FengLvv/io_scene_max.
+    """
+    paths = {}
+    offset = 0
+    while offset < len(data):
+        asset_id = data[offset:offset + 16]
+        if len(asset_id) != 16:
+            raise ValueError("truncated asset GUID")
+        offset += 16
+        fields = []
+        for _ in range(version):
+            if offset + 4 > len(data):
+                raise ValueError("truncated asset path table")
+            length = struct.unpack_from('<I', data, offset)[0]
+            offset += 4
+            end = offset + length * 2
+            if end + 2 > len(data) or data[end:end + 2] != b'\0\0':
+                raise ValueError("invalid length or terminator in asset path table")
+            fields.append(data[offset:end].decode('utf-16-le', errors='replace'))
+            offset = end + 2
+        path = fields[1] if len(fields) > 1 else ""
+        if version == 3 and fields[2]:
+            resolved = Path(fields[2].replace('\\', '/'))
+            if not path or (resolved.is_absolute() and resolved.is_file()
+                            and not (directory / path.replace('\\', '/')).is_file()):
+                path = fields[2]
+        if path:
+            paths[asset_id] = path
+    return paths
+
+
+def read_meta_data(maxfile, filename):
+    """Asset paths: FileAssetMetaData3/2 by name, else the legacy table."""
+    names = {entry.name.casefold(): entry.name for entry in maxfile.direntries if entry is not None}
+    for version in (3, 2):
+        name = names.get("fileassetmetadata%d" % version)
+        if name is None:
+            continue
+        try:
+            with maxfile.openstream(name) as stream:
+                return read_asset_paths(stream.read(), version, Path(filename).absolute().parent)
+        except (OSError, ValueError, struct.error) as exc:
+            note("Texture", "asset path table unreadable: %s" % exc, node="")
+            break
+    metasid = min(max(entry.sid for entry in maxfile.direntries if entry is not None), 11)
+    if metasid < 0xA:
+        return []
+    return read_chunks(maxfile, maxfile.direntries[metasid].name, superId=metasid)
 
 
 def get_guid(chunk):
@@ -1109,7 +1209,7 @@ def get_point(floatval, default=0.0):
             try:
                 return flv.get_first(0x2501).data[0]
             except:
-                print("SyntaxError: %s - assuming 0.0!\n" % (floatval))
+                note("Controller", "unreadable Bezier Float value; assuming 0.0")
         return default
     if (uid == FLOAT_POINT):  # Float Wire
         flv = get_references(floatval)[0]
@@ -1244,9 +1344,7 @@ def get_bitmap(chunk):
                         if (block.children and get_guid(block) == 0x3333):
                             matlib = block.children[0]
         if (matlib and matlib.data):
-            idsize = len(matlib.data[:-4])
-            metaidx = get_longs(matlib.data, idsize, len(matlib.data[idsize:]) // 4)[0]
-            pathstring = get_metadata(metaidx[0])
+            pathstring = get_metadata(matlib.data) if isinstance(matlib.data, bytes) else None
         return pathstring
     return None
 
@@ -1263,8 +1361,7 @@ def get_texmap(chunk):
             view = next(
                 (ck.children[3] for ck in prop.children if ck.types == 3), None)
             if view:
-                uid = get_long(view.children[0].data, 0)[0] 
-                texpath = get_metadata(uid)
+                texpath = get_metadata(view.children[0].data)
     return texpath
 
 
@@ -1283,7 +1380,7 @@ def get_rgb(colors, idx):
     prop = get_property(colors, idx)
     if (prop is not None):
         if not isinstance(prop.data, bytes) or len(prop.data) < 16:
-            print("\tMaterialWarning: RGB property 0x%X has no inline color" % idx)
+            note("Material", "RGB property 0x%X has no inline color" % idx)
             return None
         siz = len(prop.data) - 16
         rgb, offset = get_floats(prop.data, siz, 3)
@@ -1295,7 +1392,7 @@ def get_color(colors, idx):
     prop = get_property(colors, idx)
     if (prop is not None):
         if not isinstance(prop.data, bytes) or len(prop.data) < 12:
-            print("\tMaterialWarning: color property 0x%X has no inline color" % idx)
+            note("Material", "color property 0x%X has no inline color" % idx)
             return None
         siz = len(prop.data) - 12
         col, offset = get_floats(prop.data, siz, 3)
@@ -1307,7 +1404,7 @@ def get_value(value, idx):
     prop = get_property(value, idx)
     if (prop is not None):
         if not isinstance(prop.data, bytes) or len(prop.data) < 4:
-            print("\tMaterialWarning: value property 0x%X has no inline value" % idx)
+            note("Material", "value property 0x%X has no inline value" % idx)
             return None
         siz = len(prop.data) - 4
         val, offset = get_float(prop.data, siz)
@@ -1360,7 +1457,7 @@ def get_standard_material(refs):
             if (normalmap is not None):
                 material.set('normalmap', Path(normalmap).name)
     except Exception as exc:
-        print("\t'StandardMtl' Error:", exc)
+        note("Material", "StandardMtl could not be read: %s" % exc)
     return material
 
 
@@ -1437,7 +1534,7 @@ def get_standard_surface(arnold):
                         if normalmap:
                             material.set('normalmap', Path(normalmap).name)
     except Exception as exc:
-        print("\t'StandardSurface' Error:", exc)
+        note("Material", "StandardSurface could not be read: %s" % exc)
     return material
 
 
@@ -1470,7 +1567,7 @@ def get_physical_material(phys):
         if (normalmap is not None):
             material.set('normalmap', Path(normalmap).name)
     except Exception as exc:
-        print("\t'PhysicalMtl' Error:", exc)
+        note("Material", "PhysicalMtl could not be read: %s" % exc)
     return material
 
 
@@ -1499,7 +1596,7 @@ def get_raytrace_material(rays):
             material.set('glossines', get_value(values, 0x03))
             material.set('opacity', 1.0 - get_value(values, 0x04))
     except Exception as exc:
-        print("\t'RaytraceMtl' Error:", exc)
+        note("Material", "RaytraceMtl could not be read: %s" % exc)
     return material
 
 
@@ -1536,7 +1633,7 @@ def get_vray_material(vray):
                 if (normalmap is not None):
                     material.set('normalmap', Path(normalmap).name)
     except Exception as exc:
-        print("\t'VrayMtl' Error:", exc)
+        note("Material", "VrayMtl could not be read: %s" % exc)
     return material
 
 
@@ -1575,7 +1672,7 @@ def get_corona_material(mtl):
                 if (normalmap is not None):
                     material.set('normalmap', Path(normalmap).name)
     except Exception as exc:
-        print("\t'CoronaMtl' Error:", exc)
+        note("Material", "CoronaMtl could not be read: %s" % exc)
     return material
 
 
@@ -1612,7 +1709,7 @@ def get_skinhair_material(mtl):
                 if (normalmap is not None):
                     material.set('normalmap', Path(normalmap).name)
     except Exception as exc:
-        print("\t'CoronaSkinMtl' Error:", exc)
+        note("Material", "CoronaSkinMtl could not be read: %s" % exc)
     return material
 
 
@@ -1651,7 +1748,7 @@ def get_corophysical_material(mtl):
                 if (normalmap is not None):
                     material.set('normalmap', Path(normalmap).name)
     except Exception as exc:
-        print("\t'CoronaPhysicalMtl' Error:", exc)
+        note("Material", "CoronaPhysicalMtl could not be read: %s" % exc)
     return material
 
 
@@ -1856,9 +1953,10 @@ def remap_material_indices(indices, slot_map):
         else:
             remapped[indices == material_id] = slot
     if missing:
-        print(
-            "\tMaterialWarning: no Multi/Sub material for face IDs %s"
-            % ", ".join(str(material_id + 1) for material_id in missing)
+        note(
+            "Material",
+            "no Multi/Sub material for face IDs %s"
+            % ", ".join(str(material_id + 1) for material_id in missing),
         )
     return remapped
 
@@ -2258,9 +2356,10 @@ def apply_smoothing_groups(shape, smoothing_groups):
     if not len(groups):
         return shape
     if len(groups) != len(shape.polygons):
-        print(
-            "\tSmoothingWarning: %d smoothing groups for %d polygons in '%s'; "
-            "smoothing skipped" % (len(groups), len(shape.polygons), shape.name)
+        note(
+            "Smoothing",
+            "%d smoothing groups for %d polygons; smoothing skipped"
+            % (len(groups), len(shape.polygons)),
         )
         return shape
 
@@ -2402,13 +2501,13 @@ def draw_maps(shape, maps, meshname):
         coords, faces = maps[channel]
         values, problem = map_corner_values(coords, faces, polygon_sizes)
         if values is None:
-            print("\tMapWarning: skipped map channel %d of '%s': %s" % (channel, meshname, problem))
+            note("Map", "skipped map channel %d: %s" % (channel, problem))
             continue
         problem = draw_map(shape, channel, values, alpha)
         if channel == MAP_ALPHA:
             alpha = values[:, 0]
         if problem:
-            print("\tMapWarning: '%s': %s" % (meshname, problem))
+            note("Map", problem)
     return shape
 
 
@@ -2431,7 +2530,7 @@ def create_shape(context, settings, node, mesh, mat):
         meshname = name.data
     removed = sanitize_faces(mesh)
     if removed:
-        print("\tMeshWarning: removed %d degenerate faces from '%s'" % (removed, meshname))
+        note("Mesh", "removed %d degenerate faces" % removed)
     meshobject = draw_shape(meshname, mesh, mesh.faces)
     face_sources[meshobject.as_pointer()] = mesh.face_source
     if ('UV' in obtypes and mesh.maps):
@@ -2452,7 +2551,7 @@ def create_shape(context, settings, node, mesh, mat):
                 )
                 obj.data.polygons.foreach_set("material_index", material_indices)
             except Exception as exc:
-                print('\tArrayLengthMismatchError: %s' % exc)
+                note("Material", "material IDs not applied: %s" % exc)
     object_list.append(obj)
     return object_list
 
@@ -2460,24 +2559,38 @@ def create_shape(context, settings, node, mesh, mat):
 def create_dummy_object(context, node, uid):
     dummy = bpy.data.objects.new(get_node_name(node), None)
     dummy.empty_display_type = 'SINGLE_ARROW' if uid == BIPED_OBJ else 'PLAIN_AXES'
+    if uid == BONE_OBJECT:
+        dummy["max_bone"] = True
     context.view_layer.active_layer_collection.collection.objects.link(dummy)
     return dummy
 
 
-def create_camera_object(context, node):
+def create_camera_object(context, node, source, uid):
     name = get_node_name(node)
-    camera = bpy.data.cameras.new(name)
-    obj = bpy.data.objects.new(name, camera)
+    obj = bpy.data.objects.new(name, max_scene_objects.create_camera(name))
     context.view_layer.active_layer_collection.collection.objects.link(obj)
+    camera_sources[obj.name] = (source, uid)
     return obj
 
 
-def create_light_object(context, node, light_type):
+def create_light_object(context, node, source, uid):
     name = get_node_name(node)
-    light = bpy.data.lights.new(name, light_type)
+    light = max_scene_objects.create_light(name, source, uid)
     obj = bpy.data.objects.new(name, light)
     context.view_layer.active_layer_collection.collection.objects.link(obj)
     return obj
+
+
+def create_shape_object(context, node, source, uid):
+    name = get_node_name(node)
+    try:
+        data = max_scene_objects.create_shape_data(name, source, uid)
+    except (ValueError, TypeError, IndexError) as exc:
+        note("Shape", "skipped: %s" % exc)
+        return []
+    obj = bpy.data.objects.new(name, data)
+    context.view_layer.active_layer_collection.collection.objects.link(obj)
+    return [obj]
 
 
 def _chunk_int(chunk):
@@ -2491,7 +2604,7 @@ def _read_map(channel, read_coords, coords_chunk, read_faces, faces_chunk):
     try:
         return read_coords(coords_chunk), read_faces(faces_chunk)
     except (struct.error, ValueError, TypeError) as exc:
-        print("\tMapWarning: unreadable map channel %d: %s" % (channel, exc))
+        note("Map", "unreadable map channel %d: %s" % (channel, exc))
         return None
 
 
@@ -2541,7 +2654,7 @@ def read_mesh_map_channels(meshchunk, face_count):
     unnumbered = [group for group in groups if group[0] is None]
     if unnumbered:
         if channel_count is None or channel_count - len(unnumbered) < 0:
-            print("\tMapWarning: %d map channel groups without a channel number" % len(unnumbered))
+            note("Map", "%d map channel groups without a channel number" % len(unnumbered))
         else:
             first = channel_count - len(unnumbered)
             for offset, group in enumerate(unnumbered):
@@ -2678,12 +2791,12 @@ def get_unwrap_uvs(modifier):
     count = struct.unpack_from("<I", count_chunk.data)[0]
     face_count = struct.unpack_from("<I", face_count_chunk.data)[0]
     if len(vertex_chunk.data) != count * 12 or len(face_chunk.data) != face_count * 12:
-        print("\tUnwrapWarning: inconsistent Unwrap UVW payload sizes")
+        note("Modifier", "inconsistent Unwrap UVW payload sizes")
         return None
     vertices = np.frombuffer(vertex_chunk.data, dtype="<f4").reshape(-1, 3)
     faces = np.frombuffer(face_chunk.data, dtype="<u4").reshape(-1, 3)
     if len(faces) and faces.max() >= count:
-        print("\tUnwrapWarning: Unwrap UVW face index out of range")
+        note("Modifier", "Unwrap UVW face index out of range")
         return None
     return vertices, faces
 
@@ -2950,6 +3063,7 @@ def apply_edit_mesh(obj, edit):
     apply_smoothing_groups(new, np.asarray(smoothing, dtype=np.uint32))
     new.update()
     face_sources[new.as_pointer()] = (len(edit["alive_faces"]), np.asarray(kept, dtype=np.int64))
+    edit_mesh_outputs.add(new.as_pointer())
     obj.data = new
     face_sources.pop(mesh.as_pointer(), None)
     bpy.data.meshes.remove(mesh)
@@ -3044,20 +3158,22 @@ def create_shell(context, settings, node, shell, mat, mtx):
             for modifier in modifiers:
                 uid = get_guid(modifier)
                 if uid == SKIN_MODIFIER:
+                    if 'ARMATURE' in settings[1]:
+                        continue  # Imported by max_rig.import_skins.
                     labels.append("Skin weights")
+                elif uid == max_rig.MORPHER:
+                    continue  # Imported by max_rig.import_morphers.
                 elif (
                     uid == PHYSIQUE_MODIFIER
                     and get_super_id(modifier) == 0x810
                 ):
                     labels.append("Physique weights")
                 elif uid == EDIT_NORMALS_MODIFIER:
-                    labels.append("Edit Normals")
+                    continue  # Reported by apply_saved_normals.
                 else:
                     labels.append(get_cls_name(modifier))
-            print(
-                "\tModifierWarning: importing base geometry without applying %s"
-                % ", ".join(labels)
-            )
+            if labels:
+                note("Modifier", "not applied: %s" % ", ".join(labels))
     return created
 
 
@@ -3242,11 +3358,89 @@ def create_cone(context, settings, node, cone, mat, mtx):
     return created
 
 
+def create_geosphere(context, settings, node, geosphere, mat):
+    filename, obtypes, search, resolver = settings
+    parameters = get_primitive_parameters(geosphere, get_references, get_reference)
+    shape = build_geosphere(get_node_name(node), parameters, 'UV' in obtypes)
+    if shape is None:
+        note("Primitive", "GeoSphere parameters were not recognized")
+        return []
+    obj = bpy.data.objects.new(get_node_name(node), shape)
+    context.view_layer.active_layer_collection.collection.objects.link(obj)
+    if 'MATERIAL' in obtypes:
+        adjust_material(resolver, obj, mat)
+    return [obj]
+
+
+def create_rebuilt_primitive(context, settings, node, primitive, mat, builder, label):
+    parameters = get_primitive_parameters(primitive, get_references, get_reference)
+    mesh = Mesh3d()
+    if not builder(mesh, parameters, 'UV' in settings[1]):
+        note("Primitive", "%s parameters were not recognized" % label)
+        return []
+    return create_shape(context, settings, node, mesh, mat)
+
+
+def stored_mesh_layout(source):
+    """'TRI' or 'POLY' when another geometry class saves a standard mesh.
+
+    Some plug-in objects serialize their cached mesh with the Editable Mesh
+    (0x0914 vertices, 0x0912 faces) or Editable Poly (0x0100 vertices plus
+    face records) chunks inside 0x08FE. Ported from FengLvv/io_scene_max.
+    """
+    if get_super_id(source) != 0x10 or get_guid(source) == BONE_OBJECT:
+        return None
+    geometry = source.get_first(0x08FE)
+    if not getattr(geometry, 'children', None):
+        return None
+
+    def counted_records(kind, stride, minimum):
+        chunk = geometry.get_first(kind)
+        data = chunk.data if chunk is not None else None
+        if not isinstance(data, bytes) or len(data) < 4:
+            return False
+        count = struct.unpack_from('<I', data)[0]
+        return count >= minimum and len(data) == 4 + count * stride
+
+    if counted_records(0x0914, 12, 3) and counted_records(0x0912, 20, 1):
+        return 'TRI'
+    if not counted_records(0x0100, 16, 3):
+        return None
+    faces = geometry.get_first(0x011A)
+    if faces is not None and isinstance(faces.data, bytes) and len(faces.data) >= 22:
+        count, degree = struct.unpack_from('<II', faces.data)
+        if 0 < count <= (len(faces.data) - 4) // 18 and 3 <= degree <= (len(faces.data) - 10) // 4:
+            return 'POLY'
+    if counted_records(0x0108, 24, 1):
+        return 'POLY'
+    for chunk in geometry.children:
+        if chunk.types == 0x0118 and getattr(chunk, 'children', None):
+            indices = chunk.get_first(0x0110)
+            if (indices is not None and isinstance(indices.data, bytes) and len(indices.data) >= 16
+                    and len(indices.data) == 4 + struct.unpack_from('<I', indices.data)[0] * 4):
+                return 'POLY'
+        if chunk.types == 0x0310 and isinstance(chunk.data, bytes) and len(chunk.data) >= 16:
+            if 3 <= struct.unpack_from('<I', chunk.data)[0] <= (len(chunk.data) - 4) // 4:
+                return 'POLY'
+    return None
+
+
+def create_stored_mesh(context, settings, node, msh, mat):
+    layout = stored_mesh_layout(msh)
+    if layout is None:
+        return []
+    reader = create_editable_poly if layout == 'POLY' else create_editable_mesh
+    created = reader(context, settings, node, msh, mat)
+    if created:
+        note("Object", "read the standard saved mesh of %s" % get_cls_name(msh))
+    return created
+
+
 def create_skipable(context, node, skip):
     name = node.get_first(0x0962)
     if name is not None:
         name = name.data
-        print("\tskipping %s '%s'... " % (skip, name))
+        note("Object", "skipped unsupported %s" % skip)
     return []
 
 
@@ -3271,63 +3465,184 @@ def create_mesh(context, settings, node, msh, mat, mtx):
             created = create_cone(context, settings, node, msh, mat, mtx)
         elif (uid == PLANE and 'PRIMITIVE' in settings[1]):
             created = create_plane(context, settings, node, msh, mat, mtx)
+        elif (uid == GEOSPHERE and 'PRIMITIVE' in settings[1]):
+            created = create_geosphere(context, settings, node, msh, mat)
+        elif (uid == CAPSULE and 'PRIMITIVE' in settings[1]):
+            created = create_rebuilt_primitive(
+                context, settings, node, msh, mat, build_capsule, "Capsule")
+        elif (uid == TUBE and 'PRIMITIVE' in settings[1]):
+            created = create_rebuilt_primitive(
+                context, settings, node, msh, mat, build_tube, "Tube")
         elif (uid in {0x2032, 0x2033}):
             created = create_shell(context, settings, node, msh, mat, mtx)
         elif (uid in {DUMMY, MARKER, POINT_HELPER} and 'EMPTY' in settings[1]):
             created = [create_dummy_object(context, node, uid)]
-        elif (uid == BIPED_OBJ and 'ARMATURE' in settings[1]):
+        elif (uid in {BIPED_OBJ, BONE_OBJECT} and 'ARMATURE' in settings[1]):
             created = [create_dummy_object(context, node, uid)]
-        elif (uid == CAMERA and 'CAMERA' in settings[1]):
-            created = [create_camera_object(context, node)]
+        elif (uid in CAMERA_TYPES and get_super_id(msh) == 0x20 and 'CAMERA' in settings[1]):
+            created = [create_camera_object(context, node, msh, uid)]
         elif (uid == CAMERA_TARGET and 'CAMERA' in settings[1]):
             created = [create_dummy_object(context, node, uid)]
-        elif (uid == OMNI_LIGHT and 'LIGHT' in settings[1]):
-            created = [create_light_object(context, node, 'POINT')]
-        elif (uid == DIRECT_LIGHT and 'LIGHT' in settings[1]):
-            created = [create_light_object(context, node, 'SUN')]
+        elif ((uid in STANDARD_LIGHTS or uid in PHOTOMETRIC_SHAPES)
+              and get_super_id(msh) == 0x30 and 'LIGHT' in settings[1]):
+            created = [create_light_object(context, node, msh, uid)]
+        elif (((uid in SHAPE_TYPES and get_super_id(msh) == 0x40) or uid == TEXT_PLUS)
+              and 'SHAPE' in settings[1]):
+            created = create_shape_object(context, node, msh, uid)
         elif (uid == BOOLEAN):
             boolrefs = get_references(get_references(msh)[0])
             for ref in boolrefs:
                 created, uid = create_mesh(context, settings, node, ref, mat, mtx)  
         else:
+            created = create_stored_mesh(context, settings, node, msh, mat)
             skip = SKIPPABLE.get(uid)
-            if (skip is not None):
+            if not created and skip is not None:
                 created = create_skipable(context, node, skip)
+            elif not created and get_super_id(msh) in {0x10, 0x20, 0x30, 0x40}:
+                note("Object", "skipped unsupported class %s" % get_cls_name(msh))
     return created, uid
+
+
+TOPOLOGY_KEEPING_MODIFIERS = {
+    UVW_MAP_MODIFIER, EDIT_NORMALS_MODIFIER, *UNWRAP_MODIFIERS,
+}
+
+
+def saved_base_object(msh):
+    """The base object under derived-object (modifier) wrappers."""
+    seen = set()
+    while msh is not None and get_guid(msh) in {0x2032, 0x2033}:
+        if id(msh) in seen:
+            return None
+        seen.add(id(msh))
+        refs = get_references(msh)
+        msh = refs[-1] if refs else None
+    return msh
+
+
+def apply_saved_normals(obj, msh, offset):
+    """Custom split normals from Edit Normals or the base normal spec."""
+    base = saved_base_object(msh)
+    if base is None or base.get_first(0x08FE) is None:
+        return False
+    uid = get_guid(base)
+    poly = uid in {EDIT_POLY, POLY_MESH} or (
+        uid != EDIT_MESH and stored_mesh_layout(base) == 'POLY')
+    pointer = obj.data.as_pointer()
+    try:
+        applied, message = max_normals.apply_saved_normals(
+            obj.data, msh, base, poly,
+            offset if offset is not None else mathutils.Matrix.Identity(4),
+            face_sources.get(pointer), pointer not in edit_mesh_outputs,
+            get_guid, get_references, TOPOLOGY_KEEPING_MODIFIERS,
+        )
+    except (AttributeError, IndexError, TypeError, ValueError, RuntimeError) as exc:
+        applied, message = False, "saved normals not applied: %s" % exc
+    if message:
+        note("Normals", message)
+    return applied
+
+
+def object_offset(node):
+    """The node's object offset (pivot) matrix, applied to its geometry."""
+    nodeloca = node.get_first(0x96A)
+    noderota = node.get_first(0x96B)
+    nodesize = node.get_first(0x96C)
+    quats = noderota.data if noderota else (0.0, 0.0, 0.0, 1.0)
+    pivot = mathutils.Vector(nodeloca.data if nodeloca else (0.0, 0.0, 0.0))
+    angle = max_quaternion(quats)
+    scale = max_scale_matrix(nodesize.data if nodesize else (1.0, 1.0, 1.0))
+    return mathutils.Matrix.Translation(pivot) @ angle.to_matrix().to_4x4() @ scale
+
+
+def get_layer_name(layer):
+    """Name of a Max 5+ layer (0x1010 holds UTF-8, older files UTF-16)."""
+    if layer is None or get_guid(layer) != LAYER:
+        return None
+    chunk = layer.get_first(0x1010)
+    raw = getattr(chunk, 'raw_data', None) if chunk is not None else None
+    if not isinstance(raw, bytes) or not raw:
+        return None
+    if len(raw) % 2 == 0 and raw[1::2].count(0) == len(raw) // 2:
+        name = raw.decode('utf-16-le', errors='replace')
+    else:
+        try:
+            name = raw.decode('utf-8')
+        except UnicodeDecodeError:
+            name = raw.decode('cp1252', errors='replace')
+    name = name.split('\0', 1)[0].strip()
+    return name if name and name != '0' else None
+
+
+def assign_layers(context, imported_nodes):
+    """Move objects on named layers into child collections of that name."""
+    parent = context.view_layer.active_layer_collection.collection
+    collections = {}
+    for node, nodename, objects in imported_nodes:
+        layer = get_matrix_mesh_material(node)[3]
+        name = get_layer_name(layer)
+        if name is None or not objects:
+            continue
+        collection = collections.get(id(layer))
+        if collection is None:
+            collection = bpy.data.collections.new(name)
+            parent.children.link(collection)
+            collections[id(layer)] = collection
+        for obj in objects:
+            if obj.name not in collection.objects:
+                collection.objects.link(obj)
+            if obj.name in parent.objects:
+                parent.objects.unlink(obj)
+    return collections
+
+
+def mark_group_heads(imported_nodes):
+    """Flag the empties that head a MAX group (node flag 0x40)."""
+    for node, nodename, objects in imported_nodes:
+        chunk = node.get_first(0x0960)
+        data = getattr(chunk, 'raw_data', None) if chunk is not None else None
+        if isinstance(data, bytes) and len(data) >= 8 and struct.unpack_from('<I', data, 4)[0] & 0x40:
+            for obj in objects:
+                if obj.type == 'EMPTY':
+                    obj['max_group_head'] = True
 
 
 def create_object(context, settings, node, transform):
     parent = get_node_parent(node)
     nodename = get_node_name(node)
-    parentname = get_node_name(parent)
+    max_report.set_node(nodename)
     prs, msh, mat, lyr = get_matrix_mesh_material(node)
-    created, uid = create_mesh(context, settings, node, msh, mat, prs)
-    created = [idx for ob, idx in enumerate(created) if idx not in created[:ob]]
-    for obj in created:
-        if obj.name != nodename:
-            parent_dict[obj.name] = parentname
-        if (transform and obj.type == 'MESH'):
-            nodeloca = node.get_first(0x96A)
-            noderota = node.get_first(0x96B)
-            nodesize = node.get_first(0x96C)
-            quats = noderota.data if noderota else (0.0, 0.0, 0.0, 1.0)
-            pivot = mathutils.Vector(nodeloca.data if nodeloca else (0.0, 0.0, 0.0))
-            angle = max_quaternion(quats)
-            scale = max_scale_matrix(
-                nodesize.data if nodesize else (1.0, 1.0, 1.0)
-            )
-            p_mtx = (
-                mathutils.Matrix.Translation(pivot)
-                @ angle.to_matrix().to_4x4()
-                @ scale
-            )
-            obj.data.transform(p_mtx)
-    matrix_dict[nodename] = create_matrix(prs)
-    parent_dict[nodename] = parentname
+    p_mtx = object_offset(node) if transform else None
+    # Instances reference the same object; with the same material and object
+    # offset they share one Blender mesh.
+    instance_key = None
+    if msh is not None:
+        offset_key = tuple(round(v, 6) for row in p_mtx for v in row) if p_mtx else None
+        instance_key = (id(msh), id(mat), offset_key)
+    shared = instance_meshes.get(instance_key)
+    if shared is not None:
+        obj = bpy.data.objects.new(nodename, shared)
+        context.view_layer.active_layer_collection.collection.objects.link(obj)
+        created = [obj]
+    else:
+        created, uid = create_mesh(context, settings, node, msh, mat, prs)
+        created = [idx for ob, idx in enumerate(created) if idx not in created[:ob]]
+        for obj in created:
+            if p_mtx is not None and obj.type in {'MESH', 'CURVE', 'FONT'}:
+                if obj.type == 'FONT':
+                    offset_dict[obj.name] = p_mtx
+                else:
+                    obj.data.transform(p_mtx)
+            if obj.type == 'MESH' and msh is not None:
+                apply_saved_normals(obj, msh, p_mtx)
+        if instance_key is not None and len(created) == 1 and created[0].type == 'MESH':
+            instance_meshes[instance_key] = created[0].data
+    matrix_dict[node] = create_matrix(prs)
+    parent_dict[node] = parent
     if get_guid(prs) == 0x2006:
         refs = get_references(prs)
         if refs and refs[0] is not None:
-            target_dict[nodename] = get_node_name(refs[0])
+            target_dict[node] = refs[0]
     return nodename, created
 
 
@@ -3346,7 +3661,7 @@ def import_animations(context, settings, imported_nodes, animation_options):
         try:
             tracks = extract_transform_tracks(prs, get_guid, get_references)
         except ValueError as exc:
-            print("\tAnimationError: %s '%s'" % (exc, nodename))
+            note("Animation", "transform animation skipped: %s" % exc, node=nodename)
             continue
         if not tracks.animated:
             continue
@@ -3397,15 +3712,15 @@ def import_animations(context, settings, imported_nodes, animation_options):
     if action is not None or (start_tick is not None and end_tick is not None):
         scene.frame_set(scene.frame_start)
     if unsupported:
-        print(
-            "\tAnimationWarning: unsupported controllers: %s"
-            % ", ".join(sorted(unsupported))
+        note(
+            "Animation",
+            "unsupported transform controllers: %s" % ", ".join(sorted(unsupported)),
+            node="",
         )
     return action
 
 
 def make_scene(context, settings, mscale, transform, parent, animation_options):
-    imported = []
     imported_nodes = []
     for chunk in parent.children:
         if (
@@ -3415,36 +3730,44 @@ def make_scene(context, settings, mscale, transform, parent, animation_options):
         ) or get_node_parent(chunk):
             try:
                 nodename, created = create_object(context, settings, chunk, transform)
-                imported.append((nodename, created))
                 imported_nodes.append((chunk, nodename, created))
             except Exception as exc:
-                print("\tImportError: %s %s" % (exc, chunk), get_node_name(chunk))
+                traceback.print_exc()
+                note("Error", "import failed: %s" % exc, node=get_node_name(chunk))
 
-    # Apply matrix and assign parents to objects
-    objects = dict(imported)
-    for idx, objs in objects.items():
-        pt_name = parent_dict.get(idx)
-        parents = objects.get(pt_name)
-        obj_mtx = matrix_dict.get(idx, mathutils.Matrix())
-        prt_mtx = matrix_dict.get(pt_name, mathutils.Matrix())
+    max_report.set_node(None)
+    if import_options.get("use_layers", True):
+        assign_layers(context, imported_nodes)
+    mark_group_heads(imported_nodes)
+
+    # Apply matrix and assign parents to objects. Nodes, not names, are the
+    # keys: several MAX nodes may share a name.
+    objects = {node: objs for node, nodename, objs in imported_nodes}
+    for node, nodename, objs in imported_nodes:
+        parent_node = parent_dict.get(node)
+        parents = objects.get(parent_node)
+        obj_mtx = matrix_dict.get(node, mathutils.Matrix())
+        prt_mtx = matrix_dict.get(parent_node, mathutils.Matrix())
         for obj in objs:
             if parents:
                 try:
                     obj.parent = parents[0]
                 except TypeError as te:
-                    print("\tTypeError: %s '%s'" % (te, pt_name))
+                    note("Hierarchy", "parent %r not assigned: %s"
+                         % (get_node_name(parent_node), te), node=nodename)
             if obj_mtx:
                 if obj.parent and obj.parent.empty_display_type != 'SINGLE_ARROW':
                     trans_mtx = obj.parent.matrix_world @ obj_mtx
                 else:
                     trans_mtx = prt_mtx @ obj_mtx
                 if transform:
-                    obj.matrix_world = trans_mtx
+                    offset = offset_dict.get(obj.name)
+                    obj.matrix_world = trans_mtx if offset is None else trans_mtx @ offset
                 obj.matrix_world = mscale @ obj.matrix_world
 
-    for source_name, target_name in target_dict.items():
-        sources = objects.get(source_name, ())
-        targets = objects.get(target_name, ())
+    for source_node, target_node in target_dict.items():
+        sources = objects.get(source_node, ())
+        targets = objects.get(target_node, ())
         if not targets:
             continue
         for obj in sources:
@@ -3455,14 +3778,69 @@ def make_scene(context, settings, mscale, transform, parent, animation_options):
             constraint.target = targets[0]
             constraint.track_axis = 'TRACK_NEGATIVE_Z'
             constraint.up_axis = 'UP_Y'
+    finalize_cameras(objects, mscale)
+    import_deformers(context, settings, objects, mscale, transform, animation_options)
     import_animations(context, settings, imported_nodes, animation_options)
+
+
+def import_deformers(context, settings, objects, mscale, transform, animation_options):
+    """Morpher shape keys and the Skin armature, once objects are placed."""
+    animation = None
+    if animation_options.get("enabled"):
+        animation = (animation_options["fps"], animation_options["frame_offset"])
+    for node, objs in objects.items():
+        msh = get_matrix_mesh_material(node)[1]
+        if msh is None or get_guid(msh) not in {0x2032, 0x2033}:
+            continue
+        max_report.set_node(get_node_name(node))
+        try:
+            for obj in objs:
+                if obj.type == 'MESH':
+                    max_rig.import_morphers(
+                        obj, msh, object_offset(node) if transform else None, animation,
+                        get_guid, get_super_id, get_references, get_reference,
+                    )
+        except (AttributeError, IndexError, TypeError, ValueError, RuntimeError) as exc:
+            note("Morpher", "shape keys skipped: %s" % exc)
+    max_report.set_node(None)
+    if 'ARMATURE' in settings[1] and transform:
+        context.view_layer.update()
+        max_rig.import_skins(
+            context, objects, mscale, get_guid, get_super_id, get_references,
+            get_matrix_mesh_material, get_node_name,
+        )
+
+
+def finalize_cameras(objects, mscale):
+    """Lens, projection and clipping, once positions and scale are known."""
+    length_scale = mscale.col[0].xyz.length
+    for node, objs in objects.items():
+        nodename = get_node_name(node)
+        for obj in objs:
+            entry = camera_sources.get(obj.name) if obj.type == 'CAMERA' else None
+            if entry is None:
+                continue
+            source, uid = entry
+            target_distance = None
+            targets = objects.get(target_dict.get(node), ())
+            if targets:
+                target_distance = (
+                    targets[0].matrix_world.translation - obj.matrix_world.translation
+                ).length
+            try:
+                max_report.set_node(nodename)
+                max_scene_objects.finalize_camera(
+                    obj.data, source, uid, target_distance, length_scale)
+            except (AttributeError, IndexError, TypeError, ValueError) as exc:
+                note("Camera", "parameters unreadable: %s" % exc)
+            finally:
+                max_report.set_node(None)
 
 
 def read_scene(context, maxfile, settings, mscale, transform, animation_options):
     global SCENE_LIST, META_DATA
-    metasid = min(max(entry.sid for entry in maxfile.direntries if entry is not None), 11)
     SCENE_LIST = read_chunks(maxfile, 'Scene', SceneChunk)
-    META_DATA = read_chunks(maxfile, maxfile.direntries[metasid].name, superId=metasid) if metasid >= 0xA else []
+    META_DATA = read_meta_data(maxfile, settings[0])
     make_scene(context, settings, mscale, transform, SCENE_LIST[0], animation_options)
     # For debug: Print directory
     # print('Directory', maxfile.direntries[0].kids_dict.keys())
@@ -3480,6 +3858,7 @@ def read(context, filename, mscale, obtypes, search, transform, texture_director
         prefer_source_directory=prefer_source_textures,
     )
     settings = filename, obtypes, search, resolver
+    max_report.begin_file(filename)
     with ImportMaxFile(filename) as maxfile:
         read_class_data(maxfile, filename)
         read_config(maxfile, filename)
@@ -3506,12 +3885,18 @@ def load(operator, context, files=None, directory="", filepath="", scale_objects
          use_image_search=True, texture_directory="", object_filter=None, use_apply_matrix=True,
          use_animation=True, use_scene_fps=True, animation_fps=30.0,
          animation_sampling='BAKE', frame_offset=0.0, global_matrix=None,
-         prefer_source_textures=False):
+         prefer_source_textures=False, use_layers=True):
 
     parent_dict.clear()
     matrix_dict.clear()
     target_dict.clear()
     face_sources.clear()
+    camera_sources.clear()
+    offset_dict.clear()
+    instance_meshes.clear()
+    edit_mesh_outputs.clear()
+    max_report.clear()
+    import_options["use_layers"] = use_layers
 
     if context.window:
         context.window.cursor_set('WAIT')
@@ -3528,6 +3913,7 @@ def load(operator, context, files=None, directory="", filepath="", scale_objects
             'ARMATURE',
             'CAMERA',
             'LIGHT',
+            'SHAPE',
         }
 
     default_layer = context.view_layer.active_layer_collection.collection
@@ -3562,9 +3948,18 @@ def load(operator, context, files=None, directory="", filepath="", scale_objects
                 animation_options=animation_options,
                 prefer_source_textures=prefer_source_textures,
             )
+        report = max_report.publish()
+        if report is not None:
+            operator.report(
+                {'WARNING'},
+                "MAX import finished with %d notes; see the '%s' text"
+                % (len(max_report.entries()), report.name),
+            )
         return {'FINISHED'}
     except Exception as exc:
         traceback.print_exc()
+        note("Error", "import failed: %s" % exc, node="")
+        max_report.publish()
         operator.report({'ERROR'}, "MAX import failed: %s" % exc)
         return {'CANCELLED'}
     finally:
@@ -3572,6 +3967,10 @@ def load(operator, context, files=None, directory="", filepath="", scale_objects
         matrix_dict.clear()
         target_dict.clear()
         face_sources.clear()
+        camera_sources.clear()
+        offset_dict.clear()
+        instance_meshes.clear()
+        edit_mesh_outputs.clear()
         clear_texture_cache()
         active = context.view_layer.layer_collection.children.get(default_layer.name)
         if active is not None:

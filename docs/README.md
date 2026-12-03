@@ -28,7 +28,8 @@ not a promise that all files use the same layout.
   encoding.
 - [Scene data, geometry, and materials](scene-data.md) describes node
   references, known object class IDs, Editable Mesh and Editable Poly payloads,
-  UV data, and material assignment.
+  UV data, shapes, cameras, lights, layers, Skin, Morpher, saved normals,
+  texture paths, and material assignment.
 - [Transforms and animation](animation.md) describes MAX matrix conventions,
   pivot data, PRS controllers, key record layouts, scene timing, and current
   Character Studio limitations.

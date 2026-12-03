@@ -189,6 +189,13 @@ blocks can change independently of the 3ds Max release.
 
 ## Evidence required for Skin and explicit normals
 
+BlenderMax now decodes native Skin weights, Morpher channels, and saved
+normal specifications with layouts adapted from FengLvv/io_scene_max (see
+[scene data](scene-data.md#native-skin)). Neither test corpus contains these
+classes, so the decoders are checked only against synthetic chunks and
+validate every count and size before use. The comparison sets below are
+still the way to confirm them on real files.
+
 Native Skin (`0x000156660095C723`) and Character Studio Physique are distinct
 modifier classes with distinct local-data formats. Physique is class
 `(0x100, 0)` with superclass `0x810`; its documented `0x2506 -> 0x0989`
