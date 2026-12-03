@@ -1,11 +1,11 @@
 schema_version = "1.0.0"
 id = "blender_3dsmax"
 name = "Max Importer"
-version = "2.1.0"
+version = "2.1.1"
 tagline = "Modern Autodesk 3ds Max importer with materials and animation"
 maintainer = "BlenderMax contributors"
 type = "add-on"
-tags = ["Import-Export", "Mesh", "Material", "Animation"]
+tags = ["Import-Export"]
 blender_version_min = "5.2.0"
 license = ["SPDX:GPL-3.0-or-later"]
 website = "https://github.com/Tzeentchnet/BlenderMax"

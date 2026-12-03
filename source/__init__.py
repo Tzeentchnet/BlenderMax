@@ -4,9 +4,11 @@
 
 
 __author__ = "BlenderMax contributors; Sebastian Sille; Jens M. Plonka; Philippe Lagadec"
-__version__ = "2.1.0"
-__date__ = "28 Nov 2026"
+__version__ = "2.1.1"
+__date__ = "3 Dec 2026"
 
+
+_needs_reload = "bpy" in locals()
 
 import bpy
 from bpy_extras.io_utils import (
@@ -23,10 +25,21 @@ from bpy.props import (
     CollectionProperty,
 )
 
-if "bpy" in locals():
+from . import (
+    max_uvwmap,
+    max_materials,
+    max_animation,
+    import_max,
+)
+
+if _needs_reload:
     import importlib
-    if "import_max" in locals():
-        importlib.reload(import_max)
+    # Reload dependencies before import_max, which imports from them.
+    max_uvwmap = importlib.reload(max_uvwmap)
+    max_materials = importlib.reload(max_materials)
+    max_animation = importlib.reload(max_animation)
+    import_max = importlib.reload(import_max)
+    print("Add-on Reloaded")
 
 
 class BlenderMaxPreferences(bpy.types.AddonPreferences):
@@ -148,7 +161,6 @@ class ImportBlenderMax(bpy.types.Operator, ImportHelper):
         import_animation(layout, self)
 
     def execute(self, context):
-        from . import import_max
         keywords = self.as_keywords(ignore=("axis_forward", "axis_up", "filter_glob"))
         global_matrix = axis_conversion(from_forward=self.axis_forward, from_up=self.axis_up,).to_4x4()
         keywords["global_matrix"] = global_matrix
