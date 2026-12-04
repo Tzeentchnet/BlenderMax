@@ -30,7 +30,10 @@ from bpy_extras.node_shader_utils import PrincipledBSDFWrapper
 
 from .max_animation import (
     TICKS_PER_SECOND,
+    EULER_ORDERS,
     ActionBuilder,
+    euler_order,
+    euler_quaternion,
     extract_transform_tracks,
     max_quaternion,
     max_scale_matrix,
@@ -130,6 +133,7 @@ BOOLEAN = 0x1BBAC5F7BC209AF  # Boolean
 DUMMY = 0x0000000000876234  # Dummy
 LAYER = 0x1DBA1DF07E9858FE  # Layer (Max 5 and later)
 BONE_OBJECT = 0x2ECCA84028BF6E8D  # Bone (Max 4 and later)
+LEGACY_BONE = 0x00000000008A63C0  # Bone helper (Max 3 and earlier)
 MARKER = 0x06AAFA23024C2C25  # Marker helper
 POINT_HELPER = 0x0000000000002013  # Point helper
 PLANE = 0x77566F65081F1DFC  # Plane
@@ -2160,7 +2164,11 @@ def get_rotation(pos):
         uid = get_guid(pos)
         if (uid == 0x2012):  # Euler XYZ
             rot = get_bezier_floats(pos)
-            rotation = mathutils.Euler((rot[0], rot[1], rot[2])).to_quaternion()
+            order = euler_order(pos)
+            if not 0 <= order < len(EULER_ORDERS):
+                note("Controller", "unknown Euler axis order %d; using XYZ" % order)
+            if len(rot) >= 3:
+                rotation = euler_quaternion(rot[:3], order)
         elif (uid == 0x442313):  # TCB Rotation
             rot = pos.get_first(0x2504).data
             rotation = max_quaternion(rot)
@@ -2559,7 +2567,7 @@ def create_shape(context, settings, node, mesh, mat):
 def create_dummy_object(context, node, uid):
     dummy = bpy.data.objects.new(get_node_name(node), None)
     dummy.empty_display_type = 'SINGLE_ARROW' if uid == BIPED_OBJ else 'PLAIN_AXES'
-    if uid == BONE_OBJECT:
+    if uid in {BONE_OBJECT, LEGACY_BONE}:
         dummy["max_bone"] = True
     context.view_layer.active_layer_collection.collection.objects.link(dummy)
     return dummy
@@ -3477,7 +3485,7 @@ def create_mesh(context, settings, node, msh, mat, mtx):
             created = create_shell(context, settings, node, msh, mat, mtx)
         elif (uid in {DUMMY, MARKER, POINT_HELPER} and 'EMPTY' in settings[1]):
             created = [create_dummy_object(context, node, uid)]
-        elif (uid in {BIPED_OBJ, BONE_OBJECT} and 'ARMATURE' in settings[1]):
+        elif (uid in {BIPED_OBJ, BONE_OBJECT, LEGACY_BONE} and 'ARMATURE' in settings[1]):
             created = [create_dummy_object(context, node, uid)]
         elif (uid in CAMERA_TYPES and get_super_id(msh) == 0x20 and 'CAMERA' in settings[1]):
             created = [create_camera_object(context, node, msh, uid)]
@@ -3663,6 +3671,8 @@ def import_animations(context, settings, imported_nodes, animation_options):
         except ValueError as exc:
             note("Animation", "transform animation skipped: %s" % exc, node=nodename)
             continue
+        for float_class in tracks.unsupported_floats:
+            unsupported.add("float controller 0x%016X" % float_class)
         if not tracks.animated:
             continue
 
@@ -3675,6 +3685,7 @@ def import_animations(context, settings, imported_nodes, animation_options):
                 animation_options["fps"],
                 animation_options["frame_offset"],
                 animation_options["sampling"],
+                animation_options.get("current_tick") or 0,
             )
             if samples is not None:
                 action_builder.add_object(obj, samples)
@@ -3868,6 +3879,7 @@ def read(context, filename, mscale, obtypes, search, transform, texture_director
             file_animation_options["fps"] = float(timing["fps"])
         file_animation_options["start_tick"] = timing["start_tick"]
         file_animation_options["end_tick"] = timing["end_tick"]
+        file_animation_options["current_tick"] = timing["current_tick"]
         read_directory(maxfile, filename)
         read_class_directory(maxfile, filename)
         read_video_postqueue(maxfile, filename)

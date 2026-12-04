@@ -52,6 +52,7 @@ The table uses the combined 64-bit form
 | `0x0000000000876234` | Dummy helper |
 | `0x0000000000009125` | Character Studio Biped object |
 | `0x2ECCA84028BF6E8D` | Bone object (Max 4 and later) |
+| `0x00000000008A63C0` | Bone helper (Max 3 and earlier, superclass `0x50`) |
 | `0x1DBA1DF07E9858FE` | Layer (Max 5 and later) |
 | `0x77566F65081F1DFC` | Plane primitive |
 | `0x00000000A86C23DD` | Cone primitive |

@@ -88,9 +88,10 @@ Known combined class IDs:
 | `0x0000000000002006` | Look At | Confirmed in part |
 | `0x000000004B4B1002` | Position List | Confirmed first active reference |
 | `0x000000004B4B1003` | Rotation List | Confirmed first active reference |
-| `0xFFEE238A118F7E02` | Position Wire / Position XYZ | Confirmed wrapper |
+| `0xFFEE238A118F7E02` | Position XYZ | Confirmed, three float tracks |
+| `0x0000000000002012` | Euler XYZ | Confirmed, three float tracks |
 | `0x3A90416731381913` | Rotation Wire | Confirmed wrapper |
-| `0xFEEE238B118F7C01` | Scale Wire / Scale XYZ | Confirmed wrapper |
+| `0xFEEE238B118F7C01` | Scale XYZ | Confirmed, three float tracks |
 | `0x0000000000009154` | Biped slave controller | Static transform only |
 | `0x0000000000009156` | Biped vertical/horizontal/turn | Detected, animation unknown |
 | `0x0000000000003011` | Biped footsteps | Detected, animation unknown |
@@ -129,7 +130,64 @@ The current static decoder recognizes:
 | Scale | `0x2004` | Linear Scale |
 
 List and wire controllers are unwrapped through their references before the
-component value is read.
+component value is read. A Position XYZ or Scale XYZ class whose first
+reference is a whole-vector controller (Bezier/TCB Position, Position List,
+or a Bezier/TCB/Linear Scale) is treated as a wrapper around it.
+
+Static controller values (`0x2501`, `0x2503`, `0x2504`, `0x2505`) are the
+controller's value cached at the scene's **current tick** (`Config` `0x0070`),
+not at tick 0. On 154 animated nodes in four corpus scenes, the decoded curves
+evaluated at the current tick reproduce these cached values exactly, including
+two scenes saved with the time slider at the end of the animation. Animation
+samples are therefore rebased from the curve value at the current tick.
+
+## XYZ component controllers
+
+Position XYZ, Euler XYZ, and Scale XYZ hold three float sub-controllers,
+referenced in X, Y, Z order. Each is normally a Bezier Float (`0x2007`) and
+can sit behind a Float Wire (`0x71F11549498702E7`). A missing component uses
+its default (0 for position and rotation, 1 for scale). A float controller of
+another class contributes its cached `0x2501` value and is listed in the import
+report.
+
+Euler XYZ stores its axis order as an `int32` in chunk `0x1003`:
+
+| Value | Order | Value | Order | Value | Order |
+|---:|---|---:|---|---:|---|
+| 0 | XYZ | 3 | YXZ | 6 | XYX |
+| 1 | XZY | 4 | ZXY | 7 | YZY |
+| 2 | YZX | 5 | ZYX | 8 | ZXZ |
+
+The first axis is applied first. Angles are radians and, for order XYZ, are
+equivalent to Blender's `Euler(..., 'XYZ')`. Every Euler controller seen in
+the sampled corpora uses order 0 (15,416 controllers in 463 scenes); the
+other orders pair the i-th angle with the i-th axis of the order and have not
+been checked against a sample. Newer controllers that also carry chunks
+`0x204B` and `0x2535` occasionally store 101-104, which looks like 100 plus an
+order but is unconfirmed; values outside 0-8 fall back to XYZ and are listed
+in the import report.
+
+### Bezier Float keys
+
+| Chunk | Record bytes | Layout |
+|---:|---:|---|
+| `0x2516` | 20 | time, flags, value, in tangent, out tangent |
+| `0x2525` | 28 | as `0x2516`, then in length, out length |
+
+Tangents are value units per tick. As with the vector Bezier keys, the in
+tangent points backward in time, so a smooth key stores `in = -out`. Handle
+lengths are fractions of the segment duration; `0x2516` implies one third.
+
+Flag bits `7..9` hold the incoming and bits `10..12` the outgoing tangent
+type: 0 smooth, 1 linear, 2 step, 3 fast, 4 slow, 5 custom, 6 flat. Stored
+tangents are trusted except for linear (recomputed from the neighbouring key
+values, since the stored slope can be stale), flat (zero), and step (holds the
+segment's start value).
+
+A segment is a two-dimensional cubic Bezier in (time, value). Its time control
+points are `t0`, `t0 + out_length * span`, `t1 - in_length * span`, and `t1`;
+for one-third handles time is linear in the curve parameter, and otherwise the
+evaluator solves for the parameter by bisection.
 
 ## Animation key record header
 
@@ -206,6 +264,8 @@ Implausible FPS values and reversed ranges are rejected.
 BlenderMax currently evaluates:
 
 - Linear position and scale by component-wise linear interpolation.
+- Position XYZ, Euler XYZ, and Scale XYZ float tracks, including weighted
+  Bezier Float handle lengths. Euler samples are converted to quaternions.
 - Bezier position and scale with cubic control points reconstructed from the
   stored incoming and outgoing tangent slopes. Step outgoing tangents hold the
   preceding value.
@@ -235,7 +295,8 @@ writing Blender keys. **Source Keys** intentionally writes only the native key
 times and uses linear Blender interpolation, so it preserves values and timing
 but not nonlinear segment shapes.
 
-Weighted Bezier handle-length fields are not applied. TCB rotation currently
+Weighted Bezier handle-length fields are applied for Bezier Float keys only;
+the vector Bezier Position and Scale layouts still use one-third handles. TCB rotation currently
 uses the absolute key quaternions; the stored relative angle-axis metadata
 needed to retain explicit multi-revolution segments is not evaluated. For
 animated scale, tangent/TCB interpolation applies to the three scale values;
@@ -255,7 +316,7 @@ would produce plausible but invalid motion.
 
 ## Research priorities
 
-1. Decode and validate weighted Bezier handle lengths.
+1. Decode and validate weighted handle lengths on vector Bezier keys.
 2. Preserve TCB rotation relative angle-axis and multi-revolution segments.
 3. Establish active-controller selection rules for list controllers.
 4. Map additional constraint classes and their target/reference slots.

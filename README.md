@@ -85,6 +85,8 @@ texture discovery, and researcher-facing format documentation.
 - Linear Position/Rotation/Scale, legacy and modern Bezier Position/Scale, and
   TCB Position/Rotation/Scale key layouts, including Bezier tangent and TCB
   parameter evaluation during baked sampling.
+- Position XYZ, Euler XYZ, and Scale XYZ controllers built from Bezier Float
+  tracks, including weighted handle lengths and the Euler axis order.
 - Scene FPS and active-frame-range decoding from the MAX `Config` stream.
 - Source-key and baked-per-frame sampling modes.
 - One Blender 5.2 layered/slotted Action per imported MAX file, with one slot
@@ -136,8 +138,11 @@ Support is necessarily class- and version-specific.
 - **Source Keys** writes only native key times with linear Blender
   interpolation; use **Bake Every Frame** to reproduce evaluated Bezier and
   TCB curve shapes.
-- Weighted Bezier handle lengths and TCB rotation metadata for
-  multi-revolution segments are not evaluated yet.
+- Weighted handle lengths on Bezier Position and Scale keys, and TCB rotation
+  metadata for multi-revolution segments, are not evaluated yet.
+- XYZ sub-controllers other than Bezier Float (for example TCB or Noise
+  Float) contribute only their current value and are listed in the import
+  report.
 - Animated scale-axis shear is decomposed into Blender location, quaternion,
   and scale channels. Static scale-axis matrices retain the full affine
   transform.

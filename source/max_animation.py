@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import struct
 from dataclasses import dataclass, replace
 from typing import Callable, Iterable, Literal
 
@@ -33,6 +34,28 @@ LEGACY_BEZIER_POSITION_KEYS = 0x2524
 BEZIER_POSITION_KEYS = 0x2526
 BEZIER_SCALE_KEYS = 0x2528
 LEGACY_BEZIER_SCALE_KEYS = 0x2519
+
+POSITION_XYZ = POSITION_WIRE
+SCALE_XYZ = SCALE_WIRE
+EULER_XYZ = 0x0000000000002012
+BEZIER_FLOAT = 0x0000000000002007
+FLOAT_WIRE = 0x71F11549498702E7
+BEZIER_POSITION = 0x0000000000002008
+TCB_POSITION = 0x0000000000442312
+
+LEGACY_BEZIER_FLOAT_KEYS = 0x2516
+BEZIER_FLOAT_KEYS = 0x2525
+FLOAT_VALUE = 0x2501
+FLOAT_VALUE_CONTAINER = 0x7127
+EULER_ORDER = 0x1003
+
+# Bezier key tangent types, stored in flag bits 7..9 (in) and 10..12 (out).
+TANGENT_LINEAR = 1
+TANGENT_STEP = 2
+TANGENT_FLAT = 6
+
+# 3ds Max Euler axis orders. Each string lists axes in application order.
+EULER_ORDERS = ("XYZ", "XZY", "YZX", "YXZ", "ZXY", "ZYX", "XYX", "YZY", "ZXZ")
 
 Interpolation = Literal["LINEAR", "BEZIER", "TCB"]
 
@@ -101,6 +124,36 @@ _SCALE_KEY_FORMATS = (
         1.0 / TICKS_PER_SECOND,
     ),
 )
+
+
+def _float_key_dtype(itemsize: int, lengths: bool) -> np.dtype:
+    names = ["time", "flags", "value", "in_tangent", "out_tangent"]
+    formats = ["<i4", "<u4", "<f4", "<f4", "<f4"]
+    offsets = [0, 4, 8, 12, 16]
+    if lengths:
+        names += ["in_length", "out_length"]
+        formats += ["<f4", "<f4"]
+        offsets += [20, 24]
+    return np.dtype(
+        {"names": names, "formats": formats, "offsets": offsets, "itemsize": itemsize}
+    )
+
+
+_FLOAT_KEY_FORMATS = (
+    (BEZIER_FLOAT_KEYS, _float_key_dtype(28, True)),
+    (LEGACY_BEZIER_FLOAT_KEYS, _float_key_dtype(20, False)),
+)
+
+
+def euler_quaternion(angles: Iterable[float], order: int = 0) -> Quaternion:
+    """Convert 3ds Max Euler angles (radians) in a Max axis order to a quaternion."""
+    angles = tuple(angles)
+    axes = EULER_ORDERS[order] if 0 <= order < len(EULER_ORDERS) else EULER_ORDERS[0]
+    quaternion = Quaternion()
+    for axis, angle in zip(axes, angles):
+        vector = Vector((axis == "X", axis == "Y", axis == "Z"))
+        quaternion = Quaternion(vector, angle) @ quaternion
+    return quaternion
 
 
 def max_quaternion(values: Iterable[float]) -> Quaternion:
@@ -502,11 +555,157 @@ class KeyTrack:
         return result
 
 
+def _sanitize_handle_lengths(lengths: np.ndarray | None, count: int) -> np.ndarray:
+    if lengths is None:
+        return np.full(count, 1.0 / 3.0)
+    lengths = np.asarray(lengths, dtype=np.float64)
+    valid = np.isfinite(lengths) & (lengths > 0.0) & (lengths <= 1.0)
+    return np.where(valid, lengths, 1.0 / 3.0)
+
+
+def _solve_bezier_time(
+    factors: np.ndarray,
+    out_lengths: np.ndarray,
+    in_lengths: np.ndarray,
+) -> np.ndarray:
+    """Find the Bezier parameter whose time coordinate equals each segment factor.
+
+    The time axis has control points 0, out_length, 1 - in_length, 1. With the
+    default one-third handles the mapping is the identity.
+    """
+    parameters = factors.copy()
+    weighted = (np.abs(out_lengths - 1.0 / 3.0) > 1e-6) | (
+        np.abs(in_lengths - 1.0 / 3.0) > 1e-6
+    )
+    if not np.any(weighted):
+        return parameters
+
+    target = factors[weighted]
+    first = out_lengths[weighted]
+    second = 1.0 - in_lengths[weighted]
+    low = np.zeros_like(target)
+    high = np.ones_like(target)
+    for _ in range(40):
+        middle = 0.5 * (low + high)
+        inverse = 1.0 - middle
+        time = (
+            3.0 * inverse * inverse * middle * first
+            + 3.0 * inverse * middle * middle * second
+            + middle**3
+        )
+        below = time < target
+        low = np.where(below, middle, low)
+        high = np.where(below, high, middle)
+    parameters[weighted] = 0.5 * (low + high)
+    return parameters
+
+
+@dataclass(frozen=True)
+class FloatTrack:
+    """Keys of a Bezier Float controller (one scalar per key)."""
+
+    times: np.ndarray
+    values: np.ndarray
+    flags: np.ndarray
+    in_tangents: np.ndarray
+    out_tangents: np.ndarray
+    in_lengths: np.ndarray | None = None
+    out_lengths: np.ndarray | None = None
+
+    @property
+    def animated(self) -> bool:
+        return len(self.times) > 1
+
+    def evaluate(self, times: np.ndarray) -> np.ndarray:
+        times = np.asarray(times, dtype=np.float64)
+        if len(self.times) == 1:
+            return np.full(len(times), self.values[0], dtype=np.float64)
+
+        lower, upper, spans, factors = _segment_parameters(self.times, times)
+        start = self.values[lower]
+        end = self.values[upper]
+        out_type = (self.flags[lower] >> 10) & 0x7
+        in_type = (self.flags[upper] >> 7) & 0x7
+
+        slope = np.divide(
+            end - start,
+            spans,
+            out=np.zeros_like(spans, dtype=np.float64),
+            where=spans != 0.0,
+        )
+        out_tangent = np.where(
+            out_type == TANGENT_LINEAR,
+            slope,
+            np.where(out_type == TANGENT_FLAT, 0.0, self.out_tangents[lower]),
+        )
+        in_tangent = np.where(
+            in_type == TANGENT_LINEAR,
+            -slope,
+            np.where(in_type == TANGENT_FLAT, 0.0, self.in_tangents[upper]),
+        )
+        out_length = _sanitize_handle_lengths(self.out_lengths, len(self.times))[lower]
+        in_length = _sanitize_handle_lengths(self.in_lengths, len(self.times))[upper]
+
+        parameter = _solve_bezier_time(factors, out_length, in_length)
+        inverse = 1.0 - parameter
+        start_control = start + out_tangent * spans * out_length
+        end_control = end + in_tangent * spans * in_length
+        result = (
+            start * inverse**3
+            + 3.0 * start_control * inverse**2 * parameter
+            + 3.0 * end_control * inverse * parameter**2
+            + end * parameter**3
+        )
+        step = (out_type == TANGENT_STEP) & (factors < 1.0)
+        result[step] = start[step]
+        return result
+
+
+@dataclass(frozen=True)
+class ComponentTrack:
+    """Position XYZ, Scale XYZ or Euler XYZ: one float track or constant per axis."""
+
+    components: tuple[FloatTrack | float, ...]
+    euler_order: int | None = None
+
+    @property
+    def times(self) -> np.ndarray:
+        tracks = [
+            component.times
+            for component in self.components
+            if isinstance(component, FloatTrack) and component.animated
+        ]
+        return np.unique(np.concatenate(tracks)) if tracks else np.empty(0, dtype=np.float64)
+
+    @property
+    def animated(self) -> bool:
+        return any(
+            isinstance(component, FloatTrack) and component.animated
+            for component in self.components
+        )
+
+    def evaluate_vectors(self, times: np.ndarray) -> np.ndarray:
+        times = np.asarray(times, dtype=np.float64)
+        return np.column_stack(
+            [
+                component.evaluate(times)
+                if isinstance(component, FloatTrack)
+                else np.full(len(times), float(component))
+                for component in self.components
+            ]
+        )
+
+    def evaluate_quaternions(self, times: np.ndarray) -> list[Quaternion]:
+        order = self.euler_order or 0
+        return [euler_quaternion(angles, order) for angles in self.evaluate_vectors(times)]
+
+
 @dataclass(frozen=True)
 class TransformTracks:
-    position: KeyTrack | None = None
-    rotation: KeyTrack | None = None
-    scale: KeyTrack | None = None
+    position: KeyTrack | ComponentTrack | None = None
+    rotation: KeyTrack | ComponentTrack | None = None
+    scale: KeyTrack | ComponentTrack | None = None
+    unsupported_floats: frozenset[int] = frozenset()
 
     @property
     def animated(self) -> bool:
@@ -594,20 +793,130 @@ def _first_reference(controller, references: Callable) -> object | None:
     return refs[0] if refs else None
 
 
+_POSITION_KEY_CLASSES = {BEZIER_POSITION, TCB_POSITION, POSITION_LIST, PRS_CONTROL}
+_SCALE_KEY_CLASSES = {0x2010, 0x442315, 0x2004}
+
+
+def _wraps(controller, classes: set[int], guid: Callable, references: Callable) -> bool:
+    """Whether an XYZ-class controller wraps a whole-vector controller instead of floats."""
+    first = _first_reference(controller, references)
+    return first is not None and guid(first) in classes
+
+
 def _unwrap_controller(controller, expected: str, guid: Callable, references: Callable):
     seen = set()
     while controller is not None and id(controller) not in seen:
         seen.add(id(controller))
         uid = guid(controller)
-        if expected == "position" and uid in {POSITION_LIST, POSITION_WIRE}:
+        if expected == "position" and (
+            uid == POSITION_LIST
+            or (
+                uid == POSITION_XYZ
+                and _wraps(controller, _POSITION_KEY_CLASSES, guid, references)
+            )
+        ):
             controller = _first_reference(controller, references)
         elif expected == "rotation" and uid in {ROTATION_LIST, ROTATION_WIRE}:
             controller = _first_reference(controller, references)
-        elif expected == "scale" and uid == SCALE_WIRE:
+        elif expected == "scale" and (
+            uid == SCALE_XYZ
+            and _wraps(controller, _SCALE_KEY_CLASSES, guid, references)
+        ):
             controller = _first_reference(controller, references)
         else:
             break
     return controller
+
+
+def _float_static_value(controller, default: float) -> float:
+    chunk = controller.get_first(FLOAT_VALUE)
+    if chunk is None:
+        container = controller.get_first(FLOAT_VALUE_CONTAINER)
+        chunk = container.get_first(FLOAT_VALUE) if container is not None else None
+    if chunk is None:
+        return default
+    data = chunk.data
+    if isinstance(data, bytes):
+        return struct.unpack_from("<f", data)[0] if len(data) >= 4 else default
+    return float(data[0]) if len(data) else default
+
+
+def _read_float_track(
+    controller,
+    default: float,
+    guid: Callable,
+    references: Callable,
+    unsupported: set[int],
+) -> FloatTrack | float:
+    seen = set()
+    while controller is not None and guid(controller) == FLOAT_WIRE and id(controller) not in seen:
+        seen.add(id(controller))
+        controller = _first_reference(controller, references)
+    if controller is None:
+        return default
+
+    for chunk_type, dtype in _FLOAT_KEY_FORMATS:
+        chunk = controller.get_first(chunk_type)
+        if chunk is None:
+            continue
+        data = getattr(chunk, "raw_data", chunk.data)
+        if not isinstance(data, bytes):
+            raise ValueError("float key data 0x%04X is not a byte array" % chunk_type)
+        if len(data) % dtype.itemsize:
+            raise ValueError(
+                "float key data 0x%04X has %d bytes; expected a multiple of %d"
+                % (chunk_type, len(data), dtype.itemsize)
+            )
+        if not data:
+            break
+        records = np.frombuffer(data, dtype=dtype)
+        order = np.argsort(records["time"], kind="stable")
+        records = records[order]
+        times = records["time"].astype(np.float64)
+        keep = np.r_[times[1:] != times[:-1], True] if len(times) > 1 else np.ones(1, bool)
+        records = records[keep]
+        names = records.dtype.names
+        return FloatTrack(
+            times=records["time"].astype(np.float64),
+            values=records["value"].astype(np.float64),
+            flags=records["flags"].astype(np.uint32),
+            in_tangents=records["in_tangent"].astype(np.float64),
+            out_tangents=records["out_tangent"].astype(np.float64),
+            in_lengths=records["in_length"].astype(np.float64) if "in_length" in names else None,
+            out_lengths=records["out_length"].astype(np.float64) if "out_length" in names else None,
+        )
+
+    if guid(controller) != BEZIER_FLOAT:
+        unsupported.add(guid(controller))
+    return _float_static_value(controller, default)
+
+
+def euler_order(controller) -> int:
+    chunk = controller.get_first(EULER_ORDER)
+    if chunk is None:
+        return 0
+    data = getattr(chunk, "raw_data", chunk.data)
+    if isinstance(data, bytes):
+        return struct.unpack_from("<i", data)[0] if len(data) >= 4 else 0
+    return int(data[0]) if len(data) else 0
+
+
+def _read_component_track(
+    controller,
+    default: float,
+    guid: Callable,
+    references: Callable,
+    unsupported: set[int],
+    euler_order: int | None = None,
+) -> ComponentTrack:
+    refs = list(references(controller))[:3]
+    refs += [None] * (3 - len(refs))
+    return ComponentTrack(
+        components=tuple(
+            _read_float_track(ref, default, guid, references, unsupported) for ref in refs
+        ),
+        euler_order=euler_order,
+    )
 
 
 def extract_transform_tracks(
@@ -648,11 +957,23 @@ def extract_transform_tracks(
         references,
     )
 
-    position_track = _read_controller_track(position, _POSITION_KEY_FORMATS, "position")
-    rotation_track = _read_controller_track(rotation, _ROTATION_KEY_FORMATS, "rotation")
-    scale_track = _read_controller_track(scale, _SCALE_KEY_FORMATS, "scale")
+    unsupported: set[int] = set()
+    if position is not None and guid(position) == POSITION_XYZ:
+        position_track = _read_component_track(position, 0.0, guid, references, unsupported)
+    else:
+        position_track = _read_controller_track(position, _POSITION_KEY_FORMATS, "position")
+    if rotation is not None and guid(rotation) == EULER_XYZ:
+        rotation_track = _read_component_track(
+            rotation, 0.0, guid, references, unsupported, euler_order(rotation)
+        )
+    else:
+        rotation_track = _read_controller_track(rotation, _ROTATION_KEY_FORMATS, "rotation")
+    if scale is not None and guid(scale) == SCALE_XYZ:
+        scale_track = _read_component_track(scale, 1.0, guid, references, unsupported)
+    else:
+        scale_track = _read_controller_track(scale, _SCALE_KEY_FORMATS, "scale")
 
-    if rotation_track is not None:
+    if isinstance(rotation_track, KeyTrack):
         source = rotation_track.values
         converted = np.column_stack((source[:, 3], -source[:, :3]))
         lengths = np.linalg.norm(converted, axis=1)
@@ -665,6 +986,7 @@ def extract_transform_tracks(
         position=position_track,
         rotation=rotation_track,
         scale=scale_track,
+        unsupported_floats=frozenset(unsupported),
     )
 
 
@@ -687,6 +1009,7 @@ def sample_transform(
     fps: float,
     frame_offset: float,
     sampling: str,
+    anchor_tick: float = 0.0,
 ) -> AnimationSamples | None:
     ticks_per_frame = TICKS_PER_SECOND / fps
     times = _sample_times(tracks, ticks_per_frame, sampling)
@@ -710,7 +1033,9 @@ def sample_transform(
         else np.tile((*default_scale, 0.0, 0.0, 0.0, 1.0), (len(times), 1))
     )
 
-    anchor_time = float(np.clip(0.0, times[0], times[-1]))
+    # Static controller values are cached at the scene's current tick, so the
+    # imported static pose corresponds to the curve sampled there.
+    anchor_time = float(anchor_tick)
     anchor_location = (
         Vector(tracks.position.evaluate_vectors(np.array([anchor_time]))[0])
         if tracks.position

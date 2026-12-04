@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import struct
 import sys
 import unittest
@@ -12,7 +13,7 @@ from unittest.mock import patch
 
 import bpy
 import numpy as np
-from mathutils import Matrix
+from mathutils import Euler, Matrix
 
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
@@ -32,6 +33,7 @@ from source.import_max import (  # noqa: E402
 from source.max_animation import (  # noqa: E402
     ActionBuilder,
     TICKS_PER_SECOND,
+    euler_quaternion,
     extract_transform_tracks,
     max_quaternion,
     max_scale_matrix,
@@ -630,6 +632,207 @@ class AnimationTests(unittest.TestCase):
         ]
         np.testing.assert_allclose(smooth_normals[0], smooth_normals[1])
         self.assertLess(split_normals[0].dot(split_normals[1]), 0.1)
+
+    @staticmethod
+    def _bezier_float(
+        keys: list[tuple[int, float, float, float]],
+        *,
+        legacy: bool = False,
+        flags: list[int] | None = None,
+        lengths: list[tuple[float, float]] | None = None,
+    ) -> Chunk:
+        """Bezier Float controller from (tick, value, in_tangent, out_tangent) keys."""
+        record_size = 20 if legacy else 28
+        chunk_type = 0x2516 if legacy else 0x2525
+        fields = []
+        for index, (_time, _value, in_tangent, out_tangent) in enumerate(keys):
+            field = {12: (in_tangent, out_tangent)}
+            if not legacy:
+                field[20] = lengths[index] if lengths else (1.0 / 3.0, 1.0 / 3.0)
+            fields.append(field)
+        data = key_data(
+            record_size,
+            [(time, (value,)) for time, value, _in, _out in keys],
+            flags=flags,
+            fields=fields,
+        )
+        return Chunk(0x2007, chunks={chunk_type: Chunk(chunk_type, data=data)})
+
+    def _extract(self, position=None, rotation=None, scale=None):
+        return extract_transform_tracks(
+            Chunk(0x2005, references=[position, rotation, scale]),
+            lambda chunk: chunk.guid,
+            lambda chunk: chunk.references,
+        )
+
+    def test_decodes_position_xyz_bezier_float_tracks(self):
+        x = self._bezier_float([(0, 0.0, 0.0, 0.0), (160, 10.0, 0.0, 0.0)])
+        y = self._bezier_float(
+            [(0, 0.0, 0.0, 0.0), (160, 10.0, 0.0, 0.0)],
+            legacy=True,
+        )
+        z = Chunk(0x2007, chunks={0x2501: Chunk(0x2501, data=(5.0,))})
+        position = Chunk(0xFFEE238A118F7E02, references=[x, y, z])
+
+        tracks = self._extract(position=position)
+
+        self.assertTrue(tracks.animated)
+        np.testing.assert_array_equal(tracks.key_times(), (0.0, 160.0))
+        values = tracks.position.evaluate_vectors(np.array([0.0, 40.0, 80.0, 160.0]))
+        # Flat tangents with one-third handles: B(0.25) = 10 * (3 * 0.75 * 0.0625 + 0.015625).
+        np.testing.assert_allclose(values[:, 0], (0.0, 1.5625, 5.0, 10.0))
+        np.testing.assert_allclose(values[:, 1], values[:, 0])
+        np.testing.assert_allclose(values[:, 2], 5.0)
+
+    def test_bezier_float_tangents_are_value_per_tick(self):
+        slope = 10.0 / 160.0
+        track = self._extract(
+            position=Chunk(
+                0xFFEE238A118F7E02,
+                references=[
+                    self._bezier_float([(0, 0.0, -slope, slope), (160, 10.0, -slope, slope)]),
+                    None,
+                    None,
+                ],
+            )
+        ).position
+        np.testing.assert_allclose(
+            track.evaluate_vectors(np.array([40.0, 120.0]))[:, 0],
+            (2.5, 7.5),
+        )
+
+    def test_bezier_float_weighted_handle_lengths(self):
+        lengths = [(0.5, 0.5), (0.5, 0.5)]
+        track = self._extract(
+            position=Chunk(
+                0xFFEE238A118F7E02,
+                references=[
+                    self._bezier_float(
+                        [(0, 0.0, 0.0, 0.0), (160, 10.0, 0.0, 0.0)],
+                        lengths=lengths,
+                    ),
+                    None,
+                    None,
+                ],
+            )
+        ).position
+
+        # Reference: densely sample the 2D Bezier (time, value) and interpolate.
+        u = np.linspace(0.0, 1.0, 200001)
+        inverse = 1.0 - u
+        time = 160.0 * (3 * inverse**2 * u * 0.5 + 3 * inverse * u**2 * 0.5 + u**3)
+        value = 10.0 * (3 * inverse * u**2 + u**3)
+        sample_times = np.array([20.0, 40.0, 80.0, 130.0])
+        np.testing.assert_allclose(
+            track.evaluate_vectors(sample_times)[:, 0],
+            np.interp(sample_times, time, value),
+            atol=1e-4,
+        )
+        # Longer handles than one third make the ease visibly stronger.
+        self.assertLess(track.evaluate_vectors(np.array([40.0]))[0, 0], 1.5625)
+
+    def test_bezier_float_linear_and_step_tangent_types(self):
+        linear = (1 << 7) | (1 << 10)
+        step = 2 << 10
+        x = self._bezier_float(
+            [(0, 0.0, 99.0, 99.0), (160, 10.0, 99.0, 99.0)],
+            flags=[linear, linear],
+        )
+        y = self._bezier_float(
+            [(0, 1.0, 0.0, 0.0), (160, 3.0, 0.0, 0.0)],
+            legacy=True,
+            flags=[step, 0],
+        )
+        track = self._extract(
+            position=Chunk(0xFFEE238A118F7E02, references=[x, y, None])
+        ).position
+        values = track.evaluate_vectors(np.array([40.0, 159.0, 160.0]))
+        # Linear tangent types ignore the stale stored tangents.
+        np.testing.assert_allclose(values[:, 0], (2.5, 159.0 / 16.0, 10.0))
+        np.testing.assert_allclose(values[:, 1], (1.0, 1.0, 3.0))
+
+    def test_decodes_euler_xyz_and_scale_xyz_tracks(self):
+        linear = (1 << 7) | (1 << 10)
+        z = self._bezier_float(
+            [(0, 0.0, 0.0, 0.0), (160, math.pi / 2.0, 0.0, 0.0)],
+            flags=[linear, linear],
+        )
+        rotation = Chunk(
+            0x2012,
+            chunks={0x1003: Chunk(0x1003, data=struct.pack("<i", 0))},
+            references=[None, None, z],
+        )
+        sx = self._bezier_float([(0, 1.0, 0.0, 0.0), (160, 2.0, 0.0, 0.0)])
+        scale = Chunk(0xFEEE238B118F7C01, references=[sx, None, None])
+
+        tracks = self._extract(rotation=rotation, scale=scale)
+
+        quaternion = tracks.rotation.evaluate_quaternions(np.array([80.0]))[0]
+        expected = Euler((0.0, 0.0, math.pi / 4.0), "XYZ").to_quaternion()
+        self.assertAlmostEqual(abs(quaternion.dot(expected)), 1.0, places=6)
+        np.testing.assert_allclose(
+            tracks.scale.evaluate_vectors(np.array([0.0, 160.0])),
+            ((1.0, 1.0, 1.0), (2.0, 1.0, 1.0)),
+        )
+
+    def test_euler_xyz_order_matches_blender(self):
+        angles = (0.3, -0.7, 1.1)
+        self.assertAlmostEqual(
+            abs(euler_quaternion(angles, 0).dot(Euler(angles, "XYZ").to_quaternion())),
+            1.0,
+            places=6,
+        )
+
+    def test_position_xyz_wrapping_vector_controller_is_unwrapped(self):
+        inner = Chunk(
+            0x2008,
+            chunks={
+                0x2526: Chunk(
+                    0x2526,
+                    data=key_data(80, [(0, (0.0, 0.0, 0.0)), (160, (1.0, 2.0, 3.0))]),
+                )
+            },
+        )
+        tracks = self._extract(
+            position=Chunk(0xFFEE238A118F7E02, references=[inner])
+        )
+        np.testing.assert_allclose(tracks.position.values[1], (1.0, 2.0, 3.0))
+
+    def test_reports_unsupported_float_controllers(self):
+        unknown = Chunk(0x12345678, chunks={0x9999: Chunk(0x9999, data=b"\0" * 4)})
+        tracks = self._extract(
+            position=Chunk(0xFFEE238A118F7E02, references=[unknown, None, None])
+        )
+        self.assertFalse(tracks.animated)
+        self.assertEqual(tracks.unsupported_floats, frozenset({0x12345678}))
+
+    def test_rejects_malformed_float_key_payload(self):
+        bad = Chunk(0x2007, chunks={0x2525: Chunk(0x2525, data=b"\0" * 30)})
+        with self.assertRaisesRegex(ValueError, "multiple of 28"):
+            self._extract(
+                position=Chunk(0xFFEE238A118F7E02, references=[bad, None, None])
+            )
+
+    def test_anchors_samples_at_current_tick(self):
+        x = self._bezier_float(
+            [(0, 0.0, 0.0, 0.0), (160, 10.0, 0.0, 0.0)],
+            flags=[(1 << 7) | (1 << 10)] * 2,
+        )
+        tracks = self._extract(
+            position=Chunk(0xFFEE238A118F7E02, references=[x, None, None])
+        )
+        # The imported static pose was cached at the current tick (160).
+        target = Matrix.Translation((10.0, 0.0, 0.0))
+        samples = sample_transform(
+            tracks,
+            target,
+            target,
+            fps=30.0,
+            frame_offset=0.0,
+            sampling="KEYS",
+            anchor_tick=160.0,
+        )
+        np.testing.assert_allclose(samples.locations[:, 0], (0.0, 10.0))
 
     def test_samples_frames_and_writes_layered_action(self):
         position = Chunk(
