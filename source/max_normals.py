@@ -130,7 +130,9 @@ def loop_normals(mesh, spec, poly, normal_matrix, source_face_count, face_map):
 
     ``face_map`` maps MAX face index -> imported polygon index.
     """
-    if _read_integer(spec.get_first(0x0130)) != 1:
+    # Some writers omit the version chunk; the layout is then version 1's.
+    version = spec.get_first(0x0130)
+    if version is not None and _read_integer(version) != 1:
         raise ValueError("unsupported normal specification version")
     vector_chunk = spec.get_first(0x0110)
     if vector_chunk is None:

@@ -86,6 +86,19 @@ class AnimationTests(unittest.TestCase):
     def setUp(self):
         bpy.ops.wm.read_factory_settings(use_empty=True)
 
+    def test_static_xyz_components_keep_their_axis_and_default(self):
+        x = Chunk(0x2007, chunks={0x2501: Chunk(0x2501, data=struct.pack("<f", 1.5))})
+        wired = Chunk(0x71F11549498702E7, references=[
+            Chunk(0x2007, chunks={0x2501: Chunk(0x2501, data=struct.pack("<f", 2.5))})])
+        unsaved = Chunk(0x2007)  # e.g. a script or expression float
+        xyz = Chunk(0xFFEE238A118F7E02, references=[x, None, unsaved])
+        with patch.object(import_max, "get_references", lambda c: c.references if c is not None else []), \
+                patch.object(import_max, "get_guid", lambda c: c.guid):
+            self.assertEqual(import_max.get_bezier_floats(xyz), [1.5, 0.0, 0.0])
+            self.assertEqual(import_max.get_bezier_floats(xyz, 1.0), [1.5, 1.0, 1.0])
+            xyz.references = [unsaved, wired]
+            self.assertEqual(import_max.get_bezier_floats(xyz), [0.0, 2.5, 0.0])
+
     def test_extracts_numpy_accelerated_prs_tracks(self):
         position = Chunk(
             0x2008,

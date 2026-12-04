@@ -348,9 +348,12 @@ deformation weights.
 ### Native Skin
 
 The Skin layouts were ported from FengLvv/io_scene_max, whose author checked
-them against Autodesk sample scenes. No scene in the BlenderMax test corpora
-uses a native Skin, so BlenderMax verifies them only with synthetic chunks.
-**Plausible, unconfirmed here.**
+them against Autodesk sample scenes. **Confirmed** on 130 Skins in 36 Halo
+corpus scenes (Halo 2 to Halo Wars): every bone table and weight table parsed
+to its exact length, every vertex's weights sum to one, and for character
+meshes 73-86% of vertices have their dominant bone among the three bone heads
+nearest to them at the bind pose (chance would be 5-25% on those 11-61 bone
+rigs), which a wrong bone-slot mapping would not produce.
 
 On the modifier:
 
@@ -358,22 +361,42 @@ On the modifier:
 |---:|---|
 | `0x0020` | `uint32` bone count |
 | `0x0030` | Bone table: per bone, `int32` section count, 12 bytes per section, then a 14-byte record whose first byte holds the deleted flag `0x40` and whose `int32` at offset 2 is the bone's reference slot |
-| `0x0480` | One per bone: container with `0x03E8`, the bind `Matrix3` as 12 floats |
-| `0x0025` | One per bone: container with `0x03E8`, the inverse bind `Matrix3` |
+| `0x0480` | One per bone: container with `0x03E8`, the bone's node transform at bind time (`Matrix3`, 12 floats) |
+| `0x0025` | One per bone: container with `0x03E8`, the inverse of the bone's object transform (node transform times object offset) at bind time |
 
 In the ModApp `0x2512` payload:
 
 | Chunk | Interpretation |
 |---:|---|
-| `0x0010`, `0x0500` | Containers with `0x03E8`: the mesh transform at bind time |
+| `0x0010` | Container with `0x03E8`: the mesh's object transform at bind time |
+| `0x0500` | Container with `0x03E8`: the mesh's node transform at bind time |
 | `0x0040` | `uint32` vertex count |
 | `0x0490` | Per vertex: `int32` influence count, 4 more bytes, then 44 bytes per influence starting with `int32` bone index and `float` weight |
 | `0x0540` | Per vertex `int32` closest bone, used when a vertex has no stored weight |
 
-BlenderMax uses the saved bind matrices only when the saved mesh transform
-matches the imported mesh and each bind matrix agrees with its saved inverse.
-Otherwise the imported pose becomes the bind pose, and the import report says
-so.
+`0x0010` equals `0x0500` times the mesh's current object offset in 110 of
+the 130 corpus Skins, and `inverse(0x0025)` equals `0x0480` times the bone's
+current object offset whenever that offset is unchanged. The remaining cases
+are rigs whose object offsets were rescaled after binding.
+
+Skin places a deformed point at
+
+    bone object transform(t) @ 0x0025 @ 0x0010 @ point
+
+in world space, whatever the mesh node's transform is now; in 70 of the corpus
+Skins the mesh node has moved since binding (cutscene vehicles thousands
+of units away, for example). BlenderMax follows each bone's node transform
+with a Child Of constraint and applies the mesh's object offset to its data,
+so the bind it uses is
+
+    mesh_world @ mesh_offset @ inverse(0x0010) @ inverse(0x0025) @ inverse(bone_offset)
+
+which equals `0x0480` when nothing moved. Only when these chunks are missing
+does the imported pose become the bind pose, with a note in the import report.
+
+Distorted skinned meshes in the corpus trace to bone transforms, not to the
+Skin data: Character Studio Biped animation is not decoded, and bones driven by
+Orientation or LookAt constraints get an identity rotation.
 
 ### Morpher
 
@@ -390,7 +413,11 @@ Morpher channels are `0x0200` + *n* containers on the modifier (*n* < 100):
 Reference *n* + 1 is the channel's weight controller. Linear Float keys
 (`0x2511`, 12 bytes: tick, flags, value) and Bezier Float keys (`0x2525`,
 28 bytes) give the weight in percent. These layouts are also ported from
-FengLvv/io_scene_max and verified only with synthetic chunks.
+FengLvv/io_scene_max. **Confirmed** on the two corpus scenes with a Morpher
+(Halo 2 and Halo 3, the same head mesh): the base plus 100 times each
+channel's deltas reproduces the two target objects still in the scene to
+within 1e-5 (mesh size 22); the third target was deleted and survives only as
+Morpher deltas.
 
 ### UVW Map modifier
 
@@ -559,7 +586,7 @@ inside its `0x08FE` geometry:
 
 | Chunk | Interpretation |
 |---:|---|
-| `0x0130` | `uint32` version, 1 |
+| `0x0130` | `uint32` version, 1; absent in some files (seen in Halo Wars), with the same layout |
 | `0x0100` | `uint32` flags; bits `0x03` mean every cached vector is valid |
 | `0x0110` | `uint32` count, then XYZ `float32` normal vectors |
 | `0x0114` | Container with `0x2700`: `uint32` bit count and the explicit-normal bit array |
@@ -570,8 +597,10 @@ inside its `0x08FE` geometry:
 BlenderMax sets these as custom split normals. When the cached vectors were
 invalidated before saving, only explicit normals are kept. Edit Normals is
 used only when every modifier below it keeps the topology. This layout comes
-from FengLvv/io_scene_max and is verified only with synthetic chunks, because
-neither test corpus contains saved normals.
+from FengLvv/io_scene_max. Base-object specifications in Halo corpus scenes
+decode with every face and corner index in range, and unedited ones match the
+mesh's smoothing exactly. **Plausible** for Edit Normals: its only corpus
+sample sits above Edit Poly and is therefore skipped.
 
 ### Character Studio Physique weight records
 
@@ -764,7 +793,7 @@ faces.
 
 ## Known gaps
 
-- Real-file confirmation of the Skin, Morpher, and saved-normal layouts.
+- Real-file confirmation of Edit Normals local data.
 - Skin envelopes, Skin bones that are not scene nodes, and more than one Skin
   in a stack.
 - Character Studio Physique weights and link-tree/Biped reconstruction.

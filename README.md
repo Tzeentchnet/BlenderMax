@@ -114,12 +114,14 @@ Support is necessarily class- and version-specific.
 - UVW Map spherical, shrink-wrap, and face projections are not evaluated.
 - Character Studio Physique weights, particles, and renderer proxies are
   not reconstructed.
-- Skin, Morpher, and saved-normal decoding are checked against synthetic
-  chunk layouts only; no sample scene in the test corpora uses them. Skin
-  bones must be imported scene nodes; a vertex without stored weights is
-  bound to its closest bone instead of evaluating envelopes; only the topmost
-  Skin is imported. Bezier Morpher weight keys use Blender's automatic
-  handles, and progressive or vertex-selection Morpher channels are skipped.
+- Skin and Morpher decoding are confirmed on real scenes; Edit Normals local
+  data is checked against synthetic chunks only. Skin bones must be imported
+  scene nodes; a vertex without stored weights is bound to its closest bone
+  instead of evaluating envelopes; only the topmost Skin is imported. A
+  skinned mesh follows bones posed by Biped or by Orientation/LookAt
+  constraints only as well as those bones are imported. Bezier Morpher weight
+  keys use Blender's automatic handles, and progressive or vertex-selection
+  Morpher channels are skipped.
 - Edit Normals is skipped when an Edit Mesh or another modifier that changes
   topology sits below it.
 - Sliced Tube and Capsule primitives are built whole, without the slice;

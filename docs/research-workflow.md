@@ -189,12 +189,15 @@ blocks can change independently of the 3ds Max release.
 
 ## Evidence required for Skin and explicit normals
 
-BlenderMax now decodes native Skin weights, Morpher channels, and saved
-normal specifications with layouts adapted from FengLvv/io_scene_max (see
-[scene data](scene-data.md#native-skin)). Neither test corpus contains these
-classes, so the decoders are checked only against synthetic chunks and
-validate every count and size before use. The comparison sets below are
-still the way to confirm them on real files.
+BlenderMax decodes native Skin weights, Morpher channels, and saved normal
+specifications with layouts adapted from FengLvv/io_scene_max (see
+[scene data](scene-data.md#native-skin)). Skin, Morpher, and base-object
+normal specifications are confirmed on Halo corpus scenes; Edit Normals local
+data is not. Without 3ds Max output to compare against, the Skin check rests
+on internal consistency (exact table lengths, unit weight sums, saved node and
+object transforms that agree through the object offset) and on each vertex's
+dominant bone lying near it at the bind pose. The comparison sets below remain
+the way to confirm the rest.
 
 Native Skin (`0x000156660095C723`) and Character Studio Physique are distinct
 modifier classes with distinct local-data formats. Physique is class

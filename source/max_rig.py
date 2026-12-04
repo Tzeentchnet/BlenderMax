@@ -145,11 +145,6 @@ def read_skin_weights(modifier, application, bones):
     return rows
 
 
-def matrices_close(first, second, tolerance=1e-4):
-    scale = max(1.0, max(abs(value) for row in first for value in row))
-    return all(abs(a - b) <= tolerance * scale for left, right in zip(first, second) for a, b in zip(left, right))
-
-
 def stored_matrix(container):
     """A Matrix3 saved as 12 floats (rows) in 0x03E8, as a column-convention 4x4."""
     data = _bytes(container, 0x03E8)
@@ -161,36 +156,52 @@ def stored_matrix(container):
     return Matrix([(*values[index:index + 3], float(index == 9)) for index in range(0, 12, 3)]).transposed()
 
 
-def read_skin_binding(modifier, application, bones, mesh_world, global_matrix):
-    """{bone node: Blender world bind matrix}, or {} when it cannot be verified.
+def _invertible(matrix):
+    return matrix is not None and abs(matrix.determinant()) > 1e-12
 
-    The bind pose is used only when the Skin's saved mesh transform matches
-    the imported mesh, and each bone's saved bind matrix is a rotation whose
-    saved inverse agrees with it.
+
+def read_skin_binding(modifier, application, bones, mesh_world, mesh_offset, object_offset):
+    """{bone node: Blender world bind matrix}, or {} when none is saved.
+
+    Skin saves, at binding time, the mesh's object transform (``0x0010`` in
+    its local data; ``0x0500`` holds the node transform) and, per bone, the
+    inverse of the bone's object transform (``0x0025``; ``0x0480`` holds the
+    node transform). An object transform is the node transform times the
+    object offset. A deformed point is then, in world space,
+
+        bone object(t) @ 0x0025 @ 0x0010 @ point,
+
+    independent of where the mesh node is now. The imported objects carry
+    node transforms, and the mesh data has its object offset applied, so the
+    Child Of bind that reproduces this for the Armature modifier is
+
+        mesh_world @ mesh_offset @ inverse(0x0010) @ inverse(0x0025) @ inverse(bone_offset).
+
+    It reduces to the bone's saved node transform when neither the mesh nor
+    any object offset has changed since binding.
     """
     local = application.get_first(0x2512) if application is not None else None
     if local is None:
         return {}
-    mesh_poses = [stored_matrix(local.get_first(chunk_id)) for chunk_id in (0x0010, 0x0500)]
-    if not any(pose is not None and matrices_close(global_matrix @ pose, mesh_world) for pose in mesh_poses):
+    mesh_bind = stored_matrix(local.get_first(0x0010))
+    if mesh_bind is None:
+        node_bind = stored_matrix(local.get_first(0x0500))
+        mesh_bind = node_bind @ mesh_offset if node_bind is not None else None
+    if not _invertible(mesh_bind) or not _invertible(mesh_offset):
         return {}
+    to_world = mesh_world @ mesh_offset @ mesh_bind.inverted()
     inverses = [chunk for chunk in modifier.children if chunk.types == 0x0025]
-    poses = [chunk for chunk in modifier.children if chunk.types == 0x0480]
-    if len(bones) != len(poses) or len(bones) != len(inverses):
+    if len(bones) != len(inverses):
         return {}
     result = {}
-    for node, direct, inverse in zip(bones, poses, inverses):
+    for node, inverse in zip(bones, inverses):
         if node is None:
             continue
-        bind = stored_matrix(direct)
         inverse_bind = stored_matrix(inverse)
-        if bind is None or inverse_bind is None:
+        offset = object_offset(node)
+        if not _invertible(inverse_bind) or not _invertible(offset):
             return {}
-        if not matrices_close(bind @ inverse_bind, Matrix.Identity(4), tolerance=5e-4):
-            return {}
-        if not matrices_close(bind.to_3x3(), bind.to_quaternion().to_matrix()):
-            return {}
-        result[node] = global_matrix @ bind
+        result[node] = to_world @ inverse_bind.inverted() @ offset.inverted()
     return result
 
 
@@ -280,12 +291,13 @@ class SkinRig:
         modifier.object = self.armature
 
 
-def import_skins(context, objects, global_matrix, get_guid, get_super_id, get_references,
-                 get_matrix_mesh_material, get_node_name):
+def import_skins(context, objects, get_guid, get_super_id, get_references,
+                 get_matrix_mesh_material, get_node_name, object_offset):
     """Build the Skin rig for every imported node whose stack holds a Skin.
 
     ``objects`` maps each imported MAX node to its Blender objects; their
-    world matrices must already be set.
+    world matrices must already be set. ``object_offset(node)`` is the node's
+    object offset matrix, as applied to imported mesh data.
     """
     rig = SkinRig(context)
     for node, objs in objects.items():
@@ -316,10 +328,11 @@ def import_skins(context, objects, global_matrix, get_guid, get_super_id, get_re
                 if followed is None:
                     raise ValueError("bone %r was not imported" % get_node_name(bone))
                 targets[bone] = followed
-            binds = read_skin_binding(modifier, application, bones, mesh.matrix_world, global_matrix)
+            binds = read_skin_binding(modifier, application, bones, mesh.matrix_world, object_offset(node),
+                                      object_offset)
             if not binds or not used <= binds.keys():
                 binds = {bone: targets[bone].matrix_world.copy() for bone in used}
-                note("Skin", "saved bind pose could not be verified; the imported pose is the bind pose",
+                note("Skin", "saved bind pose could not be read; the imported pose is the bind pose",
                      node=name)
             # A bone shared by several Skins keeps the first bind it received.
             binds = {bone: rig.binds.get(bone, binds[bone]) for bone in used}

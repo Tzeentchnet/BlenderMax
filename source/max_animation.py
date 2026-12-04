@@ -841,6 +841,20 @@ def _float_static_value(controller, default: float) -> float:
     return float(data[0]) if len(data) else default
 
 
+def static_float_value(controller, default: float, guid: Callable, references: Callable) -> float:
+    """A float controller's cached value, through Float Wires; ``default`` if none is saved."""
+    seen = set()
+    while controller is not None and guid(controller) == FLOAT_WIRE and id(controller) not in seen:
+        seen.add(id(controller))
+        controller = _first_reference(controller, references)
+    if controller is None:
+        return default
+    try:
+        return _float_static_value(controller, default)
+    except (struct.error, TypeError, IndexError, ValueError):
+        return default
+
+
 def _read_float_track(
     controller,
     default: float,

@@ -38,6 +38,7 @@ from .max_animation import (
     max_quaternion,
     max_scale_matrix,
     sample_transform,
+    static_float_value,
 )
 from .max_materials import TextureResolver, clear_texture_cache
 from .max_primitives import (
@@ -95,7 +96,6 @@ TYP_ARRAY = {0x102, 0x96A, 0x96B, 0x96C, 0x9ED, 0x2501, 0x2503, 0x2504, 0x2505, 
 UNPACK_BOX_DATA = struct.Struct('<HIHHBff').unpack_from  # Index, int, 2short, byte, 2float
 INVALID_NAME = re.compile('^[0-9].*')
 
-FLOAT_POINT = 0x71F11549498702E7  # Float Wire
 MATRIX_POS = 0xFFEE238A118F7E02  # Position XYZ
 MATRIX_ROT = 0x3A90416731381913  # Rotation Wire
 MATRIX_SCL = 0xFEEE238B118F7C01  # Scale XYZ
@@ -1205,34 +1205,6 @@ def calc_point_3d(chunk):
     return pointlist
 
 
-def get_point(floatval, default=0.0):
-    uid = get_guid(floatval)
-    if (uid == 0x2007):  # Bezier-Float
-        flv = floatval.get_first(0x7127)
-        if (flv):
-            try:
-                return flv.get_first(0x2501).data[0]
-            except:
-                note("Controller", "unreadable Bezier Float value; assuming 0.0")
-        return default
-    if (uid == FLOAT_POINT):  # Float Wire
-        flv = get_references(floatval)[0]
-        return get_point(flv)
-    else:
-        return default
-
-
-def get_point_3d(chunk, default=0.0):
-    floats = []
-    if (chunk):
-        refs = get_references(chunk)
-        for fl in refs:
-            flt = get_point(fl, default)
-            if (fl is not None):
-                floats.append(flt)
-    return floats
-
-
 def get_point_array(values):
     if len(values) < 4:
         return np.empty(0, dtype=np.float32)
@@ -2131,14 +2103,14 @@ def adjust_material(resolver, obj, mat):
                 shader.material.surface_render_method = 'DITHERED'
 
 
-def get_bezier_floats(pos):
-    refs = get_references(pos)
-    floats = get_point_3d(pos)
-    if any(rf.get_first(0x2501) for rf in refs):
-        floats.clear()
-        for ref in refs:
-            floats.append(ref.get_first(0x2501).data[0])
-    return floats
+def get_bezier_floats(pos, default=0.0):
+    """X, Y, Z cached values of an XYZ controller's float sub-controllers.
+
+    A missing component, or one without a saved value, keeps ``default``.
+    """
+    refs = list(get_references(pos))[:3]
+    refs += [None] * (3 - len(refs))
+    return [static_float_value(ref, default, get_guid, get_references) for ref in refs]
 
 
 def get_position(pos):
@@ -2186,7 +2158,7 @@ def get_scale(pos):
     if (pos):
         uid = get_guid(pos)
         if (uid == MATRIX_SCL):  # ScaleXYZ
-            pos = get_bezier_floats(pos)
+            pos = get_bezier_floats(pos, 1.0)
         elif (uid == 0x2010):  # Bezier Scale
             scl = pos.get_first(0x2501)
             if (scl is None):
@@ -2212,7 +2184,7 @@ def get_scale_matrix(pos):
     if pos:
         uid = get_guid(pos)
         if uid == MATRIX_SCL:
-            values = get_bezier_floats(pos)
+            values = get_bezier_floats(pos, 1.0)
         elif uid in {0x2010, 0x442315, 0x2004}:
             chunk = pos.get_first(0x2505) or pos.get_first(0x2501)
             if chunk is not None:
@@ -3790,11 +3762,11 @@ def make_scene(context, settings, mscale, transform, parent, animation_options):
             constraint.track_axis = 'TRACK_NEGATIVE_Z'
             constraint.up_axis = 'UP_Y'
     finalize_cameras(objects, mscale)
-    import_deformers(context, settings, objects, mscale, transform, animation_options)
+    import_deformers(context, settings, objects, transform, animation_options)
     import_animations(context, settings, imported_nodes, animation_options)
 
 
-def import_deformers(context, settings, objects, mscale, transform, animation_options):
+def import_deformers(context, settings, objects, transform, animation_options):
     """Morpher shape keys and the Skin armature, once objects are placed."""
     animation = None
     if animation_options.get("enabled"):
@@ -3817,8 +3789,8 @@ def import_deformers(context, settings, objects, mscale, transform, animation_op
     if 'ARMATURE' in settings[1] and transform:
         context.view_layer.update()
         max_rig.import_skins(
-            context, objects, mscale, get_guid, get_super_id, get_references,
-            get_matrix_mesh_material, get_node_name,
+            context, objects, get_guid, get_super_id, get_references,
+            get_matrix_mesh_material, get_node_name, object_offset,
         )
 
 

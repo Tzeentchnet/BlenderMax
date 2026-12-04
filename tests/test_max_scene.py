@@ -359,6 +359,15 @@ class SavedNormalTests(unittest.TestCase):
         self.assertEqual(self.corner_normals()[3:], [tilt] * 3)
         self.assertEqual(self.corner_normals()[:3], [(0.0, 0.0, 1.0)] * 3)
 
+    def test_spec_without_version_chunk_is_read(self):
+        tilt = (0.0, 0.6, 0.8)
+        spec = normal_spec([(0, 0, 1), tilt], {0: (0, 0, 0), 2: (1, 1, 1)}, 3)
+        spec.children = [child for child in spec.children if child.types != 0x0130]
+        base = Node(0xE44F10B3, [Node(0x08FE, [spec])])
+
+        self.assertTrue(self.apply(base, base)[0])
+        self.assertEqual(self.corner_normals()[3:], [tilt] * 3)
+
     def test_invalidated_normals_keep_only_explicit_vectors(self):
         tilt = (0.0, 0.6, 0.8)
         spec = normal_spec([(1, 0, 0), tilt], {0: (0, 0, 0), 2: (1, 1, 1)}, 3, flags=0, explicit=[1])
@@ -409,7 +418,11 @@ def matrix3(matrix):
 
 
 def skin_modifier(bones, weights, bone_matrices=None, mesh_matrix=None):
-    """A Skin modifier plus its local data for ``weights`` (one dict per vertex)."""
+    """A Skin modifier plus its local data for ``weights`` (one dict per vertex).
+
+    ``bone_matrices`` are the bones' object transforms at binding time and
+    ``mesh_matrix`` the mesh's.
+    """
     table = b""
     for slot in range(len(bones)):
         table += struct.pack("<i", 0) + struct.pack("<BBi", 0, 0, slot) + bytes(8)
@@ -462,9 +475,10 @@ class SkinTests(unittest.TestCase):
         for mesh in list(bpy.data.meshes):
             bpy.data.meshes.remove(mesh)
 
-    def run_skin(self, modifier, application):
+    def run_skin(self, modifier, application, offsets=None):
         from mathutils import Matrix
 
+        offsets = offsets or {}
         base = Node(0xE44F10B3)
         derived = Node(0x2032, [application], refs=[modifier, base])
         mesh_node = Node(0x1, guid=0x1)
@@ -475,12 +489,13 @@ class SkinTests(unittest.TestCase):
         from source import max_rig
 
         armature = max_rig.import_skins(
-            bpy.context, objects, Matrix.Identity(4),
+            bpy.context, objects,
             lambda c: c.guid if c is not None else 0,
             lambda c: c.super_id if c is not None else 0,
             lambda c: c.refs if c is not None else [],
             lambda n: (None, derived, None, None) if n is mesh_node else (None, None, None, None),
             lambda n: names.get(id(n), "Node"),
+            lambda n: offsets.get(id(n), Matrix.Identity(4)),
         )
         return armature
 
@@ -506,11 +521,35 @@ class SkinTests(unittest.TestCase):
         self.empties[1].location.x += 1.0
         self.assertEqual(self.deformed(), [(0, 0, 0), (0.75, 0, 2)])
 
-    def test_unverified_bind_uses_imported_pose(self):
+    def test_mesh_moved_after_binding_stays_with_bones(self):
         from mathutils import Matrix
 
+        # Bound with the mesh at x=5; the mesh node has moved to the origin since.
         modifier, application = skin_modifier(
             self.bone_nodes, [{0: 1.0}, {1: 1.0}], self.bone_matrices, Matrix.Translation((5, 0, 0)))
+        self.run_skin(modifier, application)
+
+        self.assertFalse(any(entry[2] == "Skin" for entry in max_report.entries()))
+        self.assertEqual(self.deformed(), [(5, 0, 0), (5, 0, 2)])
+        self.empties[1].location.z += 1.0
+        self.assertEqual(self.deformed(), [(5, 0, 0), (5, 0, 3)])
+
+    def test_bone_object_offset_is_part_of_the_bind(self):
+        from mathutils import Matrix
+
+        # Bone 1 has an object offset; Skin saved its object transform.
+        offset = Matrix.Translation((0, 1, 0)) @ Matrix.Diagonal((2, 2, 2, 1))
+        saved = [self.bone_matrices[0], self.bone_matrices[1] @ offset]
+        modifier, application = skin_modifier(
+            self.bone_nodes, [{0: 1.0}, {1: 1.0}], saved, Matrix.Identity(4))
+        self.run_skin(modifier, application, {id(self.bone_nodes[1]): offset})
+
+        self.assertEqual(self.deformed(), [(0, 0, 0), (0, 0, 2)])
+        self.empties[1].location.x += 1.0
+        self.assertEqual(self.deformed(), [(0, 0, 0), (1, 0, 2)])
+
+    def test_missing_bind_uses_imported_pose(self):
+        modifier, application = skin_modifier(self.bone_nodes, [{0: 1.0}, {1: 1.0}])
         self.run_skin(modifier, application)
 
         self.assertTrue(any("bind pose" in entry[3] for entry in max_report.entries()))
