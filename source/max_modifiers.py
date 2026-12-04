@@ -5,7 +5,7 @@
 """Object-space modifiers reproduced from their saved parameters.
 
 XForm, Material, Normal, Smooth and Symmetry are baked into the mesh data;
-TurboSmooth and Shell become Blender Subdivision Surface and Solidify
+TurboSmooth, MeshSmooth and Shell become Blender Subdivision Surface and Solidify
 modifiers, which keep the base mesh editable. Decoders are pure so they can be
 tested without a scene; the ``apply_*`` functions take Blender meshes.
 """
@@ -24,9 +24,10 @@ XFORM = 0x25215824
 SYMMETRY = 0x0BE41A6E2D7E702B
 TURBOSMOOTH = 0x491D29A70D727B3E
 SHELL = 0x6D84E8D03B9B1A16
+MESHSMOOTH = 0x00007F9E00000032
 
 BAKED = {MATERIAL, SMOOTH, NORMAL, XFORM, SYMMETRY}
-LIVE = {TURBOSMOOTH, SHELL}
+LIVE = {TURBOSMOOTH, MESHSMOOTH, SHELL}
 
 # Subdivision levels above these are capped: each level quadruples the faces.
 MAX_VIEWPORT_LEVELS = 3
@@ -123,6 +124,29 @@ def turbosmooth_settings(params):
         'smooth_result': bool(_int(params.get(4, b'\1\0\0\0'))),
         'separate_materials': bool(_int(params.get(5, b'\0\0\0\0'))),
         'separate_smoothing': bool(_int(params.get(6, b'\0\0\0\0'))),
+    }
+
+
+# MeshSmooth subdivision method 2; the bake scenes' high-poly meshes use it.
+MESHSMOOTH_NURMS = 2
+
+
+def meshsmooth_settings(params):
+    """MeshSmooth ParamBlock2: iterations 4, smoothness 2, subdivision method 9.
+
+    Observed on 49 Halo modifiers, not on synthetic scenes: 4 is never 0 (the
+    render-iteration default) and is 2-3 on high-poly bake meshes. Render
+    iterations are not mapped, so the render level follows the viewport.
+    """
+    iterations = _int(params.get(4, struct.pack('<i', 1)))
+    if iterations is None or not 0 <= iterations <= 10:
+        return None
+    smoothness = _float(params.get(2, struct.pack('<f', 1.0)))
+    return {
+        'iterations': iterations,
+        'render_iterations': iterations,
+        'method': _int(params.get(9, struct.pack('<i', MESHSMOOTH_NURMS))),
+        'smoothness': 1.0 if smoothness is None else smoothness,
     }
 
 
@@ -263,19 +287,29 @@ def apply_symmetry(mesh, frame, settings):
 
 # Live modifiers -----------------------------------------------------------
 
-def add_turbosmooth(obj, settings):
+def add_turbosmooth(obj, settings, label="TurboSmooth"):
     """Subdivision Surface modifier; returns notes for settings left out."""
     notes = []
     levels = settings['iterations']
     render = settings['render_iterations']
-    modifier = obj.modifiers.new(name="MAX TurboSmooth", type='SUBSURF')
+    modifier = obj.modifiers.new(name="MAX " + label, type='SUBSURF')
     modifier.levels = min(levels, MAX_VIEWPORT_LEVELS)
     modifier.render_levels = min(render, MAX_RENDER_LEVELS)
     if levels > MAX_VIEWPORT_LEVELS or render > MAX_RENDER_LEVELS:
-        notes.append("TurboSmooth iterations capped at %d viewport / %d render"
-                     % (MAX_VIEWPORT_LEVELS, MAX_RENDER_LEVELS))
-    if settings['separate_materials'] or settings['separate_smoothing']:
-        notes.append("TurboSmooth separation by material or smoothing group not reproduced")
+        notes.append("%s iterations capped at %d viewport / %d render"
+                     % (label, MAX_VIEWPORT_LEVELS, MAX_RENDER_LEVELS))
+    if settings.get('separate_materials') or settings.get('separate_smoothing'):
+        notes.append("%s separation by material or smoothing group not reproduced" % label)
+    return notes
+
+
+def add_meshsmooth(obj, settings):
+    notes = add_turbosmooth(obj, settings, "MeshSmooth")
+    if settings['method'] != MESHSMOOTH_NURMS:
+        notes.append("MeshSmooth subdivision method %s approximated by Catmull-Clark" % settings['method'])
+    if settings['smoothness'] < 1.0:
+        notes.append("MeshSmooth smoothness %.2f not reproduced; every vertex is smoothed"
+                     % settings['smoothness'])
     return notes
 
 
@@ -298,6 +332,8 @@ def add_live(obj, spec):
     kind, settings = spec
     if kind == TURBOSMOOTH:
         return add_turbosmooth(obj, settings)
+    if kind == MESHSMOOTH:
+        return add_meshsmooth(obj, settings)
     if kind == SHELL:
         return add_shell(obj, settings)
     return []

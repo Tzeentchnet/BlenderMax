@@ -3354,7 +3354,7 @@ def evaluate_stack(obj, stack, mod_apps, uv_enabled):
 
 
 def get_live_modifier(obj, modifier, uid):
-    """(class ID, settings) of a TurboSmooth or Shell, or None."""
+    """(class ID, settings) of a TurboSmooth, MeshSmooth or Shell, or None."""
     params = get_primitive_parameters(modifier, get_references, get_reference)
     if uid == max_modifiers.TURBOSMOOTH:
         settings = max_modifiers.turbosmooth_settings(params)
@@ -3363,6 +3363,10 @@ def get_live_modifier(obj, modifier, uid):
         if settings['smooth_result']:
             max_modifiers.smooth_result(obj.data, apply_smoothing_groups)
             edit_mesh_outputs.add(obj.data.as_pointer())
+    elif uid == max_modifiers.MESHSMOOTH:
+        settings = max_modifiers.meshsmooth_settings(params)
+        if settings is None:
+            return None
     else:
         settings = max_modifiers.shell_settings(params)
         if settings is None or face_sources.get(obj.data.as_pointer()) is None:

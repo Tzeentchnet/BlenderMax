@@ -380,6 +380,7 @@ Relevant modifier class IDs are:
 | `0x00000000000F8614` | Normal |
 | `0x0BE41A6E2D7E702B` | Symmetry |
 | `0x491D29A70D727B3E` | TurboSmooth |
+| `0x00007F9E00000032` | MeshSmooth |
 | `0x6D84E8D03B9B1A16` | Shell |
 
 BlenderMax imports the base object and then evaluates the stack from the
@@ -632,6 +633,7 @@ controllers act in the ModApp `0x2510` modifier-context space, so a point
 | XForm | — | — | 0: gizmo PRS controller, 1: center Position controller |
 | Symmetry | ParamBlock2 | 0: axis (X, Y, Z), 1: slice, 2: weld seam, 3: weld threshold, 4: flip | 1: mirror gizmo PRS controller |
 | TurboSmooth | ParamBlock2 | 0: iterations, 1: use render iterations, 2: render iterations, 3: isoline display, 4: smooth result, 5: separate by materials, 6: separate by smoothing groups, 7: update mode | — |
+| MeshSmooth | ParamBlock2 | observed: 0: strength (0.5), 1: relax (0.0), 2: smoothness (1.0), 4: iterations, 9: subdivision method (2 on high-poly bake meshes, read as NURMS), 22: soft-selection falloff (20.0), 31-32: cage colors; others unmapped | — |
 | Shell | ParamBlock2 | 0: inner amount, 1: outer amount, 3: segments; 2 and 4-20 are material, smoothing, and edge-mapping options | — |
 
 Symmetry mirrors across the gizmo plane where the chosen axis is zero.
@@ -639,9 +641,16 @@ Without flip the slice keeps the positive side; with flip, the negative side.
 All 54 sliced Halo Symmetry modifiers whose input lay entirely on one side
 of the plane follow this rule. With slice off the whole input is kept and
 mirrored. In every observed XForm the center was zero; a moved
-center is not applied. MeshSmooth (`0x00007F9E00000032`, 31 ParamBlock2
-records) and Mirror (`0x511BBE75EF92AA7C`, PRS gizmo, parameters not inline)
-are not yet decoded.
+center is not applied. Mirror (`0x511BBE75EF92AA7C`, PRS gizmo, parameters
+not inline) is not yet decoded.
+
+The MeshSmooth mapping is **observed** on 49 modifiers in 8 Halo scenes, not
+confirmed with synthetic files. Parameter 4 is 1-3 and never 0 (the
+render-iteration default) and is 2-3 on meshes in high-poly bake scenes, so it
+is read as iterations. Parameter 9 takes 0, 1 and 2; 2 dominates in those
+bake scenes and is read as NURMS. Defaults match the strength, relax,
+smoothness and soft-selection falloff readings. Render iterations are not
+located, so render levels follow the viewport.
 
 ### Edit Normals local data
 

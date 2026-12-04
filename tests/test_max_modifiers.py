@@ -140,6 +140,13 @@ class DecoderTests(unittest.TestCase):
         self.assertEqual(settings['render_iterations'], 3)
         self.assertIsNone(max_modifiers.turbosmooth_settings(raw_params({0: 99})))
 
+    def test_meshsmooth_iterations_smoothness_and_method(self):
+        settings = max_modifiers.meshsmooth_settings(raw_params({2: 1.0, 3: 1, 4: 2, 9: 2}))
+        self.assertEqual((settings['iterations'], settings['render_iterations']), (2, 2))
+        self.assertEqual((settings['method'], settings['smoothness']), (2, 1.0))
+        self.assertEqual(max_modifiers.meshsmooth_settings(raw_params({}))['iterations'], 1)
+        self.assertIsNone(max_modifiers.meshsmooth_settings(raw_params({4: -1})))
+
     def test_shell_amounts(self):
         self.assertEqual(max_modifiers.shell_settings(raw_params({0: 0.0, 1: 0.5})), {'inner': 0.0, 'outer': 0.5})
         self.assertIsNone(max_modifiers.shell_settings(raw_params({0: -1.0})))
@@ -269,6 +276,16 @@ class StackTests(unittest.TestCase):
         self.assertEqual(used, {1})
         apply_unwrap.assert_not_called()
         self.assertEqual(vertex_xs(obj.data), [-2.0, -1.0, 0.0, 1.0, 2.0])
+
+    def test_meshsmooth_becomes_subdivision_surface(self):
+        obj = self._object()
+        mesh_smooth = Node(0x24, guid=max_modifiers.MESHSMOOTH, refs=[pb2_block({2: 0.5, 4: 3, 9: 0})])
+
+        with patch.object(import_max, "note") as note:
+            self.assertEqual(self._evaluate(obj, [mesh_smooth]), {0})
+        self.assertEqual([(m.type, m.levels, m.render_levels) for m in obj.modifiers], [('SUBSURF', 3, 3)])
+        self.assertEqual(obj.modifiers[0].name, "MAX MeshSmooth")
+        self.assertEqual(note.call_count, 2)  # method 0 and smoothness 0.5
 
     def test_shell_becomes_solidify(self):
         obj = self._object()
