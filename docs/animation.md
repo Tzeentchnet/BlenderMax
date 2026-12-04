@@ -312,7 +312,26 @@ at the transform Physique saved for them at initialization (see
 `scene-data.md`).
 
 The main obstacle is a proprietary monolithic subanimation stream rather than
-the ordinary PRS key arrays documented above. It must not be scanned for
+the ordinary PRS key arrays documented above.
+
+Structure observed so far (format versions 2, 5, 6, 9 and 10):
+
+- Every key lives in private chunks of the Biped master controller
+  (`0x9155`). BipSlave (`0x9154`), Vertical/Horizontal/Turn (`0x9156`) and
+  Footsteps (`0x3011`) controllers only reference it, also in Max 9+ files.
+- `0x0101` holds the Biped format version as an int32. `0x0110` lists the
+  scene-chunk indices of the Biped's nodes; `0x0100` holds link counts.
+- Key tracks are chunk pairs `0x0134`/`0x0135` through `0x013E`/`0x013F`.
+  The key chunk starts with the key count and an int32 `2`, followed by
+  fixed-size key records: 276 bytes in version 2, 280 in version 6, 880 in
+  version 10. The paired timing chunk has a 16-byte header (count first) and
+  one 40-byte record per key: int32 tick time, int32 key index, and the TCB
+  tension/continuity/bias values (25 by default).
+- Key records contain several unit quaternions, IK target points stored with
+  `w = 1`, and a plane normal. Compared with exported per-frame skeletons, the
+  quaternions match neither the node's local rotation nor its world, center
+  of mass or pelvis-relative rotation at the key time, so they are expressed
+  in Biped's internal limb frames. It must not be scanned for
 ordinary key chunk IDs without structural evidence; coincidental byte patterns
 would produce plausible but invalid motion.
 
