@@ -1085,5 +1085,31 @@ class ScriptedMaterialTests(unittest.TestCase):
             import_max.adjust_material(None, self.obj, wrapper)
         self.assertEqual(len(self.obj.data.materials), 0)
 
+
+class PlaceholderTests(unittest.TestCase):
+    def tearDown(self):
+        for obj in list(bpy.data.objects):
+            bpy.data.objects.remove(obj)
+        max_report.clear()
+
+    def create(self, guid, types):
+        node = Node(0x0001, [Node(0x0962, data="Path01")], super_id=0x1)
+        helper = Node(0x0010, guid=guid, super_id=0x10)
+        settings = ("scene.max", types, False, None)
+        with ExitStack() as stack:
+            stub_chunk_access(stack)
+            stack.enter_context(patch.object(import_max, "get_cls_name", return_value="'Pathfinding'"))
+            created, _ = import_max.create_mesh(bpy.context, settings, node, helper, None, None)
+        return created
+
+    def test_unknown_geometry_class_becomes_named_empty(self):
+        created = self.create(0x0D38D5D25BBBA049, {'EMPTY'})
+        self.assertEqual([(obj.name, obj.type, obj["max_class"]) for obj in created], [("Path01", 'EMPTY', "Pathfinding")])
+        self.assertTrue(any("imported as an empty" in entry[3] for entry in max_report.entries()))
+
+    def test_filtered_primitive_stays_out(self):
+        self.assertEqual(self.create(0x11, {'EMPTY'}), [])
+        self.assertEqual(self.create(0x0D38D5D25BBBA049, {'PRIMITIVE'}), [])
+
 if __name__ == "__main__":
     unittest.main(argv=[sys.argv[0]], exit=False)

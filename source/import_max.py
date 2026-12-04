@@ -2686,6 +2686,19 @@ def create_dummy_object(context, node, uid):
     return dummy
 
 
+# Built-in primitives, left out on purpose when 'PRIMITIVE' is not imported.
+PRIMITIVE_CLASSES = {0x10, 0x11, 0x12, 0x14, 0x19, 0x20, CONE, PLANE, GEOSPHERE, CAPSULE, TUBE}
+
+
+def create_placeholder_object(context, node, msh):
+    """An empty for a geometry class whose data is not decoded."""
+    name = get_cls_name(msh).strip("'")
+    note("Object", "%s imported as an empty" % name)
+    placeholder = create_dummy_object(context, node, get_guid(msh))
+    placeholder["max_class"] = name
+    return placeholder
+
+
 def create_camera_object(context, node, source, uid):
     name = get_node_name(node)
     obj = bpy.data.objects.new(name, max_scene_objects.create_camera(name))
@@ -3741,6 +3754,11 @@ def create_mesh(context, settings, node, msh, mat, mtx):
             skip = SKIPPABLE.get(uid)
             if not created and skip is not None:
                 created = create_skipable(context, node, skip)
+            elif (not created and get_super_id(msh) == 0x10 and 'EMPTY' in settings[1]
+                  and uid not in PRIMITIVE_CLASSES):
+                # Plug-in helpers and markers saved as geometry classes keep
+                # their name, transform and children as a placeholder.
+                created = [create_placeholder_object(context, node, msh)]
             elif not created and get_super_id(msh) in {0x10, 0x20, 0x30, 0x40}:
                 note("Object", "skipped unsupported class %s" % get_cls_name(msh))
     return created, uid

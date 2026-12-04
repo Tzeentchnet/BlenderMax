@@ -114,8 +114,11 @@ Support is necessarily class- and version-specific.
 
 ### Objects and geometry
 
-- Unsupported or unknown plug-in object classes are skipped and listed in
-  the import report.
+- Unknown geometry plug-ins without a saved mesh (for example Halo Marker,
+  Pathfinding and Skydome helpers, or Pyramid and ChamferBox) are imported
+  as empties with a `max_class` property, so their name, transform and
+  children survive; other unsupported classes are skipped. Both are listed
+  in the import report.
 - Modifier stacks are evaluated bottom-up for Edit Mesh, UVW Map, Unwrap
   UVW, XForm, Material, Normal, Smooth, Symmetry, TurboSmooth, and Shell.
   Evaluation of geometry stops at the first other modifier; all modifiers

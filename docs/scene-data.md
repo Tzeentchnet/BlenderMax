@@ -81,6 +81,10 @@ Geometry classes that BlenderMax does not rebuild are imported from their
 cached mesh when their `0x08FE` container holds a complete Editable Mesh
 (`0x0914` and `0x0912`) or Editable Poly (`0x0100` and `0x011A`) layout. Bone
 objects are excluded, because their cached mesh is only the display shape.
+Other geometry-superclass (`0x10`) classes with no cached mesh, such as
+plug-in helpers saved as geometry objects, become empties carrying the class
+name in a `max_class` property; built-in primitives left out by the object
+filter stay out.
 
 Several built-in primitive IDs also fit in the low 16 bits and are interpreted
 contextually. A class ID alone does not imply that every historical parameter
