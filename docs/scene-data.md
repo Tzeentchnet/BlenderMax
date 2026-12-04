@@ -818,6 +818,27 @@ Known combined class IDs:
 | `0x871517206912AB89` | Corona Physical |
 | `0x44CFDE95BEC41C73` | Corona Skin |
 | `0xCA41F54622C05DD6` | Corona Hair |
+| `0x4FC552D749FF567F` | `BM!` scripted material (Halo 3, Reach) |
+| `0x5C7B0E6C05BBE670` | `!Phoenix Material` scripted material (Halo Wars) |
+
+### Scripted materials
+
+A scripted material (MAXScript `plugin material ... extends:`) is saved as
+its own class with superclass `0x0C00`. Its first reference is the delegate
+material that renders it, usually a Standard material with the maps the
+script assigned; the second is the script's ParamBlock2. Any `0x0C00` class
+that BlenderMax does not decode, and whose first reference is a material, is
+imported as that delegate under the wrapper's name (`0x4000` > `0x4001`, or
+a top-level `0x4001`).
+
+The Halo Wars `!Phoenix Material` keeps its texture paths as string
+parameters of its ParamBlock2 (`0x000A` records of type 8: `uint16` ID,
+`uint32` type, four bytes, a `0x40` tag, a `uint32` byte count and the
+NUL-ended text). A label string (`diffuse`, `Normal`, `Gloss`, `Opacity`,
+`Emissive`, ...) precedes each path; parameter IDs shift between versions.
+Diffuse, normal, gloss and opacity paths fill the maps the delegate leaves
+empty; across 508 corpus materials the delegate lacks 118 of 389 normal
+maps and all 338 gloss maps.
 
 ### 3ds Max 3 Standard material
 

@@ -133,6 +133,7 @@ ARCH_MTL = 0x4A16365470B05735  # ArchMtl
 VRAY_MTL = 0x7034695C37BF3F2F  # VRayMtl
 VTWO_MTL = 0x11731B4B6066686A  # VRay2SidedMtl
 SHEL_MTL = 0x0000000046EE536A  # Shellac
+PHOENIX_MTL = 0x5C7B0E6C05BBE670  # !Phoenix Material (Halo Wars scripted material)
 BOOLEAN = 0x1BBAC5F7BC209AF  # Boolean
 DUMMY = 0x0000000000876234  # Dummy
 LAYER = 0x1DBA1DF07E9858FE  # Layer (Max 5 and later)
@@ -2030,7 +2031,12 @@ def remember_slot_map(obj, slot_map):
     return slot_map
 
 
-def adjust_material(resolver, obj, mat):
+def adjust_material(resolver, obj, mat, name=None, fallback_maps=None, depth=0):
+    """Decode ``mat`` and append it to ``obj``.
+
+    ``name`` replaces the material's own name and ``fallback_maps`` fills
+    texture keys it leaves empty; both come from a scripted wrapper.
+    """
     material = mtl_id = mtl_name = None
     if (mat is not None):
         uid = get_guid(mat)
@@ -2092,6 +2098,19 @@ def adjust_material(resolver, obj, mat):
             material = get_arch_material(refs[0])
         elif (uid == 0x0200):  # Multi/Sub-Object
             return adjust_multi_material(resolver, obj, mat)
+        elif depth < 4 and get_super_id(mat) == 0xC00 and get_scripted_delegate(mat) is not None:
+            # Scripted materials (BM!, !Phoenix Material, ...) render through
+            # the material in their first reference.
+            maps = get_phoenix_maps(mat) if uid == PHOENIX_MTL else None
+            return adjust_material(resolver, obj, get_scripted_delegate(mat),
+                                   name=name or get_material_label(mat), fallback_maps=maps or fallback_maps,
+                                   depth=depth + 1)
+        if isinstance(material, Material):
+            for key, path in (fallback_maps or {}).items():
+                if material.get(key) is None:
+                    material.set(key, path)
+            if name is not None:
+                mtl_name = name
         if (obj is not None) and isinstance(material, Material):
             if mtl_name is None:
                 matname = mtl_id.children[0].data if mtl_id else get_cls_name(mat)
@@ -2160,6 +2179,66 @@ def adjust_material(resolver, obj, mat):
             tint = material.get('tint', None)
             if has_base_image and tint is not None and tint != max_texmaps.IDENTITY_TINT:
                 max_texmaps.add_tint(shader, tint)
+
+
+# Phoenix texture labels and the Material keys their paths fill.
+PHOENIX_MAPS = {"diffuse": "bitmap", "normal": "normalmap", "gloss": "glossmap", "opacity": "transmap"}
+IMAGE_SUFFIXES = (".tga", ".dds", ".bmp", ".png", ".jpg", ".jpeg", ".tif", ".tiff", ".psd")
+
+
+def get_material_label(mat):
+    """The name of a material: ``0x4000`` > ``0x4001``, or a top-level ``0x4001``."""
+    holder = mat.get_first(0x4000)
+    chunk = holder.get_first(0x4001) if holder is not None else mat.get_first(0x4001)
+    name = getattr(chunk, 'data', None)
+    return name if isinstance(name, str) and name else None
+
+
+def get_scripted_delegate(mat):
+    """The delegate of a scripted material: a material in its first reference."""
+    refs = get_references(mat)
+    delegate = refs[0] if refs else None
+    if delegate is None or delegate is mat or get_super_id(delegate) != 0xC00:
+        return None
+    return delegate
+
+
+def get_string_parameters(pblock):
+    """(ID, text) of the string parameters in a ParamBlock2's 0x000A records.
+
+    A record is the u16 parameter ID, u32 type (8 string, 9 filename),
+    four bytes, a 0x40 tag, a u32 byte count and the NUL-ended text.
+    """
+    strings = []
+    for chunk in getattr(pblock, 'children', None) or ():
+        raw = getattr(chunk, 'raw_data', None)
+        if chunk.types != 0x000A or not isinstance(raw, bytes) or len(raw) < 15:
+            continue
+        index, kind = struct.unpack_from('<HI', raw)
+        if kind in {8, 9} and raw[10] == 0x40:
+            size = struct.unpack_from('<I', raw, 11)[0]
+            text = raw[15:15 + size].split(b'\x00', 1)[0].decode('cp1252', errors='replace')
+            strings.append((index, text))
+    return strings
+
+
+def get_phoenix_maps(mat):
+    """Texture paths of a Halo Wars Phoenix material, keyed like Material.
+
+    Its parameter block lists a label ("diffuse", "Normal", "Gloss", ...)
+    before each texture path; parameter IDs differ between versions.
+    """
+    refs = get_references(mat)
+    maps = {}
+    label = None
+    for index, text in get_string_parameters(refs[1] if len(refs) > 1 else None):
+        if text.casefold().endswith(IMAGE_SUFFIXES):
+            key = PHOENIX_MAPS.get(label)
+            if key is not None and key not in maps:
+                maps[key] = text
+        elif text:
+            label = text.casefold()
+    return maps
 
 
 def get_bezier_floats(pos, default=0.0):

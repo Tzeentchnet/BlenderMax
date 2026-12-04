@@ -1009,5 +1009,81 @@ class XRefTests(unittest.TestCase):
         self.assertTrue(any("'Ghost' not found" in entry[3] for entry in max_report.entries()))
 
 
+def string_parameter(index, text, kind=8):
+    """A ParamBlock2 0x000A string record."""
+    body = text.encode("cp1252") + b"\x00"
+    return Node(0x000A, data=struct.pack("<HIHHBI", index, kind, 0, 0x82, 0x40, len(body)) + body)
+
+
+class ScriptedMaterialTests(unittest.TestCase):
+    def setUp(self):
+        mesh = bpy.data.meshes.new("Wall")
+        self.obj = bpy.data.objects.new("Wall", mesh)
+
+    def tearDown(self):
+        bpy.data.objects.remove(self.obj)
+        for mesh in list(bpy.data.meshes):
+            bpy.data.meshes.remove(mesh)
+        for material in list(bpy.data.materials):
+            bpy.data.materials.remove(material)
+
+    def phoenix(self):
+        pblock = Node(0x0001, [
+            string_parameter(1, "default"),
+            string_parameter(2, "diffuse"),
+            string_parameter(3, "\\unsc\\wall\\wall_df.tga"),
+            Node(0x000A, data=struct.pack("<HI", 4, 4) + bytes(9)),
+            string_parameter(9, "Normal"),
+            string_parameter(10, "\\unsc\\wall\\wall_nm.tga"),
+            string_parameter(15, "Gloss"),
+            string_parameter(17, "\\unsc\\wall\\wall_sp.tga"),
+            string_parameter(24, "Displacement"),
+            string_parameter(25, "UserDefined"),
+        ], super_id=0x82)
+        delegate = Node(0x0002, [Node(0x4000, [Node(0x4001, data="Standard01")])], guid=0x2, super_id=0xC00,
+                        refs=[Node(0x0001, super_id=0x82), Node(0x0004), Node(0x0005)])
+        wrapper = Node(0x000D, [Node(0x4001, data="wall_shader")], guid=import_max.PHOENIX_MTL, super_id=0xC00,
+                       refs=[delegate, pblock])
+        return wrapper, delegate, pblock
+
+    def test_reads_labelled_phoenix_texture_paths(self):
+        wrapper, _, pblock = self.phoenix()
+        with ExitStack() as stack:
+            stub_chunk_access(stack)
+            self.assertEqual(import_max.get_string_parameters(pblock)[:3],
+                             [(1, "default"), (2, "diffuse"), (3, "\\unsc\\wall\\wall_df.tga")])
+            self.assertEqual(import_max.get_phoenix_maps(wrapper), {
+                "bitmap": "\\unsc\\wall\\wall_df.tga",
+                "normalmap": "\\unsc\\wall\\wall_nm.tga",
+                "glossmap": "\\unsc\\wall\\wall_sp.tga",
+            })
+
+    def test_scripted_material_renders_through_its_delegate(self):
+        wrapper, delegate, _ = self.phoenix()
+        decoded = import_max.Material()
+        decoded.set("bitmap", "wall_df.tga")
+        loads = []
+
+        class Resolver:
+            def load(self, texture, data=False):
+                loads.append(texture)
+                return None
+
+        with ExitStack() as stack:
+            stub_chunk_access(stack)
+            standard = stack.enter_context(patch.object(import_max, "get_standard_material", return_value=decoded))
+            import_max.adjust_material(Resolver(), self.obj, wrapper)
+
+        standard.assert_called_once_with(delegate.refs)
+        self.assertEqual([m.name for m in self.obj.data.materials], ["wall_shader_wall_df"])
+        self.assertEqual(loads, ["wall_df.tga", "\\unsc\\wall\\wall_sp.tga", "\\unsc\\wall\\wall_nm.tga"])
+
+    def test_unknown_wrapper_without_material_reference_is_skipped(self):
+        wrapper = Node(0x000D, guid=0x1234, super_id=0xC00, refs=[Node(0x0001, super_id=0x82)])
+        with ExitStack() as stack:
+            stub_chunk_access(stack)
+            import_max.adjust_material(None, self.obj, wrapper)
+        self.assertEqual(len(self.obj.data.materials), 0)
+
 if __name__ == "__main__":
     unittest.main(argv=[sys.argv[0]], exit=False)

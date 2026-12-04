@@ -78,6 +78,9 @@ texture discovery, and researcher-facing format documentation.
   multiplies the base-color image and Normal Bump drives the normal map at
   its saved strength. A Checker texmap becomes a Checker Texture with its
   two colors and UV tiling.
+- Scripted materials imported through their delegate material, including
+  the Halo `BM!` material and the Halo Wars `!Phoenix Material`, whose
+  normal, gloss and opacity paths are read from its parameter block.
 - Multi/Sub-Object materials with preserved reference holes, sparse
   material-ID tables, and wrap-around of out-of-range dense IDs.
 - External texture lookup beside the MAX file, from an explicit texture root,
