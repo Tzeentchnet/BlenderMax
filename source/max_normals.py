@@ -102,9 +102,11 @@ def _read_mask(chunk, expected_size):
         raise ValueError("missing normal bit array")
     count = struct.unpack_from("<I", data)[0]
     byte_count = (count + 7) // 8
-    # Older writers pad the bit payload to machine-word boundaries.
+    # Older writers pad the bit payload to machine-word boundaries. The array
+    # can be longer than the vector list (seen after normals were removed);
+    # only its first ``expected_size`` bits are used.
     lengths = {byte_count, (byte_count + 3) & ~3, (byte_count + 7) & ~7}
-    if count != expected_size or len(data) - 4 not in lengths:
+    if count < expected_size or len(data) - 4 not in lengths:
         raise ValueError("invalid normal bit array size")
     return data[4:4 + byte_count]
 
@@ -195,12 +197,15 @@ def loop_normals(mesh, spec, poly, normal_matrix, source_face_count, face_map):
 
 
 def apply_saved_normals(mesh, source, base, poly, offset, face_source, base_topology,
-                        get_guid, get_references, transparent):
+                        get_guid, get_references, transparent, flip=False):
     """Set custom split normals from Edit Normals or the base specification.
 
     ``face_source`` is (MAX face count, kept MAX face indices) for the
     mesh's current topology; ``base_topology`` says whether that topology is
-    still the base object's (no Edit Mesh applied). Returns (applied, note).
+    still the base object's (no Edit Mesh applied). With ``flip`` the
+    polygons' winding is reversed once the normals are mapped, as it must be
+    after a mirroring offset; this happens only when normals are applied.
+    Returns (applied, note).
     """
     if base is None or face_source is None:
         return False, None
@@ -225,6 +230,26 @@ def apply_saved_normals(mesh, source, base, poly, offset, face_source, base_topo
             note = "saved normals not applied: %s" % exc
             continue
         if found:
+            if flip:
+                normals = flip_winding(mesh, normals)
             mesh.normals_split_custom_set(normals)
             return True, note
     return False, note
+
+
+def flip_winding(mesh, normals=None):
+    """Reverse every polygon's winding; ``normals`` (per loop) follow their corners."""
+    if normals is None:
+        mesh.flip_normals()
+        return None
+    loops = mesh.loops
+    by_corner = {}
+    for polygon in mesh.polygons:
+        for loop_index in polygon.loop_indices:
+            by_corner[polygon.index, loops[loop_index].vertex_index] = normals[loop_index]
+    mesh.flip_normals()
+    result = [ZERO_NORMAL] * len(loops)
+    for polygon in mesh.polygons:
+        for loop_index in polygon.loop_indices:
+            result[loop_index] = by_corner.get((polygon.index, loops[loop_index].vertex_index), ZERO_NORMAL)
+    return result

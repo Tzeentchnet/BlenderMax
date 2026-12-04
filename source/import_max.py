@@ -3501,25 +3501,33 @@ def saved_base_object(msh):
 
 
 def apply_saved_normals(obj, msh, offset):
-    """Custom split normals from Edit Normals or the base normal spec."""
+    """Custom split normals from Edit Normals or the base normal spec.
+
+    A mirroring object offset, already applied to the mesh data, turns its
+    polygons inside out; their winding is reversed here, after the saved
+    normals (stored in MAX corner order) are mapped.
+    """
+    mirrored = offset is not None and offset.determinant() < 0
+    applied = False
     base = saved_base_object(msh)
-    if base is None or base.get_first(0x08FE) is None:
-        return False
-    uid = get_guid(base)
-    poly = uid in {EDIT_POLY, POLY_MESH} or (
-        uid != EDIT_MESH and stored_mesh_layout(base) == 'POLY')
-    pointer = obj.data.as_pointer()
-    try:
-        applied, message = max_normals.apply_saved_normals(
-            obj.data, msh, base, poly,
-            offset if offset is not None else mathutils.Matrix.Identity(4),
-            face_sources.get(pointer), pointer not in edit_mesh_outputs,
-            get_guid, get_references, TOPOLOGY_KEEPING_MODIFIERS,
-        )
-    except (AttributeError, IndexError, TypeError, ValueError, RuntimeError) as exc:
-        applied, message = False, "saved normals not applied: %s" % exc
-    if message:
-        note("Normals", message)
+    if base is not None and base.get_first(0x08FE) is not None:
+        uid = get_guid(base)
+        poly = uid in {EDIT_POLY, POLY_MESH} or (
+            uid != EDIT_MESH and stored_mesh_layout(base) == 'POLY')
+        pointer = obj.data.as_pointer()
+        try:
+            applied, message = max_normals.apply_saved_normals(
+                obj.data, msh, base, poly,
+                offset if offset is not None else mathutils.Matrix.Identity(4),
+                face_sources.get(pointer), pointer not in edit_mesh_outputs,
+                get_guid, get_references, TOPOLOGY_KEEPING_MODIFIERS, mirrored,
+            )
+        except (AttributeError, IndexError, TypeError, ValueError, RuntimeError) as exc:
+            applied, message = False, "saved normals not applied: %s" % exc
+        if message:
+            note("Normals", message)
+    if mirrored and not applied:
+        max_normals.flip_winding(obj.data)
     return applied
 
 

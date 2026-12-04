@@ -359,6 +359,23 @@ class SavedNormalTests(unittest.TestCase):
         self.assertEqual(self.corner_normals()[3:], [tilt] * 3)
         self.assertEqual(self.corner_normals()[:3], [(0.0, 0.0, 1.0)] * 3)
 
+    def test_mirrored_mesh_flips_winding_and_keeps_corner_normals(self):
+        from source import max_normals
+
+        corners = [(0.0, 0.0, 1.0), (0.0, 0.6, 0.8), (0.6, 0.0, 0.8)]
+        spec = normal_spec(corners, {0: (0, 1, 2), 2: (0, 0, 0)}, 3)
+        base = Node(0xE44F10B3, [Node(0x08FE, [spec])])
+        applied, _message = max_normals.apply_saved_normals(
+            self.mesh, base, base, False, mathutils_identity(), self.face_source, True,
+            lambda c: c.guid, lambda c: c.refs, set(), True,
+        )
+
+        self.assertTrue(applied)
+        self.assertEqual(tuple(round(c, 3) for c in self.mesh.polygons[0].normal), (0.0, 0.0, -1.0))
+        by_vertex = {self.mesh.loops[i].vertex_index: tuple(round(c, 3) for c in self.mesh.corner_normals[i].vector)
+                     for i in self.mesh.polygons[0].loop_indices}
+        self.assertEqual(by_vertex, {0: corners[0], 1: corners[1], 2: corners[2]})
+
     def test_spec_without_version_chunk_is_read(self):
         tilt = (0.0, 0.6, 0.8)
         spec = normal_spec([(0, 0, 1), tilt], {0: (0, 0, 0), 2: (1, 1, 1)}, 3)
@@ -377,6 +394,16 @@ class SavedNormalTests(unittest.TestCase):
         normals = self.corner_normals()
         self.assertEqual(normals[3:], [tilt] * 3)
         self.assertNotIn((1.0, 0.0, 0.0), normals)
+
+    def test_explicit_bit_array_longer_than_vectors(self):
+        tilt = (0.0, 0.6, 0.8)
+        spec = normal_spec([(1, 0, 0), tilt], {0: (0, 0, 0), 2: (1, 1, 1)}, 3, flags=0)
+        # 40 bits for 2 vectors, padded to 8 bytes; only bit 1 is set.
+        spec.children.append(Node(0x0114, [Node(0x2700, data=u32(40) + bytes([2]) + bytes(7))]))
+        base = Node(0xE44F10B3, [Node(0x08FE, [spec])])
+
+        self.assertTrue(self.apply(base, base)[0])
+        self.assertEqual(self.corner_normals()[3:], [tilt] * 3)
 
     def test_edit_normals_above_uvw_map_wins_over_base(self):
         up, tilt = (0.0, 0.0, 1.0), (0.6, 0.0, 0.8)

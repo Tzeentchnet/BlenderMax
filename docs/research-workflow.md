@@ -191,9 +191,8 @@ blocks can change independently of the 3ds Max release.
 
 BlenderMax decodes native Skin weights, Morpher channels, and saved normal
 specifications with layouts adapted from FengLvv/io_scene_max (see
-[scene data](scene-data.md#native-skin)). Skin, Morpher, and base-object
-normal specifications are confirmed on Halo corpus scenes; Edit Normals local
-data is not. Without 3ds Max output to compare against, the Skin check rests
+[scene data](scene-data.md#native-skin)). All three are confirmed on Halo
+corpus scenes. Without 3ds Max output to compare against, the Skin check rests
 on internal consistency (exact table lengths, unit weight sums, saved node and
 object transforms that agree through the object offset) and on each vertex's
 dominant bone lying near it at the bind pose. The comparison sets below remain

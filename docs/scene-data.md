@@ -589,7 +589,7 @@ inside its `0x08FE` geometry:
 | `0x0130` | `uint32` version, 1; absent in some files (seen in Halo Wars), with the same layout |
 | `0x0100` | `uint32` flags; bits `0x03` mean every cached vector is valid |
 | `0x0110` | `uint32` count, then XYZ `float32` normal vectors |
-| `0x0114` | Container with `0x2700`: `uint32` bit count and the explicit-normal bit array |
+| `0x0114` | Container with `0x2700`: `uint32` bit count and the explicit-normal bit array, padded to 4 or 8 bytes; the count can exceed the vector count, and only the first bits are used |
 | `0x0120` | `uint32` face count, equal to the mesh's face count |
 | `0x0124` | `uint32` face index, followed by its `0x0128` |
 | `0x0128` | Container with `0x0200`: per-corner `int32` normal IDs, after a `uint32` degree for poly meshes |
@@ -597,10 +597,16 @@ inside its `0x08FE` geometry:
 BlenderMax sets these as custom split normals. When the cached vectors were
 invalidated before saving, only explicit normals are kept. Edit Normals is
 used only when every modifier below it keeps the topology. This layout comes
-from FengLvv/io_scene_max. Base-object specifications in Halo corpus scenes
-decode with every face and corner index in range, and unedited ones match the
-mesh's smoothing exactly. **Plausible** for Edit Normals: its only corpus
-sample sits above Edit Poly and is therefore skipped.
+from FengLvv/io_scene_max. **Confirmed** on 118 Halo Reach and ModelArchive
+scenes that use Edit Normals: 294 Edit Normals and the base specifications of
+860 meshes decode with every face and corner index in range, no mesh has 5% or
+more of its normals facing away from their faces, and unedited specifications
+match the mesh's smoothing exactly.
+
+An object offset with a negative determinant mirrors the mesh data it is
+applied to, which turns the polygons inside out; 3ds Max compensates when it
+renders. BlenderMax reverses their winding after mapping the saved normals,
+which are stored in MAX corner order.
 
 ### Character Studio Physique weight records
 
@@ -793,7 +799,6 @@ faces.
 
 ## Known gaps
 
-- Real-file confirmation of Edit Normals local data.
 - Skin envelopes, Skin bones that are not scene nodes, and more than one Skin
   in a stack.
 - Character Studio Physique weights and link-tree/Biped reconstruction.
