@@ -79,6 +79,9 @@ texture discovery, and researcher-facing format documentation.
   multiplies the base-color image and Normal Bump drives the normal map at
   its saved strength. A Checker texmap becomes a Checker Texture with its
   two colors and UV tiling.
+- Bitmap placement: UV offset, tiling, W rotation, tile and mirror flags,
+  and the map channel the Bitmap reads, as a UV Map and Mapping node in
+  front of each diffuse, gloss, opacity and normal image.
 - Scripted materials imported through their delegate material, including
   the Halo `BM!` material and the Halo Wars `!Phoenix Material`, whose
   normal, gloss and opacity paths are read from its parameter block.
@@ -186,7 +189,9 @@ Support is necessarily class- and version-specific.
 - Renderer-specific materials are approximated with a Principled BSDF graph;
   exact V-Ray, Corona, Arnold, or legacy renderer parity is not possible.
 - Procedural textures other than Checker, Checker sub-maps and soften,
-  texmap UV offset/tiling on Bitmaps, RGB Tint channel mixing (only the
+  Bitmap U/V angles, environment or planar Bitmap mapping, tiling or
+  mirroring on one axis only (Blender applies it to both), RGB Tint channel
+  mixing (only the
   diagonal is applied), Normal Bump flips and additional bump maps,
   complex layered shader behavior, and
   renderer-specific camera or light parameters beyond those listed above are

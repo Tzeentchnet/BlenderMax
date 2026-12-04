@@ -1432,10 +1432,14 @@ def get_standard_material(refs):
             slots = get_reference(texmap)
             diffuse = set_texmap_extras(material, texmap_info(slots.get(3)))
             bitmap = texmap_path(diffuse)
-            glossmap = texmap_path(texmap_info(slots.get(7)))
-            transmap = texmap_path(texmap_info(slots.get(13)))
+            gloss = texmap_info(slots.get(7))
+            glossmap = texmap_path(gloss)
+            trans = texmap_info(slots.get(13))
+            transmap = texmap_path(trans)
             bump = texmap_info(slots.get(17))
             normalmap = texmap_path(bump)
+            for key, info in (('bitmap', diffuse), ('glossmap', gloss), ('transmap', trans), ('normalmap', bump)):
+                set_placement(material, key, info)
             if bump is not None and bump.normal_strength is not None:
                 material.set('strength', bump.normal_strength)
             material.set('ambient', get_color(parameter, 0x00))
@@ -1851,6 +1855,32 @@ def set_texmap_extras(material, info):
     return info
 
 
+def set_placement(material, key, info):
+    """Keep the placement of the Bitmap behind map ``key`` as ``key + '_placement'``."""
+    placement = info.placement if info is not None else None
+    if placement is not None and texmap_path(info) is not None:
+        material.set(key + '_placement', placement)
+
+
+def apply_placement(shader, material, key, wrapper, obj=None):
+    """Map the image of ``wrapper`` through the placement kept for ``key``.
+
+    A map channel other than 1 is used by name when ``obj`` has it.
+    """
+    placement = material.get(key + '_placement')
+    if placement is None:
+        return
+    uv_map = ""
+    if placement.channel != 1:
+        name = uv_map_name(placement.channel)
+        layers = getattr(getattr(obj, 'data', None), 'uv_layers', None)
+        if layers is not None and name in layers:
+            uv_map = name
+        else:
+            note("Texmap", "map channel %d of %s is missing; channel 1 used" % (placement.channel, key))
+    max_texmaps.add_placement(shader.material.node_tree, wrapper.node_image, placement, uv_map)
+
+
 def get_legacy_texmap(texmaps, slot):
     """Return the enabled map in a legacy Texmaps slot, or None."""
     if texmaps is None or get_guid(texmaps) != LEGACY_TEXMAPS:
@@ -1892,9 +1922,12 @@ def get_legacy_standard_material(refs):
     bitmap = texmap_path(diffuse)
     if bitmap:
         material.set('bitmap', bitmap)
-    transmap = texmap_path(texmap_info(get_legacy_texmap(texmaps, TEXMAP_OPACITY)))
+        set_placement(material, 'bitmap', diffuse)
+    trans = texmap_info(get_legacy_texmap(texmaps, TEXMAP_OPACITY))
+    transmap = texmap_path(trans)
     if transmap:
         material.set('transmap', transmap)
+        set_placement(material, 'transmap', trans)
     return material
 
 
@@ -2143,6 +2176,7 @@ def adjust_material(resolver, obj, mat, name=None, fallback_maps=None, depth=0):
             transmap = material.get('transmap', None)
             normalmap = material.get('normalmap', None)
             has_base_image = False
+            placed = []  # (Material key, texture wrapper) of each loaded map
             if (texname is not None):
                 image = resolver.load(str(texname))
                 if (image is not None):
@@ -2150,6 +2184,7 @@ def adjust_material(resolver, obj, mat, name=None, fallback_maps=None, depth=0):
                         image.alpha_mode = 'CHANNEL_PACKED'
                     shader.base_color_texture.image = image
                     has_base_image = True
+                    placed.append(('bitmap', shader.base_color_texture))
             elif material.get('checker', None) is not None:
                 max_texmaps.add_checker(shader, material.get('checker'))
             if (shinmap is not None):
@@ -2160,11 +2195,13 @@ def adjust_material(resolver, obj, mat, name=None, fallback_maps=None, depth=0):
                 image = resolver.load(str(glossmap), data=True)
                 if (image is not None):
                     shader.specular_tint_texture.image = image
+                    placed.append(('glossmap', shader.specular_tint_texture))
             if (normalmap is not None):
                 shader.normalmap_strength = material.get('strength', 0.8)
                 image = resolver.load(str(normalmap), data=True)
                 if (image is not None):
                     shader.normalmap_texture.image = image
+                    placed.append(('normalmap', shader.normalmap_texture))
             if (transmap is not None):
                 if (transmap == texname and shader.node_principled_bsdf.inputs[0].is_linked):
                     imgwrap = shader.base_color_texture.node_image
@@ -2176,11 +2213,14 @@ def adjust_material(resolver, obj, mat, name=None, fallback_maps=None, depth=0):
                     image = resolver.load(str(transmap), data=True)
                     if (image is not None):
                         shader.alpha_texture.image = image
+                        placed.append(('transmap', shader.alpha_texture))
             if (transmap or shader.node_principled_bsdf.inputs["Alpha"].default_value < 1.0):
                 shader.material.surface_render_method = 'DITHERED'
             tint = material.get('tint', None)
             if has_base_image and tint is not None and tint != max_texmaps.IDENTITY_TINT:
                 max_texmaps.add_tint(shader, tint)
+            for key, wrapper in placed:
+                apply_placement(shader, material, key, wrapper, obj)
 
 
 # Phoenix texture labels and the Material keys their paths fill.

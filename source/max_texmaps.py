@@ -46,6 +46,8 @@ class TexmapInfo:
     normal_strength: float = None
     # (color 1, color 2, (U tiling, V tiling)).
     checker: tuple = None
+    # The Bitmap's placement (StdUVGen), or None.
+    placement: object = None
 
 
 def paramblock2_params(block):
@@ -107,6 +109,89 @@ def checker_tiling(placement_values):
     return tuple(tiling)
 
 
+STD_UVGEN = 0x0100
+UVGEN_SUPER_ID = 0x0C20
+# StdUVGen 0x9002 tiling flags.
+U_WRAP, V_WRAP, U_MIRROR, V_MIRROR = 0x1, 0x2, 0x4, 0x8
+
+
+@dataclass(frozen=True)
+class Placement:
+    """Bitmap placement (StdUVGen): how a texmap maps onto a UV channel."""
+
+    offset: tuple = (0.0, 0.0)
+    tiling: tuple = (1.0, 1.0)
+    # W angle in radians, around the map center.
+    angle: float = 0.0
+    tile: tuple = (True, True)
+    mirror: tuple = (False, False)
+    channel: int = 1
+
+    def moves_uv(self):
+        """True when the placement changes texture coordinates."""
+        return (self.offset != (0.0, 0.0) or self.tiling != (1.0, 1.0) or bool(self.angle)
+                or any(self.mirror))
+
+
+def _number(values, index, default):
+    value = values.get(index, default)
+    return value if isinstance(value, (int, float)) and math.isfinite(value) else default
+
+
+def _chunk_int(placement, chunk_type):
+    for child in getattr(placement, 'children', ()) or ():
+        data = getattr(child, 'data', None)
+        if child.types == chunk_type and isinstance(data, bytes) and len(data) >= 4:
+            return struct.unpack_from('<I', data)[0]
+    return None
+
+
+def read_placement(placement, get_guid, get_super_id, get_references, legacy_values):
+    """Placement of a StdUVGen chunk, or None when it is not one.
+
+    Its legacy parameter block holds 0-1 U/V offset and 2-3 U/V tiling,
+    then the angles: 4-6 U, V and W in the 13-parameter layout, or the W
+    angle alone at 4 in the older 11-parameter one (no index above 10).
+    ``0x9002`` holds the tile and mirror flags, ``0x9005`` the mapping
+    source (0: explicit map channel; others give None), and ``0x900B`` the
+    map channel; files without it keep the channel in ``0x9004``, where the
+    11-parameter layout stores 0 or 1 for UVW 1 or UVW 2.
+    """
+    if placement is None or get_guid(placement) != STD_UVGEN or get_super_id(placement) != UVGEN_SUPER_ID:
+        return None
+    source = _chunk_int(placement, 0x9005)
+    if source:
+        note("Texmap", "Bitmap mapping source %d (not an explicit map channel) is read as channel 1" % source)
+        return None
+    refs = list(get_references(placement))
+    values = legacy_values(refs[0]) if refs and refs[0] is not None else {}
+    old_layout = bool(values) and max(values) <= 10
+    if old_layout:
+        angle = _number(values, 4, 0.0)
+    else:
+        angle = _number(values, 6, 0.0)
+        if _number(values, 4, 0.0) or _number(values, 5, 0.0):
+            note("Texmap", "Bitmap U/V angles are not reproduced")
+    flags = _chunk_int(placement, 0x9002)
+    flags = U_WRAP | V_WRAP if flags is None else flags
+    channel = _chunk_int(placement, 0x900B)
+    if channel is None:
+        channel = _chunk_int(placement, 0x9004)
+        if channel is not None and old_layout:
+            channel += 1  # the 11-parameter layout's UVW 1 / UVW 2 switch
+    if channel is not None and not 0 < channel < 100:
+        note("Texmap", "Bitmap map channel %d is read as channel 1" % channel)
+        channel = 1
+    return Placement(
+        offset=(float(_number(values, 0, 0.0)), float(_number(values, 1, 0.0))),
+        tiling=tuple(float(_number(values, i, 1.0) or 1.0) for i in (2, 3)),
+        angle=float(angle),
+        tile=(bool(flags & U_WRAP), bool(flags & V_WRAP)),
+        mirror=(bool(flags & U_MIRROR), bool(flags & V_MIRROR)),
+        channel=channel or 1,
+    )
+
+
 def _enabled(values, index):
     return values.get(index, 1) != 0
 
@@ -120,7 +205,10 @@ def resolve(texmap, get_guid, get_super_id, get_references, legacy_values, depth
         return None
     uid = get_guid(texmap)
     if uid == BITMAP:
-        return TexmapInfo(bitmap=texmap)
+        refs = list(get_references(texmap))
+        placement = read_placement(refs[0] if refs else None, get_guid, get_super_id, get_references,
+                                   legacy_values)
+        return TexmapInfo(bitmap=texmap, placement=placement)
 
     def inner(chunk):
         return resolve(chunk, get_guid, get_super_id, get_references, legacy_values, depth + 1)
@@ -226,6 +314,66 @@ def add_tint(shader, rows):
     mix.inputs[7].default_value = (rows[0][0], rows[1][1], rows[2][2], 1.0)
     tree.links.new(image_node.outputs['Color'], mix.inputs[6])
     tree.links.new(mix.outputs[2], bsdf.inputs['Base Color'])
+
+
+def placement_steps(placement):
+    """(rotation, location) Mapping steps that reproduce a StdUVGen placement.
+
+    3ds Max maps ``uv`` to ``S (R (uv - c) - offset) + c`` with ``c`` the map
+    center (0.5, 0.5), ``R`` the W angle and ``S`` the tiling, doubled on a
+    mirrored axis. Each step is a Blender Point mapping, ``R x + location``
+    or ``S x + location``: a rotation about the center (only for a nonzero
+    angle), then the scale step.
+    """
+    c = 0.5
+    steps = []
+    if placement.angle:
+        cos, sin = math.cos(placement.angle), math.sin(placement.angle)
+        steps.append(('ROTATE', placement.angle, (c - (cos * c - sin * c), c - (sin * c + cos * c))))
+    (ou, ov), (su, sv) = placement.offset, placement.tiling
+    # A mirrored axis shows the map and its mirror image per tiling unit.
+    su *= 2.0 if placement.mirror[0] else 1.0
+    sv *= 2.0 if placement.mirror[1] else 1.0
+    steps.append(('SCALE', (su, sv), (c - su * (c + ou), c - sv * (c + ov))))
+    return steps
+
+
+def placement_extension(placement):
+    """Blender image extension for the tiling flags (both axes share one)."""
+    if any(placement.mirror):
+        if not all(placement.mirror):
+            note("Texmap", "Bitmap mirrored on one axis only is mirrored on both")
+        return 'MIRROR'
+    if not any(placement.tile):
+        return 'CLIP'
+    if not all(placement.tile):
+        note("Texmap", "Bitmap tiled on one axis only is tiled on both")
+    return 'REPEAT'
+
+
+def add_placement(tree, image_node, placement, uv_map=""):
+    """Feed ``image_node`` through its UV map and placement mapping."""
+    if image_node is None or placement is None:
+        return
+    image_node.extension = placement_extension(placement)
+    if not placement.moves_uv() and not uv_map:
+        return
+    x, y = image_node.location.x, image_node.location.y
+    prefix = "MAX Placement %s" % image_node.name
+    coords = _node(tree.nodes, prefix + " UV", 'ShaderNodeUVMap', (x - 600, y))
+    coords.uv_map = uv_map
+    socket = coords.outputs['UV']
+    for index, (kind, value, location) in enumerate(placement_steps(placement)):
+        mapping = _node(tree.nodes, "%s %d" % (prefix, index), 'ShaderNodeMapping', (x - 400 + 180 * index, y))
+        mapping.vector_type = 'POINT'
+        if kind == 'ROTATE':
+            mapping.inputs['Rotation'].default_value = (0.0, 0.0, value)
+        else:
+            mapping.inputs['Scale'].default_value = (value[0], value[1], 1.0)
+        mapping.inputs['Location'].default_value = (location[0], location[1], 0.0)
+        tree.links.new(socket, mapping.inputs['Vector'])
+        socket = mapping.outputs['Vector']
+    tree.links.new(socket, image_node.inputs['Vector'])
 
 
 def add_checker(shader, checker):

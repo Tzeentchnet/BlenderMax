@@ -893,6 +893,41 @@ offset and 2-3 the U/V tiling. 3ds Max shows 2 x 2 checker squares per
 tiling unit. Which color sits on the square at the UV origin is not yet
 confirmed; the importer places color 1 there.
 
+### Bitmap placement (StdUVGen)
+
+**Observed** on a 260-scene sample (13,408 placements: 13,162 on
+Bitmaps, the rest on Checker, Gradient and Tiles). A Bitmap's reference 0 is
+its Placement, class `0x0100` with superclass `0x0C20`, whose only reference
+is a legacy parameter block in every version sampled (Max 3 to 2015).
+
+| Index | 13-parameter layout | 11-parameter layout (oldest files) |
+|---:|---|---|
+| 0-1 | U/V offset | U/V offset |
+| 2-3 | U/V tiling | U/V tiling |
+| 4 | U angle | W angle |
+| 5 | V angle | blur |
+| 6 | W angle | noise amount |
+| 7-12 | blur, noise amount, size, levels, phase, blur offset | (7-10) noise size, levels, phase, blur offset |
+
+Angles are radians. The placement's own chunks:
+
+| Chunk | Content |
+|---|---|
+| `0x9002` | Flags: `0x1` U tile, `0x2` V tile, `0x4` U mirror, `0x8` V mirror; high bits (`0x10000000`, `0x40000000`, `0x08000000`) unknown |
+| `0x9003` | UV axis: 0 UV in every sample |
+| `0x9004` | Map channel in files without `0x900B`; the 11-parameter layout stores 0 or 1 for UVW 1 or UVW 2 |
+| `0x9005` | Mapping source: 0 explicit map channel (98%); 1 on about 230 placements |
+| `0x9009` | 4, or 1 alongside mapping source 1; meaning unknown |
+| `0x900B` | Map channel (Max 5 and later): 1, sometimes 2 or 4 |
+
+3ds Max maps a texture coordinate as `S (R (uv - c) - offset) + c`, with
+`c` the map center (0.5, 0.5), `R` the W rotation and `S` the tiling. Artists
+often pair tiling `t` with offset `-(1 - 1/t) / 2`, which keeps the tiles on
+the UV origin. BlenderMax doubles the tiling on a mirrored axis, so a
+mirrored map shows itself and its mirror image per tiling unit; that and
+the direction of W rotation have not been checked against 3ds Max renders.
+A placement with a mapping source other than 0 is left on map channel 1.
+
 RGB Tint's output is `r * red + g * green + b * blue`. Every observed tint
 was diagonal; 148 were all black (unanimated, on marker and collision
 materials). In ParamBlock2 records, a color value is the record's final 12
@@ -992,6 +1027,6 @@ faces.
 - MeshSmooth, Mirror, and Edit Poly modifiers; XForm with a moved center.
 - Skin, Physique or Morpher on an XRef source object.
 - Exact renderer-material parity.
-- Procedural textures other than Checker, texmap placement on Bitmaps, and
-  renderer plug-in objects.
+- Procedural textures other than Checker, Bitmap U/V angles and
+  environment or planar Bitmap mapping, and renderer plug-in objects.
 - Robust Boolean operand/reference variants.

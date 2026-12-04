@@ -8,6 +8,7 @@ Run with:
 
 from __future__ import annotations
 
+import math
 import struct
 import sys
 import unittest
@@ -24,7 +25,8 @@ if str(REPOSITORY_ROOT) not in sys.path:
 
 from source import max_texmaps  # noqa: E402
 from source.max_texmaps import (  # noqa: E402
-    BITMAP, CHECKER, LEGACY_PARAMBLOCK, NORMAL_BUMP, PARAMBLOCK2, RGB_TINT, TEXMAP_SUPER_ID,
+    BITMAP, CHECKER, LEGACY_PARAMBLOCK, NORMAL_BUMP, PARAMBLOCK2, RGB_TINT, STD_UVGEN, TEXMAP_SUPER_ID,
+    UVGEN_SUPER_ID, Placement,
 )
 
 
@@ -70,6 +72,89 @@ class ParamBlockTests(unittest.TestCase):
         self.assertEqual(values[3], -1)
 
 
+def uvgen(values, flags=0x50000003, channel=None, channel_chunk=0x900B):
+    """A StdUVGen placement chunk with a legacy parameter block."""
+    children = [SimpleNamespace(types=0x9002, data=struct.pack('<I', flags))]
+    if channel is not None:
+        children.append(SimpleNamespace(types=channel_chunk, data=struct.pack('<I', channel)))
+    return chunk(STD_UVGEN, [chunk(LEGACY_PARAMBLOCK, values=values)], children, super_id=UVGEN_SUPER_ID)
+
+
+DEFAULT_UVGEN = {0: 0.0, 1: 0.0, 2: 1.0, 3: 1.0, 4: 0.0, 5: 0.0, 6: 0.0, 7: 1.0, 8: 1.0, 9: 1.0, 10: 1,
+                 11: 0.0, 12: 0.0}
+
+
+def read_placement(placement):
+    return max_texmaps.read_placement(placement, lambda c: c.uid, lambda c: c.super_id, lambda c: c.refs,
+                                      lambda c: c.values or {})
+
+
+def apply_steps(placement, uv):
+    """Run ``uv`` through placement_steps as Blender Point mappings would."""
+    u, v = uv
+    for kind, value, (lu, lv) in max_texmaps.placement_steps(placement):
+        if kind == 'ROTATE':
+            u, v = math.cos(value) * u - math.sin(value) * v, math.sin(value) * u + math.cos(value) * v
+        else:
+            u, v = value[0] * u, value[1] * v
+        u, v = u + lu, v + lv
+    return u, v
+
+
+class PlacementTests(unittest.TestCase):
+    def test_reads_offset_tiling_angle_flags_and_channel(self):
+        values = {**DEFAULT_UVGEN, 0: -0.25, 1: 0.25, 2: 3.0, 3: 4.0, 6: 0.5}
+        placement = read_placement(uvgen(values, flags=0x50000006, channel=2))
+        self.assertEqual(placement, Placement(offset=(-0.25, 0.25), tiling=(3.0, 4.0), angle=0.5,
+                                              tile=(False, True), mirror=(True, False), channel=2))
+
+    def test_default_placement_does_not_move_uvs(self):
+        placement = read_placement(uvgen(DEFAULT_UVGEN, channel=1))
+        self.assertEqual(placement, Placement())
+        self.assertFalse(placement.moves_uv())
+
+    def test_old_layout_keeps_w_angle_at_index_4_and_channel_in_9004(self):
+        values = {0: 0.0, 1: 0.0, 2: 2.0, 3: 2.0, 4: 1.5, 5: 1.0, 6: 1.0, 7: 1.0, 8: 1, 9: 0.0, 10: 0.0}
+        placement = read_placement(uvgen(values, flags=0x40000003, channel=1, channel_chunk=0x9004))
+        self.assertEqual((placement.angle, placement.tiling, placement.channel), (1.5, (2.0, 2.0), 2))
+        placement = read_placement(uvgen(DEFAULT_UVGEN, channel=3, channel_chunk=0x9004))
+        self.assertEqual(placement.channel, 3)
+
+    def test_non_channel_mapping_sources_and_channel_zero(self):
+        source = uvgen(DEFAULT_UVGEN, channel=1)
+        source.children.append(SimpleNamespace(types=0x9005, data=struct.pack('<I', 1)))
+        self.assertIsNone(read_placement(source))
+        self.assertEqual(read_placement(uvgen(DEFAULT_UVGEN, channel=0)).channel, 1)
+
+    def test_not_a_placement(self):
+        self.assertIsNone(read_placement(chunk(STD_UVGEN, super_id=0x0C40)))
+        self.assertIsNone(read_placement(None))
+
+    def test_steps_match_the_max_uv_transform(self):
+        placement = Placement(offset=(0.1, -0.2), tiling=(3.0, 0.5), angle=0.7)
+        for uv in ((0.0, 0.0), (1.0, 0.25), (0.3, 0.9)):
+            cu, cv = uv[0] - 0.5, uv[1] - 0.5
+            ru = math.cos(0.7) * cu - math.sin(0.7) * cv
+            rv = math.sin(0.7) * cu + math.cos(0.7) * cv
+            expected = (3.0 * (ru - 0.1) + 0.5, 0.5 * (rv + 0.2) + 0.5)
+            for got, want in zip(apply_steps(placement, uv), expected):
+                self.assertAlmostEqual(got, want, places=6)
+
+    def test_origin_anchored_tiling_offsets_give_plain_scaling(self):
+        # Offsets artists use to keep tiles on the UV origin: -(1 - 1/t) / 2.
+        placement = Placement(offset=(-1 / 3, 1 / 3), tiling=(3.0, 3.0))
+        u, v = apply_steps(placement, (0.25, 0.25))
+        self.assertAlmostEqual(u, 0.75)
+        self.assertAlmostEqual(v % 1.0, 0.75)
+
+    def test_mirror_doubles_tiling_and_extension(self):
+        placement = Placement(mirror=(True, True))
+        self.assertEqual(max_texmaps.placement_steps(placement)[-1][1], (2.0, 2.0))
+        self.assertEqual(max_texmaps.placement_extension(placement), 'MIRROR')
+        self.assertEqual(max_texmaps.placement_extension(Placement(tile=(False, False))), 'CLIP')
+        self.assertEqual(max_texmaps.placement_extension(Placement()), 'REPEAT')
+
+
 class ResolveTests(unittest.TestCase):
     def setUp(self):
         self.bitmap = chunk(BITMAP)
@@ -81,6 +166,13 @@ class ResolveTests(unittest.TestCase):
 
     def test_plain_bitmap(self):
         self.assertIs(resolve(self.bitmap).bitmap, self.bitmap)
+        self.assertIsNone(resolve(self.bitmap).placement)
+
+    def test_bitmap_placement_survives_a_tint(self):
+        bitmap = chunk(BITMAP, [uvgen({**DEFAULT_UVGEN, 2: 10.0, 3: 10.0})])
+        info = resolve(self.tint(((0.5, 0.0, 0.0), (0.0, 0.5, 0.0), (0.0, 0.0, 0.5)), inner=bitmap))
+        self.assertIs(info.bitmap, bitmap)
+        self.assertEqual(info.placement.tiling, (10.0, 10.0))
 
     def test_rgb_tint_keeps_inner_bitmap_and_colors(self):
         rows = ((0.75, 0.0, 0.0), (0.0, 0.5, 0.0), (0.0, 0.0, 0.25))
@@ -168,6 +260,28 @@ class ShaderTests(unittest.TestCase):
         mapping = texture.inputs['Vector'].links[0].from_node
         self.assertEqual(tuple(mapping.inputs['Scale'].default_value), (10.0, 20.0, 1.0))
         self.assertEqual(mapping.inputs['Vector'].links[0].from_socket.name, 'UV')
+
+    def test_placement_maps_image_through_uv_map(self):
+        self.shader.base_color_texture.image = bpy.data.images.new("placement test", 4, 4)
+        image_node = self.shader.base_color_texture.node_image
+        tree = self.material.node_tree
+        max_texmaps.add_placement(tree, image_node, Placement(tiling=(4.0, 2.0), mirror=(True, True)), "UVMap_2")
+        self.assertEqual(image_node.extension, 'MIRROR')
+        mapping = image_node.inputs['Vector'].links[0].from_node
+        self.assertEqual(mapping.vector_type, 'POINT')
+        self.assertEqual(tuple(mapping.inputs['Scale'].default_value), (8.0, 4.0, 1.0))
+        self.assertEqual(tuple(mapping.inputs['Location'].default_value)[:2], (-3.5, -1.5))
+        coords = mapping.inputs['Vector'].links[0].from_node
+        self.assertEqual((coords.bl_idname, coords.uv_map), ('ShaderNodeUVMap', 'UVMap_2'))
+        max_texmaps.add_placement(tree, image_node, Placement(tiling=(4.0, 2.0), mirror=(True, True)), "UVMap_2")
+        self.assertEqual(sum(n.bl_idname == 'ShaderNodeMapping' for n in tree.nodes), 1)
+
+    def test_default_placement_on_first_channel_adds_no_nodes(self):
+        self.shader.base_color_texture.image = bpy.data.images.new("placement test", 4, 4)
+        image_node = self.shader.base_color_texture.node_image
+        max_texmaps.add_placement(self.material.node_tree, image_node, Placement(tile=(False, False)))
+        self.assertEqual(image_node.extension, 'CLIP')
+        self.assertFalse(image_node.inputs['Vector'].is_linked)
 
 
 if __name__ == "__main__":
