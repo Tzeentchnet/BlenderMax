@@ -1453,13 +1453,13 @@ def get_standard_material(refs):
             material.set('refraction', get_value(parablock, 0x06))
             material.set('opacity', get_value(parablock, 0x01))
             if (bitmap is not None):
-                material.set('bitmap', Path(bitmap).name)
+                material.set('bitmap', bitmap)
             if (glossmap is not None):
-                material.set('glossmap', Path(glossmap).name)
+                material.set('glossmap', glossmap)
             if (transmap is not None):
-                material.set('transmap', Path(transmap).name)
+                material.set('transmap', transmap)
             if (normalmap is not None):
-                material.set('normalmap', Path(normalmap).name)
+                material.set('normalmap', normalmap)
     except Exception as exc:
         note("Material", "StandardMtl could not be read: %s" % exc)
     return material
@@ -1512,31 +1512,31 @@ def get_standard_surface(arnold):
                     if mtldata:
                         bitmap = get_texmap(mtldata[0])
                         if bitmap:
-                            material.set('bitmap', Path(bitmap).name)
+                            material.set('bitmap', bitmap)
                 elif socket_name == "specular_color.shader":
                     mtldata = get_references(shade)
                     if mtldata:
                         specmap = get_texmap(mtldata[0])
                         if specmap:
-                            material.set('glossmap', Path(specmap).name)
+                            material.set('glossmap', specmap)
                 elif socket_name == "diffuse_roughness.shader":
                     mtldata = get_references(shade)
                     if mtldata:
                         shinmap = get_texmap(mtldata[0])
                         if shinmap:
-                            material.set('shinmap', Path(shinmap).name)
+                            material.set('shinmap', shinmap)
                 elif socket_name == "opacity.shader":
                     mtldata = get_references(shade)
                     if mtldata:
                         opacmap = get_texmap(mtldata[0])
                         if opacmap:
-                            material.set('transmap', Path(opacmap).name)
+                            material.set('transmap', opacmap)
                 elif socket_name == "normal.shader":
                     mtldata = get_references(shade)
                     if mtldata:
                         normalmap = get_texmap(mtldata[0])
                         if normalmap:
-                            material.set('normalmap', Path(normalmap).name)
+                            material.set('normalmap', normalmap)
     except Exception as exc:
         note("Material", "StandardSurface could not be read: %s" % exc)
     return material
@@ -1561,15 +1561,15 @@ def get_physical_material(phys):
         material.set('specular', get_rgb(colors, 0x0A))
         material.set('emissive', get_rgb(colors, 0x1F))
         if (bitmap is not None):
-            material.set('bitmap', Path(bitmap).name)
+            material.set('bitmap', bitmap)
         if (glossmap is not None):
-            material.set('glossmap', Path(glossmap).name)
+            material.set('glossmap', glossmap)
         if (shinmap is not None):
-            material.set('shinmap', Path(shinmap).name)
+            material.set('shinmap', shinmap)
         if (transmap is not None):
-            material.set('transmap', Path(transmap).name)
+            material.set('transmap', transmap)
         if (normalmap is not None):
-            material.set('normalmap', Path(normalmap).name)
+            material.set('normalmap', normalmap)
     except Exception as exc:
         note("Material", "PhysicalMtl could not be read: %s" % exc)
     return material
@@ -1622,20 +1622,20 @@ def get_vray_material(vray):
         material.set('refraction', get_value(parameter, 0x09))
         material.set('opacity', 1.0 - get_value(parameter, 0x1D))
         if (bitmap is not None):
-            material.set('bitmap', Path(bitmap).name)
+            material.set('bitmap', bitmap)
         if (shinmap is not None):
-            material.set('shinmap', Path(shinmap).name)
+            material.set('shinmap', shinmap)
         if (glossmap is not None):
-            material.set('glossmap', Path(glossmap).name)
+            material.set('glossmap', glossmap)
         if (transmap is not None):
-            material.set('transmap', Path(transmap).name)
+            material.set('transmap', transmap)
         if (normal and len(normal) > 0):
             material.set('strength', get_value(parameter, 0x06))
             refs = get_references(normal[0])
             if refs:
                 normalmap = get_bitmap(refs[0])
                 if (normalmap is not None):
-                    material.set('normalmap', Path(normalmap).name)
+                    material.set('normalmap', normalmap)
     except Exception as exc:
         note("Material", "VrayMtl could not be read: %s" % exc)
     return material
@@ -1660,13 +1660,13 @@ def get_corona_material(mtl):
         material.set('refraction', get_parameter(corona[0x3F], 2))
         material.set('opacity', 1.0 - get_parameter(corona[0x0B], 2))
         if (bitmap is not None):
-            material.set('bitmap', Path(bitmap).name)
+            material.set('bitmap', bitmap)
         if (shinmap is not None):
-            material.set('shinmap', Path(shinmap).name)
+            material.set('shinmap', shinmap)
         if (glossmap is not None):
-            material.set('glossmap', Path(glossmap).name)
+            material.set('glossmap', glossmap)
         if (transmap is not None):
-            material.set('transmap', Path(transmap).name)
+            material.set('transmap', transmap)
         if (normal and len(normal) > 0):
             values = normal[0].children
             refs = get_references(normal[0])
@@ -1674,7 +1674,7 @@ def get_corona_material(mtl):
                 normalmap = get_bitmap(refs[0])
                 material.set('strength', get_parameter(values[0x03], 2))
                 if (normalmap is not None):
-                    material.set('normalmap', Path(normalmap).name)
+                    material.set('normalmap', normalmap)
     except Exception as exc:
         note("Material", "CoronaMtl could not be read: %s" % exc)
     return material
@@ -1697,13 +1697,13 @@ def get_skinhair_material(mtl):
         material.set('refraction', get_parameter(corona[0x0B], 2))
         material.set('opacity', 1.0 - get_parameter(corona[0x15], 2))
         if (bitmap is not None):
-            material.set('bitmap', Path(bitmap).name)
+            material.set('bitmap', bitmap)
         if (shinmap is not None):
-            material.set('shinmap', Path(shinmap).name)
+            material.set('shinmap', shinmap)
         if (glossmap is not None):
-            material.set('glossmap', Path(glossmap).name)
+            material.set('glossmap', glossmap)
         if (transmap is not None):
-            material.set('transmap', Path(transmap).name)
+            material.set('transmap', transmap)
         if (normal and len(normal) > 0):
             values = normal[0].children
             refs = get_references(normal[0])
@@ -1711,7 +1711,7 @@ def get_skinhair_material(mtl):
                 normalmap = get_bitmap(refs[0])
                 material.set('strength', get_parameter(values[0x03], 2))
                 if (normalmap is not None):
-                    material.set('normalmap', Path(normalmap).name)
+                    material.set('normalmap', normalmap)
     except Exception as exc:
         note("Material", "CoronaSkinMtl could not be read: %s" % exc)
     return material
@@ -1738,11 +1738,11 @@ def get_corophysical_material(mtl):
         material.set('refraction', get_parameter(corona[0x1B], 2))
         material.set('opacity', get_parameter(corona[0x36], 2))
         if (bitmap is not None):
-            material.set('bitmap', Path(bitmap).name)
+            material.set('bitmap', bitmap)
         if (shinmap is not None):
-            material.set('shinmap', Path(shinmap).name)
+            material.set('shinmap', shinmap)
         if (specmap is not None):
-            material.set('glossmap', Path(specmap).name)
+            material.set('glossmap', specmap)
         if (normal and len(normal) > 0):
             values = normal[0].children
             material.set('strength', get_parameter(values[0x03], 2))
@@ -1750,7 +1750,7 @@ def get_corophysical_material(mtl):
             if refs:
                 normalmap = get_bitmap(refs[0])
                 if (normalmap is not None):
-                    material.set('normalmap', Path(normalmap).name)
+                    material.set('normalmap', normalmap)
     except Exception as exc:
         note("Material", "CoronaPhysicalMtl could not be read: %s" % exc)
     return material
@@ -1777,7 +1777,7 @@ def get_legacy_material(mtl):
                 if texchunk:
                     namechunk = texchunk.get_first(0x1230)
                     if namechunk:
-                        material.set('bitmap', Path(namechunk.data).name)
+                        material.set('bitmap', namechunk.data)
     except:
         pass
     return material

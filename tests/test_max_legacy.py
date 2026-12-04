@@ -139,6 +139,23 @@ class LegacyMaterialTests(unittest.TestCase):
         self.assertIsNone(material.get("emissive"))
         self.assertEqual(material.get("bitmap"), "X:\\Depot\\Textures\\wall.bmp")
 
+    def test_standard_material_keeps_stored_texture_paths(self):
+        # The directories let the resolver re-root textures whose tree moved.
+        stored = "C:\\halox\\atlas\\data\\levels\\atlas\\shared\\bitmaps\\floor.tif"
+        info = import_max.max_texmaps.TexmapInfo(bitmap=object())
+        with (
+            patch.object(import_max, "get_reference", return_value={3: "diffuse", 17: "bump"}),
+            patch.object(import_max, "get_references", return_value=["parameters"]),
+            patch.object(import_max, "texmap_info", side_effect=lambda chunk: info if chunk else None),
+            patch.object(import_max, "texmap_path", side_effect=lambda found: stored if found else None),
+            patch.object(import_max, "get_color", return_value=(1.0, 1.0, 1.0)),
+            patch.object(import_max, "get_value", return_value=0.5),
+        ):
+            material = import_max.get_standard_material([None, "texmaps", "colors", None, "pblock"])
+        self.assertEqual(material.get("bitmap"), stored)
+        self.assertEqual(material.get("normalmap"), stored)
+        self.assertIsNone(material.get("glossmap"))
+
     def test_skips_texmaps_disabled_in_slot_mask(self):
         self.assertIsNone(self._material(mask=0).get("bitmap"))
 
