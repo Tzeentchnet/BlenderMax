@@ -261,6 +261,33 @@ class ShaderTests(unittest.TestCase):
         self.assertEqual(tuple(mapping.inputs['Scale'].default_value), (10.0, 20.0, 1.0))
         self.assertEqual(mapping.inputs['Vector'].links[0].from_socket.name, 'UV')
 
+    def test_bump_settings_grow_with_the_amount(self):
+        self.assertEqual(max_texmaps.bump_settings(0.3), (0.3, 1.0, False))
+        self.assertEqual(max_texmaps.bump_settings(2.0), (1.0, 2.0, False))
+        self.assertEqual(max_texmaps.bump_settings(-0.5), (0.5, 1.0, True))
+
+    def test_bump_map_drives_the_shader_normal(self):
+        image = bpy.data.images.new("bump test", 4, 4)
+        image_node = max_texmaps.add_bump(self.shader, image, 1.5)
+        self.assertEqual(image_node.image, image)
+        bump = self.shader.node_principled_bsdf.inputs['Normal'].links[0].from_node
+        self.assertEqual(bump.bl_idname, 'ShaderNodeBump')
+        self.assertEqual(bump.inputs['Height'].links[0].from_node, image_node)
+        self.assertEqual(bump.inputs['Strength'].default_value, 1.0)
+        self.assertEqual(bump.inputs['Distance'].default_value, 1.5)
+        max_texmaps.add_bump(self.shader, image, 1.5)  # reused, not duplicated
+        nodes = self.material.node_tree.nodes
+        self.assertEqual(sum(n.bl_idname == 'ShaderNodeBump' for n in nodes), 1)
+        self.assertFalse(bump.inputs['Normal'].is_linked)
+
+    def test_bump_keeps_a_normal_map_beneath_it(self):
+        self.shader.normalmap_texture.image = bpy.data.images.new("normal test", 4, 4)
+        normal_map = self.shader.node_normalmap
+        max_texmaps.add_bump(self.shader, bpy.data.images.new("bump test", 4, 4), 0.3)
+        bump = self.shader.node_principled_bsdf.inputs['Normal'].links[0].from_node
+        self.assertEqual(bump.bl_idname, 'ShaderNodeBump')
+        self.assertEqual(bump.inputs['Normal'].links[0].from_node, normal_map)
+
     def test_placement_maps_image_through_uv_map(self):
         self.shader.base_color_texture.image = bpy.data.images.new("placement test", 4, 4)
         image_node = self.shader.base_color_texture.node_image

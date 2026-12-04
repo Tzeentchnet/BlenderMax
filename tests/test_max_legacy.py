@@ -107,7 +107,7 @@ class LegacyMaterialTests(unittest.TestCase):
             {0: 4, 1: 1.5, 2: (0.25, 0.5, 0.75)},
         )
 
-    def _material(self, mask):
+    def _material(self, mask, chunks=(), keyed=None):
         block = paramblock(
             parameter(1, 0x0102, (0.5, 0.25, 0.125)),
             parameter(3, 0x0100, 0.25),
@@ -118,9 +118,9 @@ class LegacyMaterialTests(unittest.TestCase):
         )
         texmaps = Node(
             0x0005,
-            [Node(0x5003, data=struct.pack("<I", mask))],
+            [Node(0x5003, data=struct.pack("<I", mask)), *chunks],
             guid=0x1200,
-            keyed={3: legacy_bitmap("X:\\Depot\\Textures\\wall.bmp")},
+            keyed=keyed or {3: legacy_bitmap("X:\\Depot\\Textures\\wall.bmp")},
         )
         with (
             patch.object(import_max, "get_guid", side_effect=lambda chunk: chunk.guid),
@@ -138,23 +138,60 @@ class LegacyMaterialTests(unittest.TestCase):
         self.assertAlmostEqual(material.get("refraction"), 1.5)
         self.assertIsNone(material.get("emissive"))
         self.assertEqual(material.get("bitmap"), "X:\\Depot\\Textures\\wall.bmp")
+        self.assertIsNone(material.get("bumpmap"))
+
+    def test_bump_bitmap_is_a_height_map_scaled_by_its_amount(self):
+        bump = legacy_bitmap("X:\\Depot\\Textures\\wall_bump.bmp")
+        amount = Node(0x5108, data=struct.pack("<f", 1.72))
+        material = self._material(mask=1 << 8, chunks=[amount], keyed={17: bump})
+        self.assertEqual(material.get("bumpmap"), "X:\\Depot\\Textures\\wall_bump.bmp")
+        self.assertAlmostEqual(material.get("bump_amount"), 1.72, places=5)
+        self.assertIsNone(material.get("normalmap"))
+        # Max saves no amount chunk for 100%.
+        self.assertEqual(self._material(mask=1 << 8, keyed={17: bump}).get("bump_amount"), 1.0)
+        self.assertIsNone(self._material(mask=1 << 1, keyed={17: bump}).get("bumpmap"))
+
+    def _standard_material(self, mask, infos, chunks=()):
+        """A 3ds Max 5+ Standard material whose slots resolve to ``infos``."""
+        texmaps = Node(0x0005, [Node(0x5003, data=struct.pack("<I", mask)), *chunks], guid=0x1200,
+                       keyed={key: key for key in infos})
+        with (
+            patch.object(import_max, "get_guid", side_effect=lambda chunk: chunk.guid),
+            patch.object(import_max, "get_reference", side_effect=lambda chunk: chunk.keyed),
+            patch.object(import_max, "get_references", return_value=["parameters"]),
+            patch.object(import_max, "texmap_info", side_effect=lambda key: infos.get(key)),
+            patch.object(import_max, "texmap_path", side_effect=lambda info: info.bitmap if info else None),
+            patch.object(import_max, "get_color", return_value=(1.0, 1.0, 1.0)),
+            patch.object(import_max, "get_value", return_value=0.5),
+        ):
+            return import_max.get_standard_material([None, texmaps, "colors", None, "pblock"])
 
     def test_standard_material_keeps_stored_texture_paths(self):
         # The directories let the resolver re-root textures whose tree moved.
         stored = "C:\\halox\\atlas\\data\\levels\\atlas\\shared\\bitmaps\\floor.tif"
-        info = import_max.max_texmaps.TexmapInfo(bitmap=object())
-        with (
-            patch.object(import_max, "get_reference", return_value={3: "diffuse", 17: "bump"}),
-            patch.object(import_max, "get_references", return_value=["parameters"]),
-            patch.object(import_max, "texmap_info", side_effect=lambda chunk: info if chunk else None),
-            patch.object(import_max, "texmap_path", side_effect=lambda found: stored if found else None),
-            patch.object(import_max, "get_color", return_value=(1.0, 1.0, 1.0)),
-            patch.object(import_max, "get_value", return_value=0.5),
-        ):
-            material = import_max.get_standard_material([None, "texmaps", "colors", None, "pblock"])
+        TexmapInfo = import_max.max_texmaps.TexmapInfo
+        material = self._standard_material(0x102, {3: TexmapInfo(bitmap=stored), 17: TexmapInfo(bitmap="bump.tif")})
         self.assertEqual(material.get("bitmap"), stored)
-        self.assertEqual(material.get("normalmap"), stored)
+        self.assertEqual(material.get("bumpmap"), "bump.tif")
+        self.assertEqual(material.get("bump_amount"), 1.0)
+        self.assertIsNone(material.get("normalmap"))
         self.assertIsNone(material.get("glossmap"))
+
+    def test_standard_material_skips_switched_off_maps(self):
+        TexmapInfo = import_max.max_texmaps.TexmapInfo
+        material = self._standard_material(0x002, {3: TexmapInfo(bitmap="d.tif"), 17: TexmapInfo(bitmap="b.tif")})
+        self.assertEqual(material.get("bitmap"), "d.tif")
+        self.assertIsNone(material.get("bumpmap"))
+        material = self._standard_material(0x100, {3: TexmapInfo(bitmap="d.tif"), 17: TexmapInfo(bitmap="b.tif")})
+        self.assertIsNone(material.get("bitmap"))
+
+    def test_normal_bump_strength_is_scaled_by_the_bump_amount(self):
+        TexmapInfo = import_max.max_texmaps.TexmapInfo
+        amount = Node(0x5108, data=struct.pack("<f", 0.5))
+        material = self._standard_material(0x100, {17: TexmapInfo(bitmap="n.tif", normal_strength=2.0)}, [amount])
+        self.assertEqual(material.get("normalmap"), "n.tif")
+        self.assertAlmostEqual(material.get("strength"), 1.0)
+        self.assertIsNone(material.get("bumpmap"))
 
     def test_skips_texmaps_disabled_in_slot_mask(self):
         self.assertIsNone(self._material(mask=0).get("bitmap"))

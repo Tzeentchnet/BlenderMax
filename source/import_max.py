@@ -1425,23 +1425,19 @@ def get_standard_material(refs):
     material = None
     try:
         if (len(refs) > 2):
-            texmap = refs[1]
+            texmaps = refs[1]
             colors = refs[2]
             material = Material()
             parameter = get_references(colors)[0]
-            slots = get_reference(texmap)
-            diffuse = set_texmap_extras(material, texmap_info(slots.get(3)))
+            diffuse = set_texmap_extras(material, texmap_info(get_texmap_slot(texmaps, TEXMAP_DIFFUSE)))
             bitmap = texmap_path(diffuse)
-            gloss = texmap_info(slots.get(7))
+            gloss = texmap_info(get_texmap_slot(texmaps, TEXMAP_GLOSS))
             glossmap = texmap_path(gloss)
-            trans = texmap_info(slots.get(13))
+            trans = texmap_info(get_texmap_slot(texmaps, TEXMAP_OPACITY))
             transmap = texmap_path(trans)
-            bump = texmap_info(slots.get(17))
-            normalmap = texmap_path(bump)
-            for key, info in (('bitmap', diffuse), ('glossmap', gloss), ('transmap', trans), ('normalmap', bump)):
+            for key, info in (('bitmap', diffuse), ('glossmap', gloss), ('transmap', trans)):
                 set_placement(material, key, info)
-            if bump is not None and bump.normal_strength is not None:
-                material.set('strength', bump.normal_strength)
+            set_bump(material, texmaps)
             material.set('ambient', get_color(parameter, 0x00))
             material.set('diffuse', get_color(parameter, 0x01))
             material.set('specular', get_color(parameter, 0x02))
@@ -1458,8 +1454,6 @@ def get_standard_material(refs):
                 material.set('glossmap', glossmap)
             if (transmap is not None):
                 material.set('transmap', transmap)
-            if (normalmap is not None):
-                material.set('normalmap', normalmap)
     except Exception as exc:
         note("Material", "StandardMtl could not be read: %s" % exc)
     return material
@@ -1787,9 +1781,15 @@ LEGACY_PARAMBLOCK = 0x0008  # IParamBlock (pre-ParamBlock2)
 LEGACY_BITMAP = 0x0240  # Bitmap texture
 LEGACY_TEXMAPS = 0x1200  # StdMtl Texmaps container
 
-# StdMtl Texmaps slots (keyed reference 2 * slot + 1 is the map)
+# StdMtl Texmaps slots: keyed reference 2 * slot + 1 is the map, 2 * slot
+# its amount controller. Bit ``slot`` of chunk 0x5003 switches a map on;
+# chunk 0x5100 + slot caches the amount and is saved only when it is not 1.0.
 TEXMAP_DIFFUSE = 1
+TEXMAP_GLOSS = 3
 TEXMAP_OPACITY = 6
+TEXMAP_BUMP = 8
+TEXMAP_ENABLED = 0x5003
+TEXMAP_AMOUNT = 0x5100
 
 
 def get_paramblock_values(pblock):
@@ -1862,8 +1862,8 @@ def set_placement(material, key, info):
         material.set(key + '_placement', placement)
 
 
-def apply_placement(shader, material, key, wrapper, obj=None):
-    """Map the image of ``wrapper`` through the placement kept for ``key``.
+def apply_placement(shader, material, key, image_node, obj=None):
+    """Map ``image_node`` through the placement kept for ``key``.
 
     A map channel other than 1 is used by name when ``obj`` has it.
     """
@@ -1878,18 +1878,50 @@ def apply_placement(shader, material, key, wrapper, obj=None):
             uv_map = name
         else:
             note("Texmap", "map channel %d of %s is missing; channel 1 used" % (placement.channel, key))
-    max_texmaps.add_placement(shader.material.node_tree, wrapper.node_image, placement, uv_map)
+    max_texmaps.add_placement(shader.material.node_tree, image_node, placement, uv_map)
 
 
-def get_legacy_texmap(texmaps, slot):
-    """Return the enabled map in a legacy Texmaps slot, or None."""
+def get_texmap_slot(texmaps, slot):
+    """Return the map in a StdMtl Texmaps slot, or None when it is empty or off."""
     if texmaps is None or get_guid(texmaps) != LEGACY_TEXMAPS:
         return None
-    mask = texmaps.get_first(0x5003)
-    if mask is not None and len(mask.data) >= 4:
+    mask = texmaps.get_first(TEXMAP_ENABLED)
+    if mask is not None and isinstance(mask.data, bytes) and len(mask.data) >= 4:
         if not (struct.unpack_from("<I", mask.data)[0] >> slot) & 1:
             return None
     return get_reference(texmaps).get(2 * slot + 1)
+
+
+def get_texmap_amount(texmaps, slot):
+    """The amount of a StdMtl Texmaps slot (1.0 = 100%)."""
+    chunk = texmaps.get_first(TEXMAP_AMOUNT + slot) if texmaps is not None else None
+    if chunk is not None and isinstance(chunk.data, bytes) and len(chunk.data) == 4:
+        value = struct.unpack("<f", chunk.data)[0]
+        if math.isfinite(value):
+            return value
+    return 1.0
+
+
+def set_bump(material, texmaps):
+    """Keep the bump slot: a Normal Bump as a normal map, a Bitmap as a height map.
+
+    3ds Max scales both by the slot amount.
+    """
+    info = texmap_info(get_texmap_slot(texmaps, TEXMAP_BUMP))
+    path = texmap_path(info)
+    if path is None:
+        if info is not None and info.checker is not None:
+            note("Material", "a Checker in the bump slot is not reproduced")
+        return
+    amount = get_texmap_amount(texmaps, TEXMAP_BUMP)
+    if info.normal_strength is not None:
+        key = 'normalmap'
+        material.set('strength', info.normal_strength * amount)
+    else:
+        key = 'bumpmap'
+        material.set('bump_amount', amount)
+    material.set(key, path)
+    set_placement(material, key, info)
 
 
 def get_legacy_standard_material(refs):
@@ -1918,16 +1950,17 @@ def get_legacy_standard_material(refs):
     ior = values.get(10)
     if ior is not None and ior > 0.0:
         material.set('refraction', ior)
-    diffuse = set_texmap_extras(material, texmap_info(get_legacy_texmap(texmaps, TEXMAP_DIFFUSE)))
+    diffuse = set_texmap_extras(material, texmap_info(get_texmap_slot(texmaps, TEXMAP_DIFFUSE)))
     bitmap = texmap_path(diffuse)
     if bitmap:
         material.set('bitmap', bitmap)
         set_placement(material, 'bitmap', diffuse)
-    trans = texmap_info(get_legacy_texmap(texmaps, TEXMAP_OPACITY))
+    trans = texmap_info(get_texmap_slot(texmaps, TEXMAP_OPACITY))
     transmap = texmap_path(trans)
     if transmap:
         material.set('transmap', transmap)
         set_placement(material, 'transmap', trans)
+    set_bump(material, texmaps)
     return material
 
 
@@ -2176,7 +2209,7 @@ def adjust_material(resolver, obj, mat, name=None, fallback_maps=None, depth=0):
             transmap = material.get('transmap', None)
             normalmap = material.get('normalmap', None)
             has_base_image = False
-            placed = []  # (Material key, texture wrapper) of each loaded map
+            placed = []  # (Material key, image node) of each loaded map
             if (texname is not None):
                 image = resolver.load(str(texname))
                 if (image is not None):
@@ -2184,7 +2217,7 @@ def adjust_material(resolver, obj, mat, name=None, fallback_maps=None, depth=0):
                         image.alpha_mode = 'CHANNEL_PACKED'
                     shader.base_color_texture.image = image
                     has_base_image = True
-                    placed.append(('bitmap', shader.base_color_texture))
+                    placed.append(('bitmap', shader.base_color_texture.node_image))
             elif material.get('checker', None) is not None:
                 max_texmaps.add_checker(shader, material.get('checker'))
             if (shinmap is not None):
@@ -2195,13 +2228,19 @@ def adjust_material(resolver, obj, mat, name=None, fallback_maps=None, depth=0):
                 image = resolver.load(str(glossmap), data=True)
                 if (image is not None):
                     shader.specular_tint_texture.image = image
-                    placed.append(('glossmap', shader.specular_tint_texture))
+                    placed.append(('glossmap', shader.specular_tint_texture.node_image))
             if (normalmap is not None):
                 shader.normalmap_strength = material.get('strength', 0.8)
                 image = resolver.load(str(normalmap), data=True)
                 if (image is not None):
                     shader.normalmap_texture.image = image
-                    placed.append(('normalmap', shader.normalmap_texture))
+                    placed.append(('normalmap', shader.normalmap_texture.node_image))
+            bumpmap = material.get('bumpmap', None)
+            if (bumpmap is not None):
+                image = resolver.load(str(bumpmap), data=True)
+                if (image is not None):
+                    image_node = max_texmaps.add_bump(shader, image, material.get('bump_amount', 1.0))
+                    placed.append(('bumpmap', image_node))
             if (transmap is not None):
                 if (transmap == texname and shader.node_principled_bsdf.inputs[0].is_linked):
                     imgwrap = shader.base_color_texture.node_image
@@ -2213,14 +2252,14 @@ def adjust_material(resolver, obj, mat, name=None, fallback_maps=None, depth=0):
                     image = resolver.load(str(transmap), data=True)
                     if (image is not None):
                         shader.alpha_texture.image = image
-                        placed.append(('transmap', shader.alpha_texture))
+                        placed.append(('transmap', shader.alpha_texture.node_image))
             if (transmap or shader.node_principled_bsdf.inputs["Alpha"].default_value < 1.0):
                 shader.material.surface_render_method = 'DITHERED'
             tint = material.get('tint', None)
             if has_base_image and tint is not None and tint != max_texmaps.IDENTITY_TINT:
                 max_texmaps.add_tint(shader, tint)
-            for key, wrapper in placed:
-                apply_placement(shader, material, key, wrapper, obj)
+            for key, image_node in placed:
+                apply_placement(shader, material, key, image_node, obj)
 
 
 # Phoenix texture labels and the Material keys their paths fill.

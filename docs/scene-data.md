@@ -873,6 +873,23 @@ of enabled slots; in a 10,619-container sample it matched the populated slots
 exactly except for one disabled map. `0x5100`-`0x510B` hold per-slot amounts.
 A legacy Bitmap (`0x0240`) stores its path in `0x5010 -> 0x1230`.
 
+**Confirmed** for 3ds Max 3 (ONI, 17 bump slots) through Max 2010+ (Halo,
+794 bump slots in 50 scenes): Standard materials with a ParamBlock2 keep the
+same Texmaps container. Chunk `0x5100 + slot` is a float amount (1.0 =
+100%), saved only when it differs from 1.0; it equalled the static value of
+the slot's amount controller (Bezier Float, reference `2 * slot`) in all
+811 cases, and its absence matched an amount of 1.0. Bump amounts ranged
+0.02-9.99. The `0x5003` mask also applies to these materials: 760 of 794
+matched the populated slots and most of the rest were maps switched off.
+
+The bump slot holds a plain Bitmap far more often than a Normal Bump (776 of
+794); 729 of those images end in `_bump` and are grayscale height maps. The
+importer drives a Bump node with a plain Bitmap and a Normal Map node with a
+Normal Bump, scaling either by the slot amount: Normal Map strength =
+Normal Bump strength x amount; Bump strength = min(amount, 1) and distance =
+max(amount, 1), inverted for a negative amount. How the amount compares with
+Blender's Bump distance is unverified (no render ground truth).
+
 ### Texmap wrappers and Checker
 
 **Confirmed** on 174 Halo scenes (1,172 RGB Tint, 68 Normal Bump, 403

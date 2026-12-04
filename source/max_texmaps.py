@@ -267,6 +267,8 @@ TINT_NODE = "MAX RGB Tint"
 CHECKER_NODE = "MAX Checker"
 CHECKER_MAPPING_NODE = "MAX Checker Mapping"
 CHECKER_UV_NODE = "MAX Checker UV"
+BUMP_NODE = "MAX Bump"
+BUMP_IMAGE_NODE = "MAX Bump Map"
 
 
 def _node(nodes, name, kind, location):
@@ -374,6 +376,38 @@ def add_placement(tree, image_node, placement, uv_map=""):
         tree.links.new(socket, mapping.inputs['Vector'])
         socket = mapping.outputs['Vector']
     tree.links.new(socket, image_node.inputs['Vector'])
+
+
+def bump_settings(amount):
+    """(strength, distance, invert) of a Bump node for a Standard bump amount.
+
+    Amounts up to 100% scale the strength and larger ones the distance, so the
+    effect grows linearly with the amount; a negative amount inverts.
+    """
+    size = abs(amount)
+    return min(size, 1.0), max(size, 1.0), amount < 0.0
+
+
+def add_bump(shader, image, amount):
+    """Perturb the normal with a height-map ``image``; return its image node.
+
+    A normal map already linked to the shader is kept under the bump.
+    """
+    tree = shader.material.node_tree
+    bsdf = shader.node_principled_bsdf
+    x, y = bsdf.location.x, bsdf.location.y
+    texture = _node(tree.nodes, BUMP_IMAGE_NODE, 'ShaderNodeTexImage', (x - 600, y - 800))
+    texture.image = image
+    bump = _node(tree.nodes, BUMP_NODE, 'ShaderNodeBump', (x - 250, y - 800))
+    strength, distance, bump.invert = bump_settings(amount)
+    bump.inputs['Strength'].default_value = strength
+    bump.inputs['Distance'].default_value = distance
+    below = bsdf.inputs['Normal'].links
+    if below and below[0].from_node != bump:
+        tree.links.new(below[0].from_socket, bump.inputs['Normal'])
+    tree.links.new(texture.outputs['Color'], bump.inputs['Height'])
+    tree.links.new(bump.outputs['Normal'], bsdf.inputs['Normal'])
+    return texture
 
 
 def add_checker(shader, checker):

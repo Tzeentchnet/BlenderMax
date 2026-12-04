@@ -77,11 +77,14 @@ texture discovery, and researcher-facing format documentation.
   parameter blocks and Texmaps slots.
 - RGB Tint and Normal Bump texmaps followed to their Bitmap: the tint
   multiplies the base-color image and Normal Bump drives the normal map at
-  its saved strength. A Checker texmap becomes a Checker Texture with its
-  two colors and UV tiling.
+  its saved strength times the bump amount. A Checker texmap becomes a
+  Checker Texture with its two colors and UV tiling.
+- A plain Bitmap in a Standard material's bump slot is a height map: it
+  drives a Bump node scaled by the slot's bump amount. Maps switched off in
+  the material are skipped.
 - Bitmap placement: UV offset, tiling, W rotation, tile and mirror flags,
   and the map channel the Bitmap reads, as a UV Map and Mapping node in
-  front of each diffuse, gloss, opacity and normal image.
+  front of each diffuse, gloss, opacity, normal and bump image.
 - Scripted materials imported through their delegate material, including
   the Halo `BM!` material and the Halo Wars `!Phoenix Material`, whose
   normal, gloss and opacity paths are read from its parameter block.
