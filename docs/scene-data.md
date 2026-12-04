@@ -321,7 +321,18 @@ and the source object in it:
 
 `0x0180` holds the same record for the proxy object and is usually empty.
 The 2010 asset GUID is looked up in the `FileAssetMetaData` table, like a
-texture path. XRef materials keep the same record in `0x1001`.
+texture path.
+
+An XRef material (superclass `0x0C00`) keeps the same record in `0x1001`
+(its own name is in `0x1000` > `0x4001`). The record names an object of the
+source scene, not a material: Max picks the source by object, and the XRef
+material renders as that object's material. BlenderMax resolves it like an
+XRef object and decodes the source object's material with the source scene's
+class directory, finding its textures from the source scene's folder. It can
+stand anywhere a material can, including a Multi/Sub-Object slot. In the
+seven corpus scenes holding XRef materials (30 records), none is assigned to
+a node: all sit only in the Material Editor or the scene material library,
+so this path is covered by unit tests rather than corpus scenes.
 
 BlenderMax finds the source scene like a texture (stored path, then its
 directory tails under the importing scene's ancestors, then beside the
@@ -979,7 +990,7 @@ faces.
   modifier, and Unwrap UVW data on stacks whose face list changes below the
   Unwrap without being evaluated.
 - MeshSmooth, Mirror, and Edit Poly modifiers; XForm with a moved center.
-- XRef materials, and Skin, Physique or Morpher on an XRef source object.
+- Skin, Physique or Morpher on an XRef source object.
 - Exact renderer-material parity.
 - Procedural textures other than Checker, texmap placement on Bitmaps, and
   renderer plug-in objects.

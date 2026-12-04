@@ -951,13 +951,13 @@ class XRefTests(unittest.TestCase):
 
     def test_source_found_by_relocated_path_and_asset_guid(self):
         stored = "C:\\depot\\level\\parts\\hallways.max"
-        found = import_max.xref_source(self.settings, xref_object(stored, "Hall", nested=True))
+        found = import_max.xref_source(str(self.master), xref_object(stored, "Hall", nested=True))
         self.assertEqual(found, (self.source, "Hall"))
         guid = bytes(range(16))
         import_max.META_DATA = {guid: stored}
-        found = import_max.xref_source(self.settings, xref_object(name="Hall", asset=guid, nested=True))
+        found = import_max.xref_source(str(self.master), xref_object(name="Hall", asset=guid, nested=True))
         self.assertEqual(found, (self.source, "Hall"))
-        self.assertIsNone(import_max.xref_source(self.settings, xref_object("C:\\gone\\x.max", "Hall")))
+        self.assertIsNone(import_max.xref_source(str(self.master), xref_object("C:\\gone\\x.max", "Hall")))
         self.assertTrue(any("not found" in entry[3] for entry in max_report.entries()))
 
     def test_builds_source_object_with_the_xref_node_offset(self):
@@ -1007,6 +1007,58 @@ class XRefTests(unittest.TestCase):
             _, created = import_max.create_object(bpy.context, self.settings, scene_node("X", record), True)
         self.assertEqual(created, [])
         self.assertTrue(any("'Ghost' not found" in entry[3] for entry in max_report.entries()))
+
+    def xref_material(self, name):
+        """An XRef Material naming an object of the source scene (Max 2010+ layout)."""
+        record = Node(0x1001, [Node(0x0099, data=b"\x01\x00"), Node(0x0120, data=bytes(4)),
+                               Node(0x0100, data=utf16(str(self.source))), Node(0x0110, data=utf16(name))])
+        return Node(0x0011, [Node(0x1000, [Node(0x4001, data="voi_xref")]), record],
+                    guid=import_max.max_xref.XREF_MATERIAL, super_id=0xC00)
+
+    def test_xref_material_renders_as_the_source_objects_material(self):
+        rock = Node(0x0002, [Node(0x4000, [Node(0x4001, data="Rock")])], guid=0x2, super_id=0xC00,
+                    refs=[Node(0x0001, super_id=0x82)])
+        source_node = scene_node("%?+rocks", Node(0x08FE), material=rock)
+        source_state = dict(import_max.scene_state(), SCENE_LIST=["source scene"])
+        import_max.SCENE_LIST = ["master scene"]
+        decoded = import_max.Material()
+        decoded.set("bitmap", "rock_df.tga")
+        scenes, loads = [], []
+        obj = bpy.data.objects.new("Cliff", bpy.data.meshes.new("Cliff"))
+
+        def standard(refs):
+            scenes.append(import_max.SCENE_LIST)
+            return decoded
+
+        def load(resolver, texture, data=False):
+            loads.append((resolver.source_file, texture))
+            return None
+
+        with ExitStack() as stack:
+            stub_chunk_access(stack)
+            stack.enter_context(patch.object(import_max, "read_xref_scene",
+                                             return_value=(source_state, {"%?+rocks": source_node})))
+            stack.enter_context(patch.object(import_max, "get_standard_material", side_effect=standard))
+            stack.enter_context(patch.object(import_max.TextureResolver, "load", autospec=True, side_effect=load))
+            import_max.adjust_material(import_max.TextureResolver(str(self.master)), obj,
+                                       self.xref_material("%?+rocks"))
+
+        self.assertEqual(scenes, [["source scene"]])
+        self.assertEqual(import_max.SCENE_LIST, ["master scene"])
+        self.assertEqual([m.name for m in obj.data.materials], ["Rock_rock_df"])
+        self.assertEqual(loads, [(self.source.resolve(), "rock_df.tga")])
+        bpy.data.materials.remove(obj.data.materials[0])
+
+    def test_xref_material_with_missing_object_is_reported(self):
+        obj = bpy.data.objects.new("Cliff", bpy.data.meshes.new("Cliff"))
+        with ExitStack() as stack:
+            stub_chunk_access(stack)
+            stack.enter_context(patch.object(import_max, "read_xref_scene",
+                                             return_value=(import_max.scene_state(), {})))
+            import_max.adjust_material(import_max.TextureResolver(str(self.master)), obj,
+                                       self.xref_material("Ghost"))
+        self.assertEqual(len(obj.data.materials), 0)
+        self.assertTrue(any("material object 'Ghost' not found" in entry[3] for entry in max_report.entries()))
 
 
 def string_parameter(index, text, kind=8):

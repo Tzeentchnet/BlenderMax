@@ -2098,6 +2098,8 @@ def adjust_material(resolver, obj, mat, name=None, fallback_maps=None, depth=0):
             material = get_arch_material(refs[0])
         elif (uid == 0x0200):  # Multi/Sub-Object
             return adjust_multi_material(resolver, obj, mat)
+        elif uid == max_xref.XREF_MATERIAL and depth < 4:
+            return adjust_xref_material(resolver, obj, mat, name=name, depth=depth)
         elif depth < 4 and get_super_id(mat) == 0xC00 and get_scripted_delegate(mat) is not None:
             # Scripted materials (BM!, !Phoenix Material, ...) render through
             # the material in their first reference.
@@ -3926,8 +3928,12 @@ def read_xref_scene(path):
     return loaded
 
 
-def xref_source(settings, msh):
-    """Resolved source path and object name of an XRef object, or None."""
+def xref_source(scene_path, msh):
+    """Resolved source path and object name of an XRef object or material, or None.
+
+    Relative and relocated source paths are found from ``scene_path``, the
+    scene the record was read from.
+    """
     record = max_xref.xref_record(msh)
     stored = record.path
     if stored is None and record.asset_id is not None:
@@ -3935,7 +3941,7 @@ def xref_source(settings, msh):
     if not stored or not record.name:
         note("XRef", "record has no source %s" % ("scene" if record.name else "object name"))
         return None
-    resolved = TextureResolver(settings[0], "", False).resolve(stored)
+    resolved = TextureResolver(scene_path, "", False).resolve(stored)
     if resolved is None:
         note("XRef", "source scene not found: %s" % stored)
         return None
@@ -3948,7 +3954,7 @@ def create_xref_object(context, settings, node, msh, p_mtx, offset_key):
     The XRef node keeps its own transform and object offset (the source's,
     copied when the XRef was made); material comes from the source node.
     """
-    source = xref_source(settings, msh)
+    source = xref_source(settings[0], msh)
     if source is None:
         return []
     path, name = source
@@ -3990,6 +3996,49 @@ def create_xref_object(context, settings, node, msh, p_mtx, offset_key):
     if len(created) == 1 and created[0].type == 'MESH':
         xref_meshes[(key, name, offset_key)] = created[0].data
     return created
+
+
+def adjust_xref_material(resolver, obj, mat, name=None, depth=0):
+    """Append the material an XRef Material stands for to ``obj``.
+
+    The record names an object in the source scene, not a material: the
+    XRef material renders as that object's material, decoded with the
+    source's class directory and with textures found from the source.
+    """
+    source = xref_source(str(resolver.source_file), mat)
+    if source is None:
+        return None
+    path, objname = source
+    key = str(path).casefold()
+    if key in xref_stack:
+        note("XRef", "material skipped: %s refers back to itself" % path.name)
+        return None
+    loaded = read_xref_scene(path)
+    if loaded is None:
+        return None
+    state, names = loaded
+    src_node = names.get(objname)
+    if src_node is None:
+        note("XRef", "material object %r not found in %s" % (objname, path.name))
+        return None
+    outer = scene_state()
+    set_scene_state(state)
+    xref_stack.append(key)
+    try:
+        src_mat = get_matrix_mesh_material(src_node)[2]
+        if src_mat is None:
+            note("XRef", "material object %r in %s has no material" % (objname, path.name))
+            return None
+        src_resolver = TextureResolver(
+            str(path),
+            str(resolver.override_root) if resolver.override_root else "",
+            resolver.recursive,
+            prefer_source_directory=resolver.prefer_source_directory,
+        )
+        return adjust_material(src_resolver, obj, src_mat, name=name, depth=depth + 1)
+    finally:
+        xref_stack.pop()
+        set_scene_state(outer)
 
 
 def link_shared_mesh(context, nodename, mesh):
