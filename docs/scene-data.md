@@ -70,6 +70,8 @@ The table uses the combined 64-bit form
 | `0x0000000000001995` | Star |
 | `0x0000000000001999` | Circle |
 | `0x11634EB86C3600A5` | TextPlus |
+| `0x0000000092AAB38C` | XRef object (superclass `0x60`) |
+| `0x432A414B272C0D4B` | XRef material |
 
 Photometric lights use eight class IDs, two per emitter shape (rectangle,
 disk, sphere, point); see `PHOTOMETRIC_SHAPES` in
@@ -301,6 +303,31 @@ group head; such empties get the `max_group_head` property.
 
 Node names are not unique in MAX scenes. Parent, transform, and target
 lookups are keyed by the node itself, never by name.
+
+## XRef objects
+
+An XRef object stores no geometry, only a record that names the source scene
+and the source object in it:
+
+| Layout | Path | Object name |
+|---|---|---|
+| 3ds Max 3 to 7 | `0x0100` (UTF-16) | `0x0110` (UTF-16) |
+| 3ds Max 8 to 2009 | `0x0170` > `0x0100` | `0x0170` > `0x0110` |
+| 3ds Max 2010 and later | asset GUID in `0x0170` > `0x0150` | `0x0170` > `0x0110` |
+
+`0x0180` holds the same record for the proxy object and is usually empty.
+The 2010 asset GUID is looked up in the `FileAssetMetaData` table, like a
+texture path. XRef materials keep the same record in `0x1001`.
+
+BlenderMax finds the source scene like a texture (stored path, then its
+directory tails under the importing scene's ancestors, then beside the
+scene), reads it once per import, and builds the named object with its own
+modifier stack and material. The class directory, scene list and asset table
+of the source scene are swapped in while its object is built. The XRef node
+keeps its own transform and object offset: Max copies the source node's
+object offset when it creates the XRef, and later pivot edits in the source
+do not reach it. XRef nodes with the same record and object offset share one
+Blender mesh. Missing scenes and objects are listed in the import report.
 
 ## Derived objects and modifier data
 
@@ -927,6 +954,7 @@ faces.
   modifier, and Unwrap UVW data on stacks whose face list changes below the
   Unwrap without being evaluated.
 - MeshSmooth, Mirror, and Edit Poly modifiers; XForm with a moved center.
+- XRef materials, and Skin, Physique or Morpher on an XRef source object.
 - Exact renderer-material parity.
 - Procedural textures other than Checker, texmap placement on Bitmaps, and
   renderer plug-in objects.

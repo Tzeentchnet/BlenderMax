@@ -22,6 +22,9 @@ texture discovery, and researcher-facing format documentation.
   keep the string, size, and font name.
 - Layers as Blender collections, shared instance meshes for MAX instances,
   and the `max_group_head` flag on group-head dummies.
+- XRef objects built from their source scene, found through the stored path
+  or the Max 2010+ asset table like a texture, with one shared mesh per
+  source object.
 - Object names, hierarchy, pivots, object offsets, and per-face material IDs.
 - Every stored map channel under its MAX channel number: channel 1 as
   `UVMap`, channel *n* as `UVMap_n` (W in `UVMap_n_W`), vertex color and
@@ -129,6 +132,8 @@ Support is necessarily class- and version-specific.
   below it change the face count.
 - UVW Map spherical, shrink-wrap, and face projections are not evaluated.
 - Particles and renderer proxies are not reconstructed.
+- XRef materials are not resolved, and deformers (Skin, Physique, Morpher)
+  on an XRef source object are not imported.
 - Character Studio Physique is imported as armature weights: deformable
   vertices follow their link rigidly instead of bending along it, only the
   topmost Physique is imported, and a Physique above modifiers that change

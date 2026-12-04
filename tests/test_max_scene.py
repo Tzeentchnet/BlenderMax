@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 """Scene objects beyond meshes: import report, extra primitives, shapes,
-cameras and lights, layers, saved normals, Skin, Physique, Morpher and asset
-paths.
+cameras and lights, layers, saved normals, Skin, Physique, Morpher, asset
+paths and XRef objects.
 
 Run with:
     blender --background --factory-startup --python tests/test_max_scene.py
@@ -887,6 +887,126 @@ class AssetPathTests(unittest.TestCase):
         self.assertEqual(import_max.get_metadata(first[-4:]), "a.png")
         self.assertIsNone(import_max.get_metadata(b"\xff" * 16))
         self.assertIsNone(import_max.get_metadata(7))
+
+
+def utf16(text):
+    return text.encode("utf-16-le")
+
+
+def xref_object(path=None, name=None, asset=None, nested=False):
+    """An XRefObject: the record inline (Max 3-7), or nested in 0x0170."""
+    record = []
+    if path is not None:
+        record.append(Node(0x0100, data=utf16(path)))
+    if asset is not None:
+        record.append(Node(0x0150, [Node(0x0002, data=asset)]))
+    if name is not None:
+        record.append(Node(0x0110, data=utf16(name)))
+    if nested:
+        children = [Node(0x0150, data=b"\x01\x00"), Node(0x0170, [Node(0x0120, data=bytes(4)), *record]),
+                    Node(0x0180, [Node(0x0100, data=b""), Node(0x0110, data=b"")])]
+    else:
+        children = [Node(0x0120, data=bytes(4)), *record]
+    return Node(0x0016, children, guid=import_max.max_xref.XREF_OBJECT, super_id=0x60)
+
+
+def scene_node(name, obj, position=(0.0, 0.0, 0.0), material=None):
+    return Node(0x0001, [Node(0x0962, data=name), Node(0x096A, data=position)],
+                super_id=0x1, keyed={1: obj, 3: material})
+
+
+class XRefTests(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+
+        self.folder = tempfile.TemporaryDirectory()
+        root = Path(self.folder.name)
+        (root / "parts").mkdir()
+        self.source = root / "parts" / "hallways.max"
+        self.source.write_bytes(b"")
+        self.master = root / "level.max"
+        self.settings = (str(self.master), {'PRIMITIVE'}, False, import_max.TextureResolver(str(self.master)))
+        max_report.clear()
+
+    def tearDown(self):
+        import_max.xref_scenes.clear()
+        import_max.xref_meshes.clear()
+        import_max.instance_meshes.clear()
+        import_max.META_DATA = []
+        for obj in list(bpy.data.objects):
+            bpy.data.objects.remove(obj)
+        for mesh in list(bpy.data.meshes):
+            bpy.data.meshes.remove(mesh)
+        max_report.clear()
+        self.folder.cleanup()
+
+    def test_reads_inline_and_nested_records(self):
+        inline = import_max.max_xref.xref_record(xref_object("C:\\a\\b.max", "Door01"))
+        self.assertEqual((inline.path, inline.name, inline.asset_id), ("C:\\a\\b.max", "Door01", None))
+        nested = import_max.max_xref.xref_record(xref_object("C:\\a\\b.max", "Door01", nested=True))
+        self.assertEqual((nested.path, nested.name), ("C:\\a\\b.max", "Door01"))
+        guid = bytes(range(16))
+        assets = import_max.max_xref.xref_record(xref_object(name="Door01", asset=guid, nested=True))
+        self.assertEqual((assets.path, assets.asset_id), (None, guid))
+
+    def test_source_found_by_relocated_path_and_asset_guid(self):
+        stored = "C:\\depot\\level\\parts\\hallways.max"
+        found = import_max.xref_source(self.settings, xref_object(stored, "Hall", nested=True))
+        self.assertEqual(found, (self.source, "Hall"))
+        guid = bytes(range(16))
+        import_max.META_DATA = {guid: stored}
+        found = import_max.xref_source(self.settings, xref_object(name="Hall", asset=guid, nested=True))
+        self.assertEqual(found, (self.source, "Hall"))
+        self.assertIsNone(import_max.xref_source(self.settings, xref_object("C:\\gone\\x.max", "Hall")))
+        self.assertTrue(any("not found" in entry[3] for entry in max_report.entries()))
+
+    def test_builds_source_object_with_the_xref_node_offset(self):
+        from mathutils import Matrix
+
+        source_obj = Node(0x08FE)
+        source_node = scene_node("Hall", source_obj, position=(100.0, 0.0, 0.0))
+        source_state = dict(import_max.scene_state(), SCENE_LIST=["source scene"])
+        record = xref_object(str(self.source), "Hall")
+        first = scene_node("Hall01", record, position=(0.0, 0.0, 5.0))
+        second = scene_node("Hall02", record, position=(0.0, 0.0, 5.0))
+        import_max.SCENE_LIST = ["master scene"]
+        seen = []
+
+        def build(context, settings, node, msh, mat, prs):
+            seen.append((import_max.SCENE_LIST, node, msh, settings[0]))
+            mesh = bpy.data.meshes.new("Hall")
+            mesh.from_pydata([(0, 0, 0), (1, 0, 0), (0, 1, 0)], [], [(0, 1, 2)])
+            obj = bpy.data.objects.new("Hall", mesh)
+            context.collection.objects.link(obj)
+            return [obj], 0
+
+        with ExitStack() as stack:
+            stub_chunk_access(stack)
+            stack.enter_context(patch.object(import_max, "read_xref_scene",
+                                             return_value=(source_state, {"Hall": source_node})))
+            stack.enter_context(patch.object(import_max, "create_mesh", side_effect=build))
+            stack.enter_context(patch.object(import_max, "apply_saved_normals"))
+            stack.enter_context(patch.object(import_max, "object_offset", side_effect=lambda node: (
+                Matrix.Translation(node.get_first(0x096A).data))))
+            _, created = import_max.create_object(bpy.context, self.settings, first, True)
+            _, again = import_max.create_object(bpy.context, self.settings, second, True)
+
+        self.assertEqual(seen, [(["source scene"], source_node, source_obj, str(self.source))])
+        self.assertEqual(import_max.SCENE_LIST, ["master scene"])
+        self.assertEqual(created[0].name, "Hall01")
+        self.assertEqual(tuple(created[0].data.vertices[1].co), (1.0, 0.0, 5.0))
+        self.assertIs(again[0].data, created[0].data)
+        self.assertEqual(again[0].name, "Hall02")
+
+    def test_missing_source_object_is_reported(self):
+        record = xref_object(str(self.source), "Ghost")
+        with ExitStack() as stack:
+            stub_chunk_access(stack)
+            stack.enter_context(patch.object(import_max, "read_xref_scene",
+                                             return_value=(import_max.scene_state(), {})))
+            _, created = import_max.create_object(bpy.context, self.settings, scene_node("X", record), True)
+        self.assertEqual(created, [])
+        self.assertTrue(any("'Ghost' not found" in entry[3] for entry in max_report.entries()))
 
 
 if __name__ == "__main__":

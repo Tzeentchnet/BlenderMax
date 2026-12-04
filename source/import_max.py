@@ -57,6 +57,7 @@ from . import max_normals
 from . import max_rig
 from . import max_scene_objects
 from . import max_texmaps
+from . import max_xref
 from .max_scene_objects import (
     CAMERA_TYPES,
     PHOTOMETRIC_SHAPES,
@@ -171,6 +172,9 @@ camera_sources = {}  # Blender camera object name -> (MAX camera object, class I
 offset_dict = {}  # object name -> MAX object offset kept outside the data (text)
 instance_meshes = {}  # (MAX object, material, offset) -> shared Blender mesh
 edit_mesh_outputs = set()  # pointers of meshes no longer shaped like their base object
+xref_scenes = {}  # resolved source path (casefolded) -> (scene state, node by name) or None
+xref_meshes = {}  # (source path, object name, offset) -> shared Blender mesh
+xref_stack = []  # source paths being built, to stop XRef cycles
 material_slot_maps = {}  # Blender object pointer -> MAX material ID to slot map
 live_modifiers = {}  # Blender mesh pointer -> Blender modifiers to add to each user
 import_options = {"use_layers": True}
@@ -3775,6 +3779,147 @@ def mark_group_heads(imported_nodes):
                     obj['max_group_head'] = True
 
 
+_SCENE_STATE = ("CONFIG", "CLS_DATA", "DLL_DIR_LIST", "CLS_DIR3_LIST", "VID_PST_QUE", "SCENE_LIST", "META_DATA")
+
+
+def scene_state():
+    """The module globals that tie chunks to their file's class directory."""
+    return {name: globals().get(name) for name in _SCENE_STATE}
+
+
+def set_scene_state(state):
+    globals().update(state)
+
+
+def read_xref_scene(path):
+    """Scene state and first node by name of an XRef source scene, or None.
+
+    Each source is read once per import; the importing scene's state is
+    restored afterwards.
+    """
+    key = str(path).casefold()
+    if key in xref_scenes:
+        return xref_scenes[key]
+    outer = scene_state()
+    loaded = None
+    try:
+        filename = str(path)
+        if not is_maxfile(filename):
+            raise ValueError("not a 3ds Max scene")
+        with ImportMaxFile(filename) as maxfile:
+            read_class_data(maxfile, filename)
+            read_config(maxfile, filename)
+            read_directory(maxfile, filename)
+            read_class_directory(maxfile, filename)
+            set_scene_state({
+                "SCENE_LIST": read_chunks(maxfile, 'Scene', SceneChunk),
+                "META_DATA": read_meta_data(maxfile, filename),
+            })
+        names = {}
+        for chunk in SCENE_LIST[0].children:
+            if get_super_id(chunk) == 0x1:
+                names.setdefault(get_node_name(chunk), chunk)
+        loaded = (scene_state(), names)
+    except (OSError, EOFError, ValueError, IndexError, KeyError, TypeError, AttributeError,
+            struct.error, zlib.error) as exc:
+        note("XRef", "source scene unreadable: %s (%s)" % (path, exc))
+    finally:
+        set_scene_state(outer)
+    xref_scenes[key] = loaded
+    return loaded
+
+
+def xref_source(settings, msh):
+    """Resolved source path and object name of an XRef object, or None."""
+    record = max_xref.xref_record(msh)
+    stored = record.path
+    if stored is None and record.asset_id is not None:
+        stored = get_metadata(record.asset_id)
+    if not stored or not record.name:
+        note("XRef", "record has no source %s" % ("scene" if record.name else "object name"))
+        return None
+    resolved = TextureResolver(settings[0], "", False).resolve(stored)
+    if resolved is None:
+        note("XRef", "source scene not found: %s" % stored)
+        return None
+    return resolved, record.name
+
+
+def create_xref_object(context, settings, node, msh, p_mtx, offset_key):
+    """The source object of an XRef, built from its own scene.
+
+    The XRef node keeps its own transform and object offset (the source's,
+    copied when the XRef was made); material comes from the source node.
+    """
+    source = xref_source(settings, msh)
+    if source is None:
+        return []
+    path, name = source
+    key = str(path).casefold()
+    nodename = get_node_name(node)
+    shared = xref_meshes.get((key, name, offset_key))
+    if shared is not None:
+        return [link_shared_mesh(context, nodename, shared)]
+    if key in xref_stack:
+        note("XRef", "skipped: %s refers back to itself" % path.name)
+        return []
+    loaded = read_xref_scene(path)
+    if loaded is None:
+        return []
+    state, names = loaded
+    src_node = names.get(name)
+    if src_node is None:
+        note("XRef", "object %r not found in %s" % (name, path.name))
+        return []
+    outer = scene_state()
+    set_scene_state(state)
+    xref_stack.append(key)
+    try:
+        src_prs, src_msh, src_mat, _ = get_matrix_mesh_material(src_node)
+        if src_msh is not None and get_guid(src_msh) == max_xref.XREF_OBJECT:
+            created = create_xref_object(context, (str(path), *settings[1:]),
+                                         src_node, src_msh, p_mtx, offset_key)
+        else:
+            src_settings = (str(path), settings[1], settings[2], TextureResolver(
+                str(path),
+                str(settings[3].override_root) if settings[3].override_root else "",
+                settings[3].recursive,
+                prefer_source_directory=settings[3].prefer_source_directory,
+            ))
+            created = build_object(context, src_settings, src_node, src_msh, src_mat, src_prs, p_mtx, nodename)
+    finally:
+        xref_stack.pop()
+        set_scene_state(outer)
+    if len(created) == 1 and created[0].type == 'MESH':
+        xref_meshes[(key, name, offset_key)] = created[0].data
+    return created
+
+
+def link_shared_mesh(context, nodename, mesh):
+    obj = bpy.data.objects.new(nodename, mesh)
+    context.view_layer.active_layer_collection.collection.objects.link(obj)
+    for spec in live_modifiers.get(mesh.as_pointer(), ()):
+        max_modifiers.add_live(obj, spec)
+    return obj
+
+
+def build_object(context, settings, node, msh, mat, prs, p_mtx, name=None):
+    """Blender objects for a node's object, with the object offset applied."""
+    created, uid = create_mesh(context, settings, node, msh, mat, prs)
+    created = [idx for ob, idx in enumerate(created) if idx not in created[:ob]]
+    for obj in created:
+        if name is not None:
+            obj.name = name
+        if p_mtx is not None and obj.type in {'MESH', 'CURVE', 'FONT'}:
+            if obj.type == 'FONT':
+                offset_dict[obj.name] = p_mtx
+            else:
+                obj.data.transform(p_mtx)
+        if obj.type == 'MESH' and msh is not None:
+            apply_saved_normals(obj, msh, p_mtx)
+    return created
+
+
 def create_object(context, settings, node, transform):
     parent = get_node_parent(node)
     nodename = get_node_name(node)
@@ -3784,27 +3929,16 @@ def create_object(context, settings, node, transform):
     # Instances reference the same object; with the same material and object
     # offset they share one Blender mesh.
     instance_key = None
+    offset_key = tuple(round(v, 6) for row in p_mtx for v in row) if p_mtx else None
     if msh is not None:
-        offset_key = tuple(round(v, 6) for row in p_mtx for v in row) if p_mtx else None
         instance_key = (id(msh), id(mat), offset_key)
     shared = instance_meshes.get(instance_key)
     if shared is not None:
-        obj = bpy.data.objects.new(nodename, shared)
-        context.view_layer.active_layer_collection.collection.objects.link(obj)
-        for spec in live_modifiers.get(shared.as_pointer(), ()):
-            max_modifiers.add_live(obj, spec)
-        created = [obj]
+        created = [link_shared_mesh(context, nodename, shared)]
+    elif msh is not None and get_guid(msh) == max_xref.XREF_OBJECT:
+        created = create_xref_object(context, settings, node, msh, p_mtx, offset_key)
     else:
-        created, uid = create_mesh(context, settings, node, msh, mat, prs)
-        created = [idx for ob, idx in enumerate(created) if idx not in created[:ob]]
-        for obj in created:
-            if p_mtx is not None and obj.type in {'MESH', 'CURVE', 'FONT'}:
-                if obj.type == 'FONT':
-                    offset_dict[obj.name] = p_mtx
-                else:
-                    obj.data.transform(p_mtx)
-            if obj.type == 'MESH' and msh is not None:
-                apply_saved_normals(obj, msh, p_mtx)
+        created = build_object(context, settings, node, msh, mat, prs, p_mtx)
         if instance_key is not None and len(created) == 1 and created[0].type == 'MESH':
             instance_meshes[instance_key] = created[0].data
     matrix_dict[node] = create_matrix(prs)
@@ -4074,6 +4208,9 @@ def load(operator, context, files=None, directory="", filepath="", scale_objects
     edit_mesh_outputs.clear()
     material_slot_maps.clear()
     live_modifiers.clear()
+    xref_scenes.clear()
+    xref_meshes.clear()
+    xref_stack.clear()
     max_report.clear()
     import_options["use_layers"] = use_layers
 
@@ -4152,6 +4289,9 @@ def load(operator, context, files=None, directory="", filepath="", scale_objects
         edit_mesh_outputs.clear()
         material_slot_maps.clear()
         live_modifiers.clear()
+        xref_scenes.clear()
+        xref_meshes.clear()
+        xref_stack.clear()
         clear_texture_cache()
         active = context.view_layer.layer_collection.children.get(default_layer.name)
         if active is not None:
