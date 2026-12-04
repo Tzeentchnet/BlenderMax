@@ -128,8 +128,11 @@ Support is necessarily class- and version-specific.
 - Unwrap UVW is skipped on primitive bases and when unevaluated modifiers
   below it change the face count.
 - UVW Map spherical, shrink-wrap, and face projections are not evaluated.
-- Character Studio Physique weights, particles, and renderer proxies are
-  not reconstructed.
+- Particles and renderer proxies are not reconstructed.
+- Character Studio Physique is imported as armature weights: deformable
+  vertices follow their link rigidly instead of bending along it, only the
+  topmost Physique is imported, and a Physique above modifiers that change
+  the vertex count is skipped.
 - Skin, Morpher, and saved-normal decoding are confirmed on real scenes.
   Skin bones must be imported scene nodes; a vertex without stored weights is
   bound to its closest bone instead of evaluating envelopes; only the topmost
@@ -143,8 +146,10 @@ Support is necessarily class- and version-specific.
   both are listed in the import report.
 - Text objects use the stored string, size, and font name; MAX's own glyph
   layout, kerning, and spline outlines are not reproduced.
-- Character Studio Biped objects can appear as hierarchy helpers, but they are
-  not converted into a complete Blender armature and skin.
+- Character Studio Biped objects are imported as helpers at a placeholder
+  pose; those that drive a Physique mesh are placed at the pose Physique saved
+  for them, so the mesh imports undeformed. Biped parts are not converted into
+  a complete Blender armature.
 
 ### Animation
 

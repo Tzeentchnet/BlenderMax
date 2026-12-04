@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 """Scene objects beyond meshes: import report, extra primitives, shapes,
-cameras and lights, layers, saved normals, Skin, Morpher and asset paths.
+cameras and lights, layers, saved normals, Skin, Physique, Morpher and asset
+paths.
 
 Run with:
     blender --background --factory-startup --python tests/test_max_scene.py
@@ -586,6 +587,217 @@ class SkinTests(unittest.TestCase):
         modifier, application = skin_modifier(self.bone_nodes, [{0: 1.0}])
         self.assertIsNone(self.run_skin(modifier, application))
         self.assertTrue(any("vertices" in entry[3] for entry in max_report.entries()))
+
+
+def max_matrix4(chunk_id, matrix):
+    """A 4x4 column-convention matrix saved as MAX rows of 4 floats in ``chunk_id`` > 0x3000."""
+    rows = matrix.transposed()
+    return Node(chunk_id, [Node(0x3000, data=struct.pack("<16f", *(v for row in rows for v in row)))])
+
+
+def physique_modifier(links, rows, mesh_matrix=None, legacy=False):
+    """A Physique modifier plus its local data.
+
+    ``links`` holds (node, parent, child, next, previous, init matrix or None)
+    per link; ``rows`` one [(link value, weight)] list per vertex. ``legacy``
+    saves the init rotation as early Physique versions do: 0x2513 zeroed and
+    the rotation in 0x2511.
+    """
+    from mathutils import Matrix
+
+    records = []
+    for node, parent, child, following, previous, matrix in links:
+        kind = 1 if node is not None else 0xFFFF
+        data = [Node(0x2500, data=struct.pack("<HH4i", 1, kind, parent, child, following, previous))]
+        if matrix is not None:
+            # 0x2501 has the node's position only; 0x2513 is the full transform.
+            data.append(max_matrix4(0x2501, Matrix.Translation(matrix.translation)))
+            if legacy:
+                data.append(max_matrix4(0x2513, Matrix.Diagonal((0, 0, 0, 1))))
+                turn = matrix3(matrix.to_3x3().transposed().to_4x4())
+                turn.types = 0x2511
+                data.append(turn)
+            else:
+                data.append(max_matrix4(0x2513, matrix))
+        records.append(Node(0x3204, [Node(0x3206, data)]))
+    modifier = Node(0x0100, [Node(0x2703, [Node(0x2704, records)])],
+                    guid=import_max.PHYSIQUE_MODIFIER, super_id=0x810, refs=[link[0] for link in links])
+    table = [Node(0x2501, data=struct.pack("<ii", 0, len(rows)))]
+    for row in rows:
+        body = struct.pack("<i", len(row))
+        for value, weight in row:
+            body += struct.pack("<i3ff", value, 0.0, 0.0, 0.0, weight)
+        table.append(Node(0x2506, [Node(0x0989, data=body)]))
+    local = [Node(0x2512, [Node(0x2504, table)])]
+    if mesh_matrix is not None:
+        local.append(Node(0x2510, data=matrix3(mesh_matrix).children[0].data))
+    return modifier, Node(0x2500, local)
+
+
+class PhysiqueTests(unittest.TestCase):
+    def setUp(self):
+        from mathutils import Matrix
+
+        self.collection = bpy.context.scene.collection
+        self.bone_nodes = [Node(0x1, guid=0x1), Node(0x1, guid=0x1)]
+        # Bone 1 is rotated: its init transform must come from 0x2513, not 0x2501.
+        self.bone_matrices = [Matrix.Identity(4),
+                              Matrix.Translation((0, 0, 2)) @ Matrix.Rotation(math.pi / 2, 4, 'Z')]
+        self.empties = []
+        for index, matrix in enumerate(self.bone_matrices):
+            empty = bpy.data.objects.new("Bone%d" % index, None)
+            self.collection.objects.link(empty)
+            empty.matrix_world = matrix
+            self.empties.append(empty)
+        mesh = bpy.data.meshes.new("Physiqued")
+        mesh.from_pydata([(0, 0, 0), (1, 0, 2), (1, 0, 1)], [(0, 1), (1, 2)], [])
+        self.mesh = bpy.data.objects.new("Physiqued", mesh)
+        self.collection.objects.link(self.mesh)
+
+    def tearDown(self):
+        SkinTests.tearDown(self)
+
+    def chain(self, matrices=None):
+        """Bone0 > Bone1 as Physique links: root link 0 and leaf link 1."""
+        matrices = self.bone_matrices if matrices is None else matrices
+        return [(self.bone_nodes[0], -1, 1, -1, -1, matrices[0]),
+                (self.bone_nodes[1], 0, -1, -1, -1, matrices[1])]
+
+    def run_physique(self, modifier, application, unposed=None):
+        from mathutils import Matrix
+        from source import max_rig
+
+        base = Node(0xE44F10B3)
+        derived = Node(0x2032, [application], refs=[modifier, base])
+        mesh_node = Node(0x1, guid=0x1)
+        objects = {mesh_node: [self.mesh], self.bone_nodes[0]: [self.empties[0]],
+                   self.bone_nodes[1]: [self.empties[1]]}
+        names = {id(mesh_node): "Physiqued", id(self.bone_nodes[0]): "Bone0", id(self.bone_nodes[1]): "Bone1"}
+        max_report.clear()
+        return max_rig.import_physiques(
+            bpy.context, objects,
+            lambda c: c.guid if c is not None else 0,
+            lambda c: c.super_id if c is not None else 0,
+            lambda c: c.refs if c is not None else [],
+            lambda n: (None, derived, None, None) if n is mesh_node else (None, None, None, None),
+            lambda n: names.get(id(n), "Node"),
+            lambda n: Matrix.Identity(4),
+            unposed=unposed,
+        )
+
+    def deformed(self):
+        return SkinTests.deformed(self)
+
+    def physique_notes(self):
+        return [entry[3] for entry in max_report.entries() if entry[2] == "Physique"]
+
+    def test_weights_bind_and_follow_links(self):
+        from mathutils import Matrix
+
+        # ~0 and ~1: the links' own nodes; a single link's weight is ignored.
+        rows = [[(~0, 1.0)], [(~1, 0.5)], [(~0, 1.0), (~1, 3.0)]]
+        modifier, application = physique_modifier(self.chain(), rows, Matrix.Identity(4))
+        armature = self.run_physique(modifier, application)
+
+        self.assertIsNotNone(armature)
+        self.assertEqual(self.physique_notes(), [])
+        self.assertEqual(self.mesh.modifiers[0].name, "MAX Physique")
+        groups = {self.mesh.vertex_groups[g.group].name: round(g.weight, 4)
+                  for g in self.mesh.data.vertices[2].groups}
+        self.assertEqual(groups, {"Bone0": 0.25, "Bone1": 0.75})
+        self.assertEqual([g.weight for g in self.mesh.data.vertices[1].groups], [1.0])
+        self.assertEqual(self.deformed(), [(0, 0, 0), (1, 0, 2), (1, 0, 1)])
+
+        # Bone 1 turns a further 90 degrees about its own Z axis.
+        self.empties[1].rotation_euler.z += math.pi / 2
+        self.assertEqual(self.deformed(), [(0, 0, 0), (0, 1, 2), (0.25, 0.75, 1)])
+
+    def test_value_at_or_above_zero_follows_parent_link(self):
+        from mathutils import Matrix
+
+        rows = [[(~0, 1.0)], [(1, 1.0)], [(~1, 1.0)]]
+        modifier, application = physique_modifier(self.chain(), rows, Matrix.Identity(4))
+        self.run_physique(modifier, application)
+
+        names = [[self.mesh.vertex_groups[g.group].name for g in v.groups] for v in self.mesh.data.vertices]
+        self.assertEqual(names, [["Bone0"], ["Bone0"], ["Bone1"]])
+
+    def test_driver_rules_with_branch_links(self):
+        from source import max_rig
+
+        # Node A has children B and C: link 1 is the branch link for C's side.
+        a, b, c = object(), object(), object()
+        links = [max_rig.PhysiqueLink(a, (-1, 1, -1, -1), None),
+                 max_rig.PhysiqueLink(None, (0, 2, 3, -1), None),
+                 max_rig.PhysiqueLink(b, (1, -1, -1, -1), None),
+                 max_rig.PhysiqueLink(c, (0, -1, -1, 1), None)]
+        self.assertEqual(max_rig.physique_driver(links, ~0), 0)
+        self.assertEqual(max_rig.physique_driver(links, ~2), 0)  # Leaf past a branch link.
+        self.assertEqual(max_rig.physique_driver(links, 2), 3)  # Branch parent: its named sibling.
+        self.assertEqual(max_rig.physique_driver(links, ~3), 3)
+        with self.assertRaises(ValueError):
+            max_rig.physique_driver(links, 4)
+
+    def test_early_versions_rebuild_initial_pose(self):
+        from mathutils import Matrix
+
+        rows = [[(~0, 1.0)], [(~1, 1.0)], [(~1, 1.0)]]
+        modifier, application = physique_modifier(self.chain(), rows, Matrix.Identity(4), legacy=True)
+        self.run_physique(modifier, application)
+
+        self.assertEqual(self.physique_notes(), [])
+        self.assertEqual(self.deformed(), [(0, 0, 0), (1, 0, 2), (1, 0, 1)])
+        self.empties[1].rotation_euler.z += math.pi / 2
+        self.assertEqual(self.deformed(), [(0, 0, 0), (0, 1, 2), (0, 1, 1)])
+
+    def test_node_scale_is_ignored(self):
+        from mathutils import Matrix
+
+        scale = Matrix.Diagonal((2, 2, 2, 1))
+        self.empties[1].matrix_world = self.bone_matrices[1] @ scale
+        rows = [[(~0, 1.0)], [(~1, 1.0)], [(~1, 1.0)]]
+        modifier, application = physique_modifier(
+            self.chain([self.bone_matrices[0], self.bone_matrices[1] @ scale]), rows, Matrix.Identity(4))
+        self.run_physique(modifier, application)
+
+        self.assertEqual(self.deformed(), [(0, 0, 0), (1, 0, 2), (1, 0, 1)])
+        self.empties[1].location.x += 1.0
+        self.assertEqual(self.deformed(), [(0, 0, 0), (2, 0, 2), (2, 0, 1)])
+
+    def test_unposed_link_nodes_move_to_initial_pose(self):
+        from mathutils import Matrix
+
+        # Bone 1 is a Biped part imported at a placeholder pose.
+        self.empties[1].matrix_world = Matrix.Translation((7, 7, 7))
+        rows = [[(~0, 1.0)], [(~1, 1.0)], [(~1, 1.0)]]
+        modifier, application = physique_modifier(self.chain(), rows, Matrix.Identity(4))
+        bone = self.bone_nodes[1]
+        self.run_physique(modifier, application, unposed=lambda node: node is bone)
+
+        placed = self.empties[1].matrix_world
+        self.assertTrue(all(abs(a - b) < 1e-5 for row_a, row_b in zip(placed, self.bone_matrices[1])
+                            for a, b in zip(row_a, row_b)))
+        self.assertEqual(self.deformed(), [(0, 0, 0), (1, 0, 2), (1, 0, 1)])
+        self.assertTrue(any("placed" in message for message in self.physique_notes()))
+
+    def test_missing_initial_pose_uses_imported_pose(self):
+        from mathutils import Matrix
+
+        rows = [[(~0, 1.0)], [(~1, 1.0)], [(~1, 1.0)]]
+        modifier, application = physique_modifier(self.chain([None, None]), rows, Matrix.Identity(4))
+        self.run_physique(modifier, application)
+
+        self.assertTrue(any("bind pose" in message for message in self.physique_notes()))
+        self.assertEqual(self.deformed(), [(0, 0, 0), (1, 0, 2), (1, 0, 1)])
+
+    def test_vertex_count_mismatch_skips_physique(self):
+        from mathutils import Matrix
+
+        modifier, application = physique_modifier(self.chain(), [[(~0, 1.0)]], Matrix.Identity(4))
+        self.run_physique(modifier, application)
+
+        self.assertFalse(self.mesh.modifiers)
+        self.assertTrue(any("vertices" in message for message in self.physique_notes()))
 
 
 class MorpherTests(unittest.TestCase):

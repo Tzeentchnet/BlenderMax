@@ -103,6 +103,7 @@ MATRIX_ROT = 0x3A90416731381913  # Rotation Wire
 MATRIX_SCL = 0xFEEE238B118F7C01  # Scale XYZ
 BIPED_OBJ = 0x0000000000009125  # Biped Object
 BIPED_ANIM = 0x78C6B2A6B147369  # Biped SubAnim
+BIPED_CONTROLS = {0x9154, 0x9156}  # BipSlave and Vertical/Horizontal/Turn (Biped root)
 EDIT_MESH = 0x00000000E44F10B3  # Editable Mesh
 EDIT_POLY = 0x192F60981BF8338D  # Editable Poly
 POLY_MESH = 0x000000005D21369A  # PolyMeshObject
@@ -3324,6 +3325,8 @@ def create_shell(context, settings, node, shell, mat, mtx):
                     uid == PHYSIQUE_MODIFIER
                     and get_super_id(modifier) == 0x810
                 ):
+                    if 'ARMATURE' in settings[1]:
+                        continue  # Imported by max_rig.import_physiques.
                     labels.append("Physique weights")
                 elif uid == EDIT_NORMALS_MODIFIER:
                     continue  # Reported by apply_saved_normals.
@@ -3822,7 +3825,7 @@ def import_animations(context, settings, imported_nodes, animation_options):
     for node, nodename, objects in imported_nodes:
         prs = get_matrix_mesh_material(node)[0]
         uid = get_guid(prs)
-        if uid in {0x9154, 0x9156, 0x3011}:
+        if uid in BIPED_CONTROLS | {0x3011}:
             unsupported.add(get_cls_name(prs))
             continue
         try:
@@ -3949,12 +3952,12 @@ def make_scene(context, settings, mscale, transform, parent, animation_options):
             constraint.track_axis = 'TRACK_NEGATIVE_Z'
             constraint.up_axis = 'UP_Y'
     finalize_cameras(objects, mscale)
-    import_deformers(context, settings, objects, transform, animation_options)
+    import_deformers(context, settings, objects, transform, animation_options, mscale)
     import_animations(context, settings, imported_nodes, animation_options)
 
 
-def import_deformers(context, settings, objects, transform, animation_options):
-    """Morpher shape keys and the Skin armature, once objects are placed."""
+def import_deformers(context, settings, objects, transform, animation_options, mscale=None):
+    """Morpher shape keys and the Skin/Physique armature, once objects are placed."""
     animation = None
     if animation_options.get("enabled"):
         animation = (animation_options["fps"], animation_options["frame_offset"])
@@ -3975,10 +3978,11 @@ def import_deformers(context, settings, objects, transform, animation_options):
     max_report.set_node(None)
     if 'ARMATURE' in settings[1] and transform:
         context.view_layer.update()
-        max_rig.import_skins(
-            context, objects, get_guid, get_super_id, get_references,
-            get_matrix_mesh_material, get_node_name, object_offset,
-        )
+        rig = max_rig.SkinRig(context)
+        access = (get_guid, get_super_id, get_references, get_matrix_mesh_material, get_node_name, object_offset)
+        max_rig.import_skins(context, objects, *access, rig=rig)
+        max_rig.import_physiques(context, objects, *access, rig=rig, global_matrix=mscale,
+                                 unposed=lambda node: get_guid(get_matrix_mesh_material(node)[0]) in BIPED_CONTROLS)
 
 
 def finalize_cameras(objects, mscale):

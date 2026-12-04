@@ -645,45 +645,95 @@ applied to, which turns the polygons inside out; 3ds Max compensates when it
 renders. BlenderMax reverses their winding after mapping the saved normals,
 which are stored in MAX corner order.
 
-### Character Studio Physique weight records
+### Character Studio Physique
 
-The draft Ryzom corpus report identifies a Physique-specific path:
+Physique is class `(0x100, 0)` with superclass `0x810`. Its link hierarchy is
+in the modifier and its vertex assignments in the ModApp local data. The
+layout below was first reported by the draft Ryzom corpus report and then
+worked out against corpus scenes (see Validation below).
+
+The modifier's references are the link nodes, one per link, with `None` for
+branch links: a node with several children gets one sibling link per child,
+and the extra ones have no node of their own. `0x2703 > 0x2704` holds one
+`0x3204` per link, in reference order. Each `0x3204 > 0x3206` holds:
+
+| Chunk | Interpretation |
+|---:|---|
+| `0x2500` | `uint16`, `uint16` (`0xFFFF` for a branch link), then `int32` parent, first child, next sibling and previous sibling link; `-1` for none |
+| `0x2501 > 0x3000` | The frame the rigid offsets are saved in: the node's position at initialization, without its rotation |
+| `0x2511 > 0x03E8` | Matrix3 rows; see below |
+| `0x2513 > 0x3000` | The link node's full transform at initialization |
+
+`0x3000` holds 16 floats, four rows of a 4x4 matrix in MAX order. Early
+Physique versions omit `0x2513` or save it as zeros. The initialization
+rotation is then `rotation(0x2501) @ transpose(0x2511)`, which equals the
+rotation of `0x2513` on every link that has one (3,520 links), except that
+on mirrored nodes the two differ in sign.
+
+The local data (`0x2500` ModApp, directly or in a child `0x2500`) holds:
+
+| Chunk | Interpretation |
+|---:|---|
+| `0x2510` | The mesh's object transform at initialization (Matrix3 rows and an `int32`) |
+| `0x2512 > 0x2504` | The vertex table |
+
+The vertex table holds one record per mesh vertex, in vertex order, either
+`0x2506 > 0x0989` or, in older files, `0x2503 > 0x0988`:
 
 ```text
-0x2500 ModApp
-  0x2512
-    0x2504 instance data
-      four header/state children
-      0x2506 per mesh vertex
-        0x0989 weight record
+0x0989: int32 count, then count x (int32 link value, float32 offset[3], float32 weight)
+0x0988: int32 link value, float32 offset[3]
 ```
 
-Each `0x0989` record is reported as `4 + 20 * influence_count` bytes:
+Its `0x2501` header holds the vertex count as its second `int32`. The other
+children of `0x2504` are skipped: cached positions (`0x2807`), selections
+and state.
 
-```text
-uint32 influence_count
-repeat influence_count times:
-    uint32 bone_reference
-    float32 bone_local_offset[3]
-    float32 weight
-```
+A link value `v < 0` assigns the vertex to link `~v`, moved by that link's
+own node. If that link is a leaf (no child), the first named link above
+the leaf's nearest branch link moves the vertex instead. A value `v >= 0`
+assigns it to link `v`, moved by the node of `v`'s parent link. When the
+moving link is a branch link, its named sibling is used. A single link's
+weight is not used. Multi-link weights are normalized by their sum. For rigid
+vertices the offset is the vertex in the moving link's `0x2501` frame. For
+deformable vertices, and in some early files, it is a position along the
+link instead.
 
-Records occur in mesh-vertex order. The Physique modifier object's own
-reference array is the bone-link table and can contain meaningful holes.
-Reported weights are not necessarily normalized; the evaluated result keeps
-at most four influences and normalizes their sum. Bone references use
-Physique link-tree encodings rather than direct Scene indices, including
-different negative rigid and positive cross-link forms.
+Physique ignores node scale. A vertex follows its moving link node as
+`node_now @ inverse(node_at_initialization) @ vertex_at_initialization`,
+with both transforms taken without scale. The vertex's initial position is
+`0x2510 @ object-space position`. The mesh node's own current transform
+does not enter.
 
-This is useful evidence for a future Physique decoder, but it does not unblock
-native Skin. BlenderMax also lacks the complete Biped-to-armature conversion
-needed to apply these weights reliably.
+BlenderMax binds each link node as a bone of the shared Skin armature, with
+the bind
 
-These modifier observations are independently summarized from the draft
-[Ryzom Max Geometry Formats](https://wiki.ryzom.dev/drafts/max_geometry_formats)
-corpus report reviewed on 2026-11-16. They are treated as external
-corroboration rather than a 3ds Max specification and still require
-BlenderMax-controlled samples before implementation.
+    mesh_world @ mesh_offset @ inverse(0x2510) @ link transform without scale
+
+and folds the node's own current scale into the bind, so the bone ignores
+it as Physique does. Deformable vertices follow their link rigidly, as an
+SMD export assigns them; Physique's spline deformation along the link is not
+reproduced. Character Studio Biped parts are imported at a placeholder pose,
+so a Biped part that is a Physique link is moved to its saved initialization
+transform, and the mesh imports in that pose. Only the topmost Physique of a
+stack is imported. A Physique whose vertex count differs from the imported
+mesh, typically because of modifiers below it, is skipped with a note.
+
+Validation: 191 Physique modifiers in 180 corpus scenes import without error,
+and 170 meshes are bound. 69 of these scenes have exports of the same scene
+in Valve's SMD format, which give per-vertex bone names, weights and
+positions:
+
+- The decoded links and normalized weights match the SMD on the vertices
+  that can be compared. On the largest character, they match on 2,749 of
+  2,831 vertices, and the rest differ only by weights below 0.002 that the
+  exporter drops.
+- The stored rigid offsets place each vertex exactly in its moving link's
+  `0x2501` frame.
+- The saved link transforms match the SMD skeletons.
+- The imported, deformed meshes match the SMD positions to within 0.001
+  units, including Biped-driven characters and viewmodels. The exceptions
+  are scenes whose SMD was exported at a different pose or position.
 
 ## Geometry semantics corroborated through the SDK
 
@@ -863,7 +913,8 @@ faces.
 
 - Skin envelopes, Skin bones that are not scene nodes, and more than one Skin
   in a stack.
-- Character Studio Physique weights and link-tree/Biped reconstruction.
+- Character Studio Physique's spline deformation of deformable vertices,
+  Physique above modifiers that change the vertex count, and Biped animation.
 - Edit Normals above modifiers that change the topology.
 - Tube and Capsule slices, and MAX's own Text glyph layout.
 - Smoothing groups outside the confirmed Editable Mesh `0x0912` and Editable

@@ -307,7 +307,9 @@ matrix decomposition.
 
 Biped object and controller classes are detectable, and a static transform can
 sometimes be recovered through referenced subcontrollers. Full animation is
-not decoded.
+not decoded. Biped parts that are Character Studio Physique links are placed
+at the transform Physique saved for them at initialization (see
+`scene-data.md`).
 
 The main obstacle is a proprietary monolithic subanimation stream rather than
 the ordinary PRS key arrays documented above. It must not be scanned for

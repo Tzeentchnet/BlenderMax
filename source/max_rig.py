@@ -275,7 +275,7 @@ class SkinRig:
             constraint.inverse_matrix = binds[node].inverted_safe()
             self.binds[node] = binds[node]
 
-    def bind_skin(self, obj, weights):
+    def bind_skin(self, obj, weights, modifier_name="MAX Skin"):
         """Vertex groups and an Armature modifier for one skinned mesh."""
         if obj.data.users > 1:
             obj.data = obj.data.copy()
@@ -287,21 +287,22 @@ class SkinRig:
                     group = obj.vertex_groups.get(self.bones[node]) or obj.vertex_groups.new(name=self.bones[node])
                     groups[node] = group
                 group.add([index], weight, 'REPLACE')
-        modifier = obj.modifiers.new(name="MAX Skin", type='ARMATURE')
+        modifier = obj.modifiers.new(name=modifier_name, type='ARMATURE')
         modifier.object = self.armature
         # Skin deforms the base vertices, below TurboSmooth or Shell.
         obj.modifiers.move(len(obj.modifiers) - 1, 0)
 
 
 def import_skins(context, objects, get_guid, get_super_id, get_references,
-                 get_matrix_mesh_material, get_node_name, object_offset):
+                 get_matrix_mesh_material, get_node_name, object_offset, rig=None):
     """Build the Skin rig for every imported node whose stack holds a Skin.
 
     ``objects`` maps each imported MAX node to its Blender objects; their
     world matrices must already be set. ``object_offset(node)`` is the node's
-    object offset matrix, as applied to imported mesh data.
+    object offset matrix, as applied to imported mesh data. Pass ``rig`` to
+    share one armature with :func:`import_physiques`.
     """
-    rig = SkinRig(context)
+    rig = rig or SkinRig(context)
     for node, objs in objects.items():
         msh = get_matrix_mesh_material(node)[1]
         skins = find_modifiers(msh, SKIN, get_guid, get_super_id, get_references)
@@ -342,6 +343,334 @@ def import_skins(context, objects, get_guid, get_super_id, get_references,
             rig.bind_skin(mesh, weights)
         except (RuntimeError, ValueError) as exc:
             note("Skin", "weights skipped: %s" % exc, node=name)
+    return rig.armature
+
+
+# Physique -----------------------------------------------------------------
+#
+# Character Studio Physique keeps its link hierarchy in the modifier and the
+# per-vertex assignments in the modifier's local data.
+#
+# Modifier: references are the link nodes, one per link, with None for
+# branch links. 0x2703 > 0x2704 holds one 0x3204 per link, in reference order.
+# Each 0x3204 > 0x3206 holds the link's topology in 0x2500 (u16, u16 0xFFFF
+# for a branch link, then int32 parent, first child, next sibling and
+# previous sibling link, -1 for none). Its 0x2513 > 0x3000 is the link
+# node's transform when Physique was initialized (4x4 floats, rows, MAX
+# order); 0x2501 > 0x3000 is the frame the rigid offsets below are saved in,
+# which has the node's position but not its rotation. Early Physique
+# versions save no 0x2513, or save it as zeros; the rotation then is
+# rotation(0x2501) @ transpose(0x2511 > 0x03E8), which matches 0x2513 on
+# every link that has one, up to the sign of mirrored nodes.
+# A node with several children gets one sibling link per child; the extra
+# ones are branch links with no node of their own.
+#
+# Local data: 0x2510 is the mesh's object transform at initialization.
+# 0x2512 > 0x2504 holds one record per vertex, in vertex order: 0x2506 >
+# 0x0989 (int32 count, then count x (int32 link, 3 floats, float weight)) or,
+# in older files, 0x2503 > 0x0988 (int32 link, 3 floats). Other children of
+# 0x2504 (headers, cached positions, selections) are skipped.
+#
+# A link value v >= 0 assigns the vertex to link v, which the node of v's
+# parent link moves. A value v < 0 assigns it to link ~v, moved by that
+# link's own node; for a leaf link (no child), Physique uses the first
+# named link above the leaf's nearest branch link. The three floats are the
+# vertex in the driving link's 0x2501 frame (rigid vertices) or its position
+# along the link (deformable ones); the import does not need them.
+# Weights of a multi-link vertex are normalized by their sum. These rules
+# were checked against SMD exports of the same scenes and the stored rigid
+# offsets.
+
+PHYSIQUE = 0x00000100
+PHYSIQUE_SUPER_ID = 0x810
+_LINK_TOPOLOGY = "<HH4i"
+
+
+def _first(container, *path):
+    for chunk_id in path:
+        container = container.get_first(chunk_id) if container is not None else None
+    return container
+
+
+def _max_matrix(data):
+    """A MAX matrix saved as 16 floats (4 rows) or 12 floats (Matrix3 rows), as a 4x4."""
+    if data is None or len(data) not in (48, 52, 64):
+        return None
+    if len(data) == 64:
+        values = unpack_from("<16f", data)
+        rows = [values[index:index + 3] for index in range(0, 16, 4)]
+    else:
+        values = unpack_from("<12f", data)
+        rows = [values[index:index + 3] for index in range(0, 12, 3)]
+    if not all(isfinite(value) for row in rows for value in row):
+        return None
+    return Matrix([(*row, float(index == 3)) for index, row in enumerate(rows)]).transposed()
+
+
+class PhysiqueLink:
+    __slots__ = ("node", "parent", "child", "next", "previous", "matrix")
+
+    def __init__(self, node, topology, matrix):
+        self.node = node
+        self.parent, self.child, self.next, self.previous = topology
+        self.matrix = matrix
+
+
+def _link_matrix(data):
+    """A link node's transform at initialization, or None."""
+    matrix = _max_matrix(_bytes(_first(data, 0x2513), 0x3000))
+    if _invertible(matrix):
+        return matrix
+    frame = _max_matrix(_bytes(_first(data, 0x2501), 0x3000))
+    turn = _max_matrix(_bytes(_first(data, 0x2511), 0x03E8))
+    if not _invertible(frame) or not _invertible(turn):
+        return None
+    rotation = frame.to_3x3().normalized() @ turn.to_3x3().normalized().transposed()
+    return Matrix.Translation(frame.translation) @ rotation.to_4x4()
+
+
+def physique_links(modifier, references):
+    """One PhysiqueLink per reference slot."""
+    tree = _first(modifier, 0x2703, 0x2704)
+    records = [chunk for chunk in tree.children if chunk.types == 0x3204] if tree is not None else []
+    if not records or len(records) != len(references):
+        raise ValueError("Physique link table is missing or does not match its %d nodes" % len(references))
+    links = []
+    for index, record in enumerate(records):
+        data = _first(record, 0x3206)
+        topology = _bytes(data, 0x2500)
+        if topology is None or len(topology) < 20:
+            raise ValueError("Physique link %d has no topology" % index)
+        values = unpack_from(_LINK_TOPOLOGY, topology)[2:]
+        if any(not -1 <= value < len(records) for value in values):
+            raise ValueError("Physique link %d refers to a missing link" % index)
+        links.append(PhysiqueLink(references[index], values, _link_matrix(data)))
+    return links
+
+
+def _named_link(links, index):
+    """The link carrying a node for ``index``: itself, or a sibling of a branch link."""
+    if links[index].node is not None:
+        return index
+    for step in ("previous", "next"):
+        current = getattr(links[index], step)
+        for _ in range(len(links)):
+            if current < 0:
+                break
+            if links[current].node is not None:
+                return current
+            current = getattr(links[current], step)
+    return None
+
+
+def physique_driver(links, value):
+    """Index of the link whose node and initialization transform move ``value``."""
+    index = ~value if value < 0 else value
+    if not 0 <= index < len(links):
+        raise ValueError("Physique vertex refers to missing link %d" % index)
+    link = links[index]
+    if value >= 0:
+        return _named_link(links, link.parent if link.parent >= 0 else index)
+    if link.child < 0:
+        current, passed = link.parent, False
+        for _ in range(len(links)):
+            if current < 0:
+                break
+            if links[current].node is None:
+                passed = True
+            elif passed:
+                return current
+            current = links[current].parent
+    return _named_link(links, index)
+
+
+def _physique_local(application):
+    """The Physique local-data container of a modifier application."""
+    if application is None:
+        return None
+    if application.get_first(0x2512) is not None:
+        return application
+    return application.get_first(0x2500)
+
+
+def read_physique_weights(application, links):
+    """One {driving link index: normalized weight} row per vertex."""
+    table = _first(_physique_local(application), 0x2512, 0x2504)
+    if table is None:
+        raise ValueError("Physique vertex table is missing")
+    rows = []
+    for chunk in table.children:
+        if chunk.types == 0x2506:
+            data = _bytes(chunk, 0x0989)
+            count = unpack_from("<i", data)[0] if data is not None and len(data) >= 4 else -1
+            if count < 1 or len(data) != 4 + 20 * count:
+                raise ValueError("Physique vertex %d has an unsupported layout" % len(rows))
+            entries = [unpack_from("<i12xf", data, 4 + 20 * slot) for slot in range(count)]
+            if count == 1:
+                entries = [(entries[0][0], 1.0)]  # A single link's weight is not used.
+        elif chunk.types == 0x2503:
+            data = _bytes(chunk, 0x0988)
+            if data is None or len(data) != 16:
+                raise ValueError("Physique vertex %d has an unsupported layout" % len(rows))
+            entries = [(unpack_from("<i", data)[0], 1.0)]
+        else:
+            continue
+        weights = {}
+        for value, weight in entries:
+            if not isfinite(weight) or weight < 0.0:
+                raise ValueError("Physique vertex %d has an invalid weight" % len(rows))
+            driver = physique_driver(links, value)
+            if driver is None:
+                raise ValueError("Physique vertex %d has a link without a node" % len(rows))
+            weights[driver] = weights.get(driver, 0.0) + weight
+        total = sum(weights.values())
+        if total > 0.0:
+            rows.append({driver: weight / total for driver, weight in weights.items() if weight > 0.0})
+        else:
+            rows.append({driver: 1.0 / len(weights) for driver in weights})
+    header = _bytes(table, 0x2501)
+    if header is not None and len(header) >= 8 and unpack_from("<i", header, 4)[0] != len(rows):
+        raise ValueError("Physique vertex table is incomplete")
+    return rows
+
+
+def read_physique_binding(application, links, drivers, mesh_world, mesh_offset):
+    """{driving link: Blender world bind matrix}, or {} when none is saved.
+
+    As for Skin, 0x2510 is the mesh's object transform at initialization and
+    each link keeps its node transform from then (0x2513), so the bind is
+    mesh_world @ mesh_offset @ inverse(0x2510) @ link transform, the link
+    transform without its scale (see _without_node_scale).
+    """
+    mesh_bind = _max_matrix(_bytes(_physique_local(application), 0x2510))
+    if not _invertible(mesh_bind) or not _invertible(mesh_offset):
+        return {}
+    to_world = mesh_world @ mesh_offset @ mesh_bind.inverted()
+    binds = {}
+    for driver in drivers:
+        matrix = links[driver].matrix
+        if not _invertible(matrix):
+            return {}
+        rigid = Matrix.Translation(matrix.translation) @ matrix.to_3x3().normalized().to_4x4()
+        binds[driver] = to_world @ rigid
+    return binds
+
+
+def _without_node_scale(bind, target, global_matrix):
+    """``bind`` adjusted so the bone ignores its node's own scale, as Physique does.
+
+    Physique moves vertices with each link node's position and rotation
+    only. The bone follows the node's full transform G @ T @ R @ S (G being
+    the import's global matrix), so the node's scale S, taken as constant,
+    moves into the bind.
+    """
+    node_matrix = global_matrix.inverted_safe() @ target.matrix_world
+    return bind @ Matrix.Diagonal((*node_matrix.to_scale(), 1.0))
+
+
+def _place_at_init_pose(placements, global_matrix):
+    """Move objects to {object: MAX world matrix}, parents before children."""
+    def depth(obj):
+        count = 0
+        while obj.parent is not None and count < 10000:
+            obj, count = obj.parent, count + 1
+        return count
+
+    for obj in sorted(placements, key=depth):
+        obj.matrix_world = global_matrix @ placements[obj]
+
+
+def import_physiques(context, objects, get_guid, get_super_id, get_references,
+                     get_matrix_mesh_material, get_node_name, object_offset, rig=None,
+                     global_matrix=None, unposed=None):
+    """Weights and bind pose of every Physique modifier, on the shared rig.
+
+    Arguments are those of :func:`import_skins`; ``global_matrix`` is the
+    import's axis and scale matrix. ``unposed(node)`` is true for a node whose
+    imported transform is only a placeholder (Biped parts): a link node like
+    that is moved to the transform Physique saved for it at initialization,
+    so the mesh imports in that pose. Deformable vertices bend along
+    Physique's link splines in 3ds Max; here they follow the link's node
+    rigidly, as an SMD export would assign them.
+    """
+    rig = rig or SkinRig(context)
+    global_matrix = global_matrix if global_matrix is not None else Matrix.Identity(4)
+    jobs = []
+    placements = {}
+    for node, objs in objects.items():
+        msh = get_matrix_mesh_material(node)[1]
+        physiques = [
+            found for found in find_modifiers(msh, PHYSIQUE, get_guid, get_super_id, get_references)
+            if get_super_id(found[0]) == PHYSIQUE_SUPER_ID
+        ]
+        if not physiques:
+            continue
+        name = get_node_name(node)
+        if len(physiques) > 1:
+            note("Physique", "only the topmost of %d Physique modifiers was imported" % len(physiques), node=name)
+        modifier, application = physiques[0]
+        meshes = [obj for obj in objs if obj.type == 'MESH']
+        try:
+            if len(meshes) != 1:
+                raise ValueError("Physique needs exactly one imported mesh")
+            mesh = meshes[0]
+            links = physique_links(modifier, get_references(modifier))
+            rows = read_physique_weights(application, links)
+            if len(rows) != len(mesh.data.vertices):
+                raise ValueError("Physique has %d vertices, the imported mesh %d"
+                                 % (len(rows), len(mesh.data.vertices)))
+            drivers = set().union(*(row.keys() for row in rows))
+            if not drivers:
+                raise ValueError("Physique assigns no vertices")
+            targets = {}
+            for driver in drivers:
+                bone = links[driver].node
+                followed = next(iter(objects.get(bone) or ()), None)
+                if followed is None:
+                    raise ValueError("link %r was not imported" % get_node_name(bone))
+                targets[bone] = followed
+        except (RuntimeError, ValueError, IndexError) as exc:
+            note("Physique", "weights skipped: %s" % exc, node=name)
+            continue
+        if unposed is not None:
+            for link in links:
+                followed = next(iter(objects.get(link.node) or ()), None) if link.node is not None else None
+                if followed is not None and followed not in placements and unposed(link.node)                         and _invertible(link.matrix):
+                    placements[followed] = link.matrix
+        jobs.append((node, name, mesh, application, links, rows, drivers, targets))
+
+    if placements:
+        _place_at_init_pose(placements, global_matrix)
+        context.view_layer.update()
+
+    for node, name, mesh, application, links, rows, drivers, targets in jobs:
+        try:
+            binds = read_physique_binding(application, links, drivers, mesh.matrix_world, object_offset(node))
+            if binds:
+                # Several links can share a node (root links); keep the first.
+                by_node = {}
+                for driver in sorted(binds):
+                    bone = links[driver].node
+                    if bone not in by_node:
+                        by_node[bone] = _without_node_scale(binds[driver], targets[bone], global_matrix)
+                binds = by_node
+            else:
+                binds = {bone: target.matrix_world.copy() for bone, target in targets.items()}
+                note("Physique", "initial pose could not be read; the imported pose is the bind pose", node=name)
+            binds = {bone: rig.binds.get(bone, binds[bone]) for bone in targets}
+            rig.add_bones(targets, binds, get_node_name)
+            weights = []
+            for row in rows:
+                merged = {}
+                for driver, weight in row.items():
+                    bone = links[driver].node
+                    merged[bone] = merged.get(bone, 0.0) + weight
+                weights.append(merged)
+            rig.bind_skin(mesh, weights, "MAX Physique")
+        except (RuntimeError, ValueError, IndexError) as exc:
+            note("Physique", "weights skipped: %s" % exc, node=name)
+    if placements:
+        note("Physique", "%d Biped part(s) placed at the pose saved by Physique" % len(placements))
     return rig.armature
 
 
