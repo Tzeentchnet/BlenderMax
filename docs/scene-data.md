@@ -332,6 +332,13 @@ Relevant modifier class IDs are:
 | `0x72BA4E1F02DF2E3A` | Unwrap UVW (3ds Max 3) |
 | `0x72BA4F2902DF2E3A` | UnwrapUVW+ |
 | `0x0000000000000050` | Edit Mesh (3ds Max 3) |
+| `0x0000000025215824` | XForm |
+| `0x00000000000F8612` | Material |
+| `0x00000000000F8613` | Smooth |
+| `0x00000000000F8614` | Normal |
+| `0x0BE41A6E2D7E702B` | Symmetry |
+| `0x491D29A70D727B3E` | TurboSmooth |
+| `0x6D84E8D03B9B1A16` | Shell |
 
 BlenderMax imports the base object and then evaluates the stack from the
 bottom up. Edit Mesh and UVW Map are applied while the mesh still equals the
@@ -563,6 +570,36 @@ dropped on import. Across the ENV-paired scenes, every Unwrap-sourced object
 whose positions matched the export (84 objects, 3,051 corners) matched
 exactly. An Unwrap with fewer faces than the base mesh usually follows an
 Edit Mesh that deleted faces, and is skipped.
+
+### Object-space modifiers with parameter blocks
+
+These modifiers keep no ModApp payload; their settings are inline parameter
+values. Reference 0 is a legacy IParamBlock (`0x0008`) or a ParamBlock2
+(`0x0082`) whose `0x000A` / `0x100E` records hold the parameter ID
+(`uint16`), its type (`uint32`), and end in the 4-byte value; newer files
+store Material, Normal, and Smooth in a ParamBlock2 with the legacy indices. Gizmo
+controllers act in the ModApp `0x2510` modifier-context space, so a point
+`p` in object space becomes `inverse(C) * G * C * p` for the context matrix
+`C` and gizmo matrix `G`.
+
+| Modifier | Block | Parameters (index: meaning) | Other references |
+|---|---|---|---|
+| Material | legacy or ParamBlock2 | 0: 1-based material ID | — |
+| Normal | legacy or ParamBlock2 | 0: unify, 1: flip | — |
+| Smooth | legacy or ParamBlock2 | 0: auto smooth, 1: threshold in radians, 2: smoothing-group bits, 3: prevent indirect smoothing | — |
+| XForm | — | — | 0: gizmo PRS controller, 1: center Position controller |
+| Symmetry | ParamBlock2 | 0: axis (X, Y, Z), 1: slice, 2: weld seam, 3: weld threshold, 4: flip | 1: mirror gizmo PRS controller |
+| TurboSmooth | ParamBlock2 | 0: iterations, 1: use render iterations, 2: render iterations, 3: isoline display, 4: smooth result, 5: separate by materials, 6: separate by smoothing groups, 7: update mode | — |
+| Shell | ParamBlock2 | 0: inner amount, 1: outer amount, 3: segments; 2 and 4-20 are material, smoothing, and edge-mapping options | — |
+
+Symmetry mirrors across the gizmo plane where the chosen axis is zero.
+Without flip the slice keeps the positive side; with flip, the negative side.
+All 54 sliced Halo Symmetry modifiers whose input lay entirely on one side
+of the plane follow this rule. With slice off the whole input is kept and
+mirrored. In every observed XForm the center was zero; a moved
+center is not applied. MeshSmooth (`0x00007F9E00000032`, 31 ParamBlock2
+records) and Mirror (`0x511BBE75EF92AA7C`, PRS gizmo, parameters not inline)
+are not yet decoded.
 
 ### Edit Normals local data
 
@@ -810,8 +847,10 @@ faces.
 - More than one unnumbered `0x2394` channel group in one Editable Mesh.
 - Edit Mesh vertex/face creation, map-channel edits, the `0x4000` delta
   layout, and Edit Mesh on primitive or Editable Poly bases.
-- Sub-object selections that limit a UVW Map, and Unwrap UVW data on stacks
-  whose face list changes below the Unwrap without being evaluated.
+- Sub-object selections that limit a UVW Map, Material, Normal, or Smooth
+  modifier, and Unwrap UVW data on stacks whose face list changes below the
+  Unwrap without being evaluated.
+- MeshSmooth, Mirror, and Edit Poly modifiers; XForm with a moved center.
 - Exact renderer-material parity.
 - Procedural textures and renderer plug-in objects.
 - Robust Boolean operand/reference variants.

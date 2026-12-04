@@ -34,6 +34,9 @@ texture discovery, and researcher-facing format documentation.
 - Edit Mesh vertex moves, vertex and face deletions, rebuilt faces, and
   smoothing groups on Editable Mesh bases, evaluated bottom-up with the UVW
   Map and Unwrap modifiers around them.
+- XForm, Material, Normal, Smooth, and Symmetry modifiers baked into the
+  mesh; TurboSmooth as a Subdivision Surface modifier and Shell as a
+  Solidify modifier, so the base mesh stays editable.
 - Coincident double-sided faces are kept; only faces with invalid or
   repeated vertex indices are dropped, together with their per-face data.
 - Editable Mesh and Editable Poly smoothing masks, preserved as the
@@ -103,9 +106,18 @@ Support is necessarily class- and version-specific.
 
 - Unsupported or unknown plug-in object classes are skipped and listed in
   the import report.
-- Modifier stacks are evaluated bottom-up for Edit Mesh, UVW Map, and Unwrap
-  UVW only. Evaluation of geometry stops at the first other modifier; all
-  modifiers that were not applied are listed in the import report.
+- Modifier stacks are evaluated bottom-up for Edit Mesh, UVW Map, Unwrap
+  UVW, XForm, Material, Normal, Smooth, Symmetry, TurboSmooth, and Shell.
+  Evaluation of geometry stops at the first other modifier; all modifiers
+  that were not applied are listed in the import report. Once a TurboSmooth
+  or Shell becomes a Blender modifier, only further TurboSmooth or Shell
+  modifiers above it are reproduced.
+- Sub-object selections are not decoded: Material, Normal, and Smooth
+  modifiers change every face, and are skipped above an Edit Mesh. XForm with
+  a moved gizmo center, TurboSmooth separation by material or smoothing
+  group, Shell segments and edge options, MeshSmooth, Mirror, and Edit Poly
+  modifiers are not reproduced. TurboSmooth is capped at 3 viewport and 5
+  render levels.
 - Edit Mesh vertex/face creation and map edits, Edit Mesh on primitive or
   Editable Poly bases, and face selections that limit a UVW Map above an
   Edit Mesh are not reproduced.

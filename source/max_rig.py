@@ -289,6 +289,8 @@ class SkinRig:
                 group.add([index], weight, 'REPLACE')
         modifier = obj.modifiers.new(name="MAX Skin", type='ARMATURE')
         modifier.object = self.armature
+        # Skin deforms the base vertices, below TurboSmooth or Shell.
+        obj.modifiers.move(len(obj.modifiers) - 1, 0)
 
 
 def import_skins(context, objects, get_guid, get_super_id, get_references,

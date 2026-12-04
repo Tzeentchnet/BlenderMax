@@ -52,6 +52,7 @@ from .max_primitives import (
 )
 from . import max_report
 from .max_report import note
+from . import max_modifiers
 from . import max_normals
 from . import max_rig
 from . import max_scene_objects
@@ -167,7 +168,9 @@ face_sources = {}  # Blender mesh pointer -> (MAX face count, kept MAX face indi
 camera_sources = {}  # Blender camera object name -> (MAX camera object, class ID)
 offset_dict = {}  # object name -> MAX object offset kept outside the data (text)
 instance_meshes = {}  # (MAX object, material, offset) -> shared Blender mesh
-edit_mesh_outputs = set()  # pointers of meshes rebuilt by an Edit Mesh modifier
+edit_mesh_outputs = set()  # pointers of meshes no longer shaped like their base object
+material_slot_maps = {}  # Blender object pointer -> MAX material ID to slot map
+live_modifiers = {}  # Blender mesh pointer -> Blender modifiers to add to each user
 import_options = {"use_layers": True}
 parent_dict = {}  # MAX node -> parent node
 matrix_dict = {}  # MAX node -> local transform matrix
@@ -1979,6 +1982,13 @@ def adjust_multi_material(resolver, obj, mat):
     return slot_map
 
 
+def remember_slot_map(obj, slot_map):
+    """Keep a Multi/Sub-Object slot map for modifiers that set material IDs."""
+    if obj is not None and isinstance(slot_map, dict):
+        material_slot_maps[obj.as_pointer()] = slot_map
+    return slot_map
+
+
 def adjust_material(resolver, obj, mat):
     material = mtl_id = mtl_name = None
     if (mat is not None):
@@ -2343,6 +2353,9 @@ def apply_smoothing_groups(shape, smoothing_groups):
         )
         return shape
 
+    existing = shape.attributes.get("max_smoothing_group")
+    if existing is not None:
+        shape.attributes.remove(existing)
     attribute = shape.attributes.new(
         name="max_smoothing_group",
         type='INT',
@@ -2521,7 +2534,7 @@ def create_shape(context, settings, node, mesh, mat):
     obj = bpy.data.objects.new(meshname, meshobject)
     context.view_layer.active_layer_collection.collection.objects.link(obj)
     if ('MATERIAL' in obtypes):
-        material_slot_map = adjust_material(resolver, obj, mat)
+        material_slot_map = remember_slot_map(obj, adjust_material(resolver, obj, mat))
         if (len(mesh.mats) > 0):
             try:
                 material_indices = (
@@ -3053,18 +3066,24 @@ def apply_edit_mesh(obj, edit):
 def evaluate_stack(obj, stack, mod_apps, uv_enabled):
     """Evaluate supported modifiers bottom-up; return the stack indices used.
 
-    Edit Mesh and UVW Map are applied only while the mesh still equals the
-    stack's state at that point; after any modifier that is not evaluated,
-    geometry-dependent modifiers stop. Unwrap UVW replaces the whole channel
-    by face index, so it still applies whenever its faces match.
+    Modifiers are reproduced only while the mesh still equals the stack's
+    state at that point; after any modifier that is not evaluated,
+    geometry-dependent modifiers stop. ``ordered`` also requires MAX's
+    vertex and face order, which Edit Mesh needs; Unwrap UVW replaces the
+    whole channel by face index, so it applies whenever its faces match and
+    the order is still MAX's. Once a Blender modifier (TurboSmooth, Shell) is
+    added, only further Blender modifiers can follow it.
     """
     used = set()
-    exact = len(mod_apps) == len(stack)
+    shaped = ordered = len(mod_apps) == len(stack)
+    live = False
+    reordered = False  # vertex or face order no longer MAX's, whatever follows
+    edited = False  # an Edit Mesh below may limit later modifiers to a selection
     for index in range(len(stack) - 1, -1, -1):
         modifier = stack[index]
         uid = get_guid(modifier) if modifier is not None else None
         mod_app = mod_apps[index] if len(mod_apps) == len(stack) else None
-        if uid == EDIT_MESH_MODIFIER and exact and obj.type == 'MESH':
+        if uid == EDIT_MESH_MODIFIER and ordered and not live and obj.type == 'MESH':
             source = face_sources.get(obj.data.as_pointer())
             edit = (
                 get_edit_mesh(mod_app, len(obj.data.vertices), source[0])
@@ -3073,8 +3092,9 @@ def evaluate_stack(obj, stack, mod_apps, uv_enabled):
             )
             if edit is not None and apply_edit_mesh(obj, edit):
                 used.add(index)
+                edited = True
                 continue
-        elif uid == UVW_MAP_MODIFIER and exact:
+        elif uid == UVW_MAP_MODIFIER and shaped and not live:
             if not uv_enabled:
                 continue
             mapping = get_uvw_mapping(modifier, mod_app)
@@ -3085,12 +3105,125 @@ def evaluate_stack(obj, stack, mod_apps, uv_enabled):
         elif uid in UNWRAP_MODIFIERS:
             if not uv_enabled:
                 continue
-            unwrap = get_unwrap_uvs(modifier)
-            if unwrap is not None and apply_unwrap(obj, unwrap):
-                used.add(index)
+            if not live and not reordered:
+                unwrap = get_unwrap_uvs(modifier)
+                if unwrap is not None and apply_unwrap(obj, unwrap):
+                    used.add(index)
             continue
-        exact = False
+        elif uid in max_modifiers.BAKED and shaped and not live and obj.type == 'MESH':
+            result = apply_baked_modifier(obj, modifier, mod_app, uid, edited)
+            if result is not None:
+                used.add(index)
+                if result == 'REORDERED':
+                    ordered = False
+                    reordered = True
+                continue
+        elif uid in max_modifiers.LIVE and shaped and obj.type == 'MESH':
+            spec = get_live_modifier(obj, modifier, uid)
+            if spec is not None:
+                for message in max_modifiers.add_live(obj, spec):
+                    note("Modifier", message)
+                live_modifiers.setdefault(obj.data.as_pointer(), []).append(spec)
+                used.add(index)
+                live = reordered = True
+                continue
+        shaped = ordered = False
     return used
+
+
+def get_live_modifier(obj, modifier, uid):
+    """(class ID, settings) of a TurboSmooth or Shell, or None."""
+    params = get_primitive_parameters(modifier, get_references, get_reference)
+    if uid == max_modifiers.TURBOSMOOTH:
+        settings = max_modifiers.turbosmooth_settings(params)
+        if settings is None:
+            return None
+        if settings['smooth_result']:
+            max_modifiers.smooth_result(obj.data, apply_smoothing_groups)
+            edit_mesh_outputs.add(obj.data.as_pointer())
+    else:
+        settings = max_modifiers.shell_settings(params)
+        if settings is None or face_sources.get(obj.data.as_pointer()) is None:
+            return None  # primitives keep their size in the object scale
+    return uid, settings
+
+
+def get_modifier_values(refs):
+    """Inline values of a modifier's legacy IParamBlock or ParamBlock2."""
+    block = refs[0] if refs else None
+    uid = get_guid(block) if block is not None else None
+    if uid == LEGACY_PARAMBLOCK:
+        return get_paramblock_values(block)
+    if uid == 0x82:
+        return max_modifiers.paramblock2_values(block)
+    return None
+
+
+def apply_baked_modifier(obj, modifier, mod_app, uid, edited):
+    """Bake XForm, Material, Normal, Smooth or Symmetry into obj's mesh.
+
+    Returns None when not applied, 'REORDERED' when the mesh no longer has
+    MAX's vertex and face order, and 'APPLIED' otherwise. Sub-object
+    selections are not decoded: Material, Normal and Smooth affect every
+    face, and are skipped above an Edit Mesh, whose selection may limit them.
+    """
+    mesh = obj.data
+    refs = get_references(modifier)
+    if uid == max_modifiers.MATERIAL:
+        values = get_modifier_values(refs)
+        if edited or values is None:
+            return None
+        material_id = max_modifiers.material_id(values)
+        if material_id is None:
+            return None
+        slot_map = material_slot_maps.get(obj.as_pointer())
+        if slot_map is None:
+            # A single material: every face already uses it.
+            return 'APPLIED' if len(mesh.materials) <= 1 else None
+        indices = remap_material_indices(np.full(len(mesh.polygons), material_id), slot_map)
+        return 'APPLIED' if max_modifiers.apply_material(mesh, indices) else None
+    if uid in {max_modifiers.NORMAL, max_modifiers.SMOOTH}:
+        values = get_modifier_values(refs)
+        if edited or values is None:
+            return None
+        if uid == max_modifiers.NORMAL:
+            settings = max_modifiers.normal_settings(values)
+            if settings is None:
+                return None
+            max_modifiers.apply_normal(mesh, *settings)
+            edit_mesh_outputs.add(mesh.as_pointer())
+            return 'REORDERED' if any(settings) else 'APPLIED'
+        settings = max_modifiers.smooth_settings(values)
+        if settings is None:
+            return None
+        max_modifiers.apply_smooth(mesh, *settings, apply_smoothing_groups)
+        edit_mesh_outputs.add(mesh.as_pointer())
+        return 'APPLIED'
+    # XForm and Symmetry move vertices, which only primitives do not store in
+    # object space (their size lives in the object scale).
+    if face_sources.get(mesh.as_pointer()) is None:
+        return None
+    context = get_context_matrix(mod_app)
+    if uid == max_modifiers.XFORM:
+        if not refs or refs[0] is None:
+            return None
+        center = get_position(refs[1]) if len(refs) > 1 and refs[1] is not None else None
+        matrix = max_modifiers.xform_matrix(np.array(create_matrix(refs[0])), center, context)
+        if matrix is None:
+            note("Modifier", "XForm with a moved gizmo center not applied")
+            return None
+        max_modifiers.apply_xform(mesh, matrix)
+        edit_mesh_outputs.add(mesh.as_pointer())
+        return 'APPLIED'
+    settings = max_modifiers.symmetry_settings(get_primitive_parameters(modifier, get_references, get_reference))
+    if settings is None or len(refs) < 2:
+        return None
+    gizmo = np.array(create_matrix(refs[1])) if refs[1] is not None else np.eye(4)
+    frame = max_modifiers.symmetry_frame(gizmo, context)
+    if frame is None or not max_modifiers.apply_symmetry(mesh, frame, settings):
+        return None
+    edit_mesh_outputs.add(mesh.as_pointer())
+    return 'REORDERED'
 
 
 def apply_uvw_mappings(obj, mappings):
@@ -3178,7 +3311,7 @@ def create_plane(context, settings, node, plane, mat, mtx):
     if name is not None:
         obj.name = name.data
     if ('MATERIAL' in obtypes):
-        adjust_material(resolver, obj, mat)
+        remember_slot_map(obj, adjust_material(resolver, obj, mat))
     adjust_matrix(obj, mtx)
     created.append(obj)
     return created
@@ -3210,7 +3343,7 @@ def create_box(context, settings, node, box, mat, mtx):
         if name is not None:
             obj.name = name.data
         if ('MATERIAL' in obtypes):
-            adjust_material(resolver, obj, mat)
+            remember_slot_map(obj, adjust_material(resolver, obj, mat))
     else:
         obj = bpy.data.objects.new(name.data, None)
         context.view_layer.active_layer_collection.collection.objects.link(obj)
@@ -3241,7 +3374,7 @@ def create_sphere(context, settings, node, sphere, mat, mtx):
     if name is not None:
         obj.name = name.data
     if ('MATERIAL' in obtypes):
-        adjust_material(resolver, obj, mat)
+        remember_slot_map(obj, adjust_material(resolver, obj, mat))
     adjust_matrix(obj, mtx)
     created.append(obj)
     return created
@@ -3268,7 +3401,7 @@ def create_torus(context, settings, node, torus, mat, mtx):
     if name is not None:
         obj.name = name.data
     if ('MATERIAL' in obtypes):
-        adjust_material(resolver, obj, mat)
+        remember_slot_map(obj, adjust_material(resolver, obj, mat))
     adjust_matrix(obj, mtx)
     created.append(obj)
     return created
@@ -3298,7 +3431,7 @@ def create_cylinder(context, settings, node, cylinder, mat, mtx):
         if name is not None:
             obj.name = name.data
         if ('MATERIAL' in obtypes):
-            adjust_material(resolver, obj, mat)
+            remember_slot_map(obj, adjust_material(resolver, obj, mat))
     else:
         obj = bpy.data.objects.new(name.data, None)
         context.view_layer.active_layer_collection.collection.objects.link(obj)
@@ -3332,7 +3465,7 @@ def create_cone(context, settings, node, cone, mat, mtx):
     if name is not None:
         obj.name = name.data
     if ('MATERIAL' in obtypes):
-        adjust_material(resolver, obj, mat)
+        remember_slot_map(obj, adjust_material(resolver, obj, mat))
     adjust_matrix(obj, mtx)
     created.append(obj)
     return created
@@ -3348,7 +3481,7 @@ def create_geosphere(context, settings, node, geosphere, mat):
     obj = bpy.data.objects.new(get_node_name(node), shape)
     context.view_layer.active_layer_collection.collection.objects.link(obj)
     if 'MATERIAL' in obtypes:
-        adjust_material(resolver, obj, mat)
+        remember_slot_map(obj, adjust_material(resolver, obj, mat))
     return [obj]
 
 
@@ -3611,6 +3744,8 @@ def create_object(context, settings, node, transform):
     if shared is not None:
         obj = bpy.data.objects.new(nodename, shared)
         context.view_layer.active_layer_collection.collection.objects.link(obj)
+        for spec in live_modifiers.get(shared.as_pointer(), ()):
+            max_modifiers.add_live(obj, spec)
         created = [obj]
     else:
         created, uid = create_mesh(context, settings, node, msh, mat, prs)
@@ -3887,6 +4022,8 @@ def load(operator, context, files=None, directory="", filepath="", scale_objects
     offset_dict.clear()
     instance_meshes.clear()
     edit_mesh_outputs.clear()
+    material_slot_maps.clear()
+    live_modifiers.clear()
     max_report.clear()
     import_options["use_layers"] = use_layers
 
@@ -3963,6 +4100,8 @@ def load(operator, context, files=None, directory="", filepath="", scale_objects
         offset_dict.clear()
         instance_meshes.clear()
         edit_mesh_outputs.clear()
+        material_slot_maps.clear()
+        live_modifiers.clear()
         clear_texture_cache()
         active = context.view_layer.layer_collection.children.get(default_layer.name)
         if active is not None:
