@@ -71,6 +71,10 @@ texture discovery, and researcher-facing format documentation.
   Raytrace, V-Ray, and Corona material families where their native chunks are
   understood, including 3ds Max 3-era Standard materials that use legacy
   parameter blocks and Texmaps slots.
+- RGB Tint and Normal Bump texmaps followed to their Bitmap: the tint
+  multiplies the base-color image and Normal Bump drives the normal map at
+  its saved strength. A Checker texmap becomes a Checker Texture with its
+  two colors and UV tiling.
 - Multi/Sub-Object materials with preserved reference holes, sparse
   material-ID tables, and wrap-around of out-of-range dense IDs.
 - External texture lookup beside the MAX file, from an explicit texture root,
@@ -164,7 +168,10 @@ Support is necessarily class- and version-specific.
 
 - Renderer-specific materials are approximated with a Principled BSDF graph;
   exact V-Ray, Corona, Arnold, or legacy renderer parity is not possible.
-- Procedural textures, complex layered shader behavior, and
+- Procedural textures other than Checker, Checker sub-maps and soften,
+  texmap UV offset/tiling on Bitmaps, RGB Tint channel mixing (only the
+  diagonal is applied), Normal Bump flips and additional bump maps,
+  complex layered shader behavior, and
   renderer-specific camera or light parameters beyond those listed above are
   not reconstructed.
 - Missing external image files remain unresolved and must be relinked

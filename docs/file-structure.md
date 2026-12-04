@@ -144,7 +144,9 @@ combined = (Class_ID.PartB << 32) | Class_ID.PartA
 This allows constants from the 3ds Max SDK to be compared with the 64-bit
 values listed in the scene-data documentation.
 
-The DLL index points into `DllDirectory`. DLL names are useful provenance, but
+The DLL index counts the `0x2038` entries of `DllDirectory`, skipping its
+leading `0x21C0` version chunk; `-1` (`0xFFFFFFFF`) marks a class built into
+3ds Max. Some damaged files lack the stream entirely. DLL names are useful provenance, but
 they are not sufficient to decode an object: plug-in versions can serialize
 the same class differently.
 

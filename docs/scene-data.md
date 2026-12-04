@@ -760,6 +760,31 @@ of enabled slots; in a 10,619-container sample it matched the populated slots
 exactly except for one disabled map. `0x5100`-`0x510B` hold per-slot amounts.
 A legacy Bitmap (`0x0240`) stores its path in `0x5010 -> 0x1230`.
 
+### Texmap wrappers and Checker
+
+**Confirmed** on 174 Halo scenes (1,172 RGB Tint, 68 Normal Bump, 403
+Checker texmaps). Standard material slots hold these through the Texmaps
+container: RGB Tint almost always in diffuse (slot reference 3), Normal
+Bump always in bump (17), Checker mostly in diffuse.
+
+| Class ID | Texmap | References | ParamBlock2 parameters |
+|---|---|---|---|
+| `0x0224` | RGB Tint | 0 ParamBlock2, 1 map | 0-2: red, green, blue output colors; 3: map; 4: map on |
+| `0x63F6A014243E22C6` | Normal Bump | 0 ParamBlock2, 1 normal map, 2 bump map | 0: normal strength; 1: bump strength; 2-3: maps; 4-5: maps on; 6: method (0 tangent); 7-9: flip red, flip green, swap red/green |
+| `0x0200` | Checker | 0 Placement, 1 ParamBlock2, 2-3 sub-maps | 0: soften; 1-2: colors; 3-4: maps; 5-6: maps on |
+
+Checker shares class ID `0x0200` with the Multi/Sub-Object material; its
+superclass is `0x0C10` (texmap) instead of `0x0C00`. Its Placement (StdUVGen
+`0x0100`) holds a legacy parameter block whose indices 0-1 are the U/V
+offset and 2-3 the U/V tiling. 3ds Max shows 2 x 2 checker squares per
+tiling unit. Which color sits on the square at the UV origin is not yet
+confirmed; the importer places color 1 there.
+
+RGB Tint's output is `r * red + g * green + b * blue`. Every observed tint
+was diagonal; 148 were all black (unanimated, on marker and collision
+materials). In ParamBlock2 records, a color value is the record's final 12
+bytes (`0x000A` records have an 11-byte header, `0x000E` a 15-byte one).
+
 Property-block layouts for renderer materials are only partially understood.
 The importer extracts a common approximation: base color, specular color,
 roughness/shininess, metallic, opacity, emission, refraction/IOR, and selected
@@ -852,5 +877,6 @@ faces.
   Unwrap without being evaluated.
 - MeshSmooth, Mirror, and Edit Poly modifiers; XForm with a moved center.
 - Exact renderer-material parity.
-- Procedural textures and renderer plug-in objects.
+- Procedural textures other than Checker, texmap placement on Bitmaps, and
+  renderer plug-in objects.
 - Robust Boolean operand/reference variants.

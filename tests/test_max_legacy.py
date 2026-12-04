@@ -5,6 +5,7 @@ materials, UVW Map modifiers, and tolerant mesh/OLE handling."""
 
 from __future__ import annotations
 
+import io
 import struct
 import sys
 import unittest
@@ -205,6 +206,23 @@ class MeshRobustnessTests(unittest.TestCase):
         entry.append_kids(16)
 
         self.assertEqual(entry.kids, [])
+
+    def test_rejects_zeroed_ole_header(self):
+        with self.assertRaisesRegex(ValueError, "header signature"):
+            import_max.ImportMaxFile(io.BytesIO(bytes(2048)))
+
+    def test_dll_index_skips_directory_header(self):
+        header = SimpleNamespace(types=0x21C0)
+        entries = [SimpleNamespace(types=0x2038, name=name) for name in ("viewport", "mtl")]
+        material_class = SimpleNamespace(get_first=lambda types: SimpleNamespace(data=(1, 0x2, 0xC00)))
+        with patch.object(import_max, "read_chunks", return_value=[header, *entries]):
+            import_max.read_directory(None, "scene.max")
+        self.assertIs(import_max.get_dll(material_class).name, "mtl")
+
+    def test_missing_dll_directory_is_not_fatal(self):
+        with patch.object(import_max, "read_chunks", side_effect=FileNotFoundError("DllDirectory")):
+            import_max.read_directory(None, "scene.max")
+        self.assertEqual(import_max.DLL_DIR_LIST, [])
 
     def test_creates_marker_helper_as_empty(self):
         marker = Node(0x001E, guid=import_max.MARKER)

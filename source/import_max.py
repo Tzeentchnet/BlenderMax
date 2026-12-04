@@ -56,6 +56,7 @@ from . import max_modifiers
 from . import max_normals
 from . import max_rig
 from . import max_scene_objects
+from . import max_texmaps
 from .max_scene_objects import (
     CAMERA_TYPES,
     PHOTOMETRIC_SHAPES,
@@ -470,6 +471,8 @@ class ImportMaxFile:
         self._used_streams_fat = []
         self._used_streams_minifat = []
         header = self.fp.read(512)
+        if len(header) < 512 or header[:len(MAGIC)] != MAGIC:
+            raise ValueError("Not an Autodesk 3ds Max OLE scene (bad header signature)")
         fmt_header = '<8s16sHHHHHHLLLLLLLLLL'
         header_size = struct.calcsize(fmt_header)
         header1 = header[:header_size]
@@ -1153,8 +1156,15 @@ def get_scene_timing():
 
 
 def read_directory(maxfile, filename):
+    """DLL entries (0x2038) of the DllDirectory stream, which may be absent."""
     global DLL_DIR_LIST
-    DLL_DIR_LIST = read_chunks(maxfile, 'DllDirectory', ContainerChunk, DirectoryChunk)
+    try:
+        chunks = read_chunks(maxfile, 'DllDirectory', ContainerChunk, DirectoryChunk)
+    except FileNotFoundError:
+        note("File", "DllDirectory stream missing; plug-in DLL names unknown")
+        chunks = []
+    # Class entries index the DLL entries only, not the 0x21C0 version header.
+    DLL_DIR_LIST = [chunk for chunk in chunks if chunk.types == 0x2038]
 
 
 def read_video_postqueue(maxfile, filename):
@@ -1413,10 +1423,15 @@ def get_standard_material(refs):
             colors = refs[2]
             material = Material()
             parameter = get_references(colors)[0]
-            bitmap = get_bitmap(get_reference(texmap).get(3))
-            glossmap = get_bitmap(get_reference(texmap).get(7))
-            transmap = get_bitmap(get_reference(texmap).get(13))
-            normalmap = get_bitmap(get_reference(texmap).get(17))
+            slots = get_reference(texmap)
+            diffuse = set_texmap_extras(material, texmap_info(slots.get(3)))
+            bitmap = texmap_path(diffuse)
+            glossmap = texmap_path(texmap_info(slots.get(7)))
+            transmap = texmap_path(texmap_info(slots.get(13)))
+            bump = texmap_info(slots.get(17))
+            normalmap = texmap_path(bump)
+            if bump is not None and bump.normal_strength is not None:
+                material.set('strength', bump.normal_strength)
             material.set('ambient', get_color(parameter, 0x00))
             material.set('diffuse', get_color(parameter, 0x01))
             material.set('specular', get_color(parameter, 0x02))
@@ -1810,6 +1825,26 @@ def get_legacy_bitmap_path(bitmap):
         return None
 
 
+def texmap_info(texmap):
+    """Follow RGB Tint and Normal Bump to their Bitmap; decode a Checker."""
+    return max_texmaps.resolve(texmap, get_guid, get_super_id, get_references, get_paramblock_values)
+
+
+def texmap_path(info):
+    """Stored file path of the Bitmap a TexmapInfo leads to, or None."""
+    if info is None or info.bitmap is None:
+        return None
+    return get_legacy_bitmap_path(info.bitmap)
+
+
+def set_texmap_extras(material, info):
+    """Keep a diffuse slot's tint or checker on the material; return ``info``."""
+    if info is not None:
+        material.set('tint', info.tint)
+        material.set('checker', info.checker)
+    return info
+
+
 def get_legacy_texmap(texmaps, slot):
     """Return the enabled map in a legacy Texmaps slot, or None."""
     if texmaps is None or get_guid(texmaps) != LEGACY_TEXMAPS:
@@ -1847,10 +1882,11 @@ def get_legacy_standard_material(refs):
     ior = values.get(10)
     if ior is not None and ior > 0.0:
         material.set('refraction', ior)
-    bitmap = get_legacy_bitmap_path(get_legacy_texmap(texmaps, TEXMAP_DIFFUSE))
+    diffuse = set_texmap_extras(material, texmap_info(get_legacy_texmap(texmaps, TEXMAP_DIFFUSE)))
+    bitmap = texmap_path(diffuse)
     if bitmap:
         material.set('bitmap', bitmap)
-    transmap = get_legacy_bitmap_path(get_legacy_texmap(texmaps, TEXMAP_OPACITY))
+    transmap = texmap_path(texmap_info(get_legacy_texmap(texmaps, TEXMAP_OPACITY)))
     if transmap:
         material.set('transmap', transmap)
     return material
@@ -2066,6 +2102,7 @@ def adjust_material(resolver, obj, mat):
                 objMaterial = bpy.data.materials.new(matname)
             obj.data.materials.append(objMaterial)
             shader = PrincipledBSDFWrapper(objMaterial, is_readonly=False)
+            max_texmaps.detach_tint(shader)
             shader.base_color = objMaterial.diffuse_color[:3] = material.get('diffuse', (0.8, 0.8, 0.8))
             shader.specular_tint = objMaterial.specular_color[:3] = material.get('specular', (1, 1, 1))
             shader.specular = objMaterial.specular_intensity = material.get('glossines', 0.5)
@@ -2079,12 +2116,16 @@ def adjust_material(resolver, obj, mat):
             glossmap = material.get('glossmap', None)
             transmap = material.get('transmap', None)
             normalmap = material.get('normalmap', None)
+            has_base_image = False
             if (texname is not None):
                 image = resolver.load(str(texname))
                 if (image is not None):
                     if image.depth in {32, 16}:
                         image.alpha_mode = 'CHANNEL_PACKED'
                     shader.base_color_texture.image = image
+                    has_base_image = True
+            elif material.get('checker', None) is not None:
+                max_texmaps.add_checker(shader, material.get('checker'))
             if (shinmap is not None):
                 image = resolver.load(str(shinmap), data=True)
                 if (image is not None):
@@ -2111,6 +2152,9 @@ def adjust_material(resolver, obj, mat):
                         shader.alpha_texture.image = image
             if (transmap or shader.node_principled_bsdf.inputs["Alpha"].default_value < 1.0):
                 shader.material.surface_render_method = 'DITHERED'
+            tint = material.get('tint', None)
+            if has_base_image and tint is not None and tint != max_texmaps.IDENTITY_TINT:
+                max_texmaps.add_tint(shader, tint)
 
 
 def get_bezier_floats(pos, default=0.0):
@@ -3986,6 +4030,8 @@ def read(context, filename, mscale, obtypes, search, transform, texture_director
     settings = filename, obtypes, search, resolver
     max_report.begin_file(filename)
     with ImportMaxFile(filename) as maxfile:
+        if not any(entry is not None and entry.name == 'Scene' for entry in maxfile.direntries):
+            raise ValueError("MAX file has no Scene stream; it is empty or damaged: %s" % filename)
         read_class_data(maxfile, filename)
         read_config(maxfile, filename)
         file_animation_options = animation_options.copy()
