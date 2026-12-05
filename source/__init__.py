@@ -4,7 +4,7 @@
 
 
 __author__ = "BlenderMax contributors; Sebastian Sille; Jens M. Plonka; Philippe Lagadec"
-__version__ = "2.2.0"
+__version__ = "2.3.0"
 __date__ = "3 Dec 2026"
 
 
