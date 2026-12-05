@@ -52,6 +52,7 @@ from .max_primitives import (
 )
 from . import max_report
 from .max_report import note
+from . import max_editpoly
 from . import max_modifiers
 from . import max_normals
 from . import max_rig
@@ -3285,13 +3286,134 @@ def apply_edit_mesh(obj, edit):
     return True
 
 
-def evaluate_stack(obj, stack, mod_apps, uv_enabled):
+def edit_poly_state(mesh):
+    """A max_editpoly.PolyState of ``mesh``, whose vertices and faces are MAX's."""
+    count = len(mesh.vertices)
+    positions = np.empty(count * 3, dtype=np.float64)
+    mesh.vertices.foreach_get("co", positions)
+    loop_start = np.empty(len(mesh.polygons), dtype=np.int64)
+    loop_total = np.empty(len(mesh.polygons), dtype=np.int64)
+    mesh.polygons.foreach_get("loop_start", loop_start)
+    mesh.polygons.foreach_get("loop_total", loop_total)
+    loop_vertices = np.empty(len(mesh.loops), dtype=np.int64)
+    mesh.loops.foreach_get("vertex_index", loop_vertices)
+    materials = np.zeros(len(mesh.polygons), dtype=np.int32)
+    mesh.polygons.foreach_get("material_index", materials)
+    smoothing = np.zeros(len(mesh.polygons), dtype=np.int32)
+    groups = mesh.attributes.get("max_smoothing_group")
+    if groups is not None and groups.domain == 'FACE' and groups.data_type == 'INT':
+        groups.data.foreach_get("value", smoothing)
+    corners = [np.arange(start, start + total) for start, total in zip(loop_start, loop_total)]
+    faces = [loop_vertices[corner] for corner in corners]
+    state = max_editpoly.PolyState(positions, faces, corners, materials, smoothing.view(np.uint32))
+    state.has_smoothing = groups is not None
+    return state
+
+
+def edit_poly_material_slot(obj):
+    """Function mapping a 0-based MAX material ID to obj's material index."""
+    slot_map = material_slot_maps.get(obj.as_pointer())
+
+    def slot(material_id):
+        if slot_map is None:
+            # One material or none: every face already uses it.
+            return 0 if len(obj.data.materials) <= 1 else None
+        return int(remap_material_indices(np.array([material_id]), slot_map)[0])
+    return slot
+
+
+def apply_edit_poly(obj, mod_app, node_name, ordered=True):
+    """Replay an Edit Poly modifier's history on obj's mesh.
+
+    ``ordered`` says the mesh still has MAX's vertex and face order; without
+    it only a history that changes nothing is accepted. Returns 'APPLIED',
+    'REORDERED' (applied, but the output's element order is not known to be
+    MAX's) or None when the modifier is left out.
+    """
+    mesh = obj.data
+    source = face_sources.get(mesh.as_pointer())
+    local = mod_app.get_first(max_editpoly.LOCAL_DATA) if mod_app is not None else None
+    if local is None:
+        return None
+    try:
+        history = max_editpoly.read_history(local)
+        noop = history is not None and max_editpoly.is_noop(history, node_name)
+    except ValueError as exc:
+        note("Modifier", "Edit Poly not applied: %s" % exc)
+        return None
+    if history is None:
+        return None
+    if noop:
+        # The output equals the input; it is MAX's only if MAX saw the same mesh.
+        if not ordered or source is None:
+            return 'REORDERED'
+        return 'REORDERED' if max_editpoly.count_mismatch(edit_poly_state(mesh), history) else 'APPLIED'
+    # Primitives are rebuilt here, not read: their vertex order is not MAX's.
+    if not ordered or source is None:
+        return None
+    state = edit_poly_state(mesh)
+    moves_only = max_editpoly.moves_only(history)
+    if source[0] != len(mesh.polygons) and not moves_only:
+        # Degenerate faces were dropped on import: face selections no longer line up.
+        note("Modifier", "Edit Poly not applied: %d of %d MAX faces imported"
+             % (len(mesh.polygons), source[0]))
+        return None
+    if not state.has_smoothing and any(
+            op.id in (max_editpoly.OP_SET_SMOOTHING, max_editpoly.OP_AUTOSMOOTH)
+            and max_editpoly.acts(op) for op in history['operations']):
+        note("Modifier", "Edit Poly not applied: the mesh has no smoothing groups to edit")
+        return None
+    reason = max_editpoly.replay(state, history, node_name, edit_poly_material_slot(obj))
+    if reason is not None:
+        note("Modifier", "Edit Poly not applied: %s" % reason)
+        return None
+    if state.topology_changed:
+        rebuild_edit_poly_mesh(obj, state)
+    else:
+        mesh.vertices.foreach_set("co", state.positions.astype(np.float32).ravel())
+        mesh.polygons.foreach_set("material_index", state.materials)
+        if state.smoothing_changed:
+            apply_smoothing_groups(mesh, state.smoothing)
+        mesh.update()
+    edit_mesh_outputs.add(obj.data.as_pointer())
+    if moves_only and max_editpoly.count_mismatch(state, history):
+        # Moved in place, but MAX's mesh had other faces (joined triangles,
+        # faces dropped on import), so its face order is not ours.
+        return 'REORDERED'
+    return 'APPLIED'
+
+
+def rebuild_edit_poly_mesh(obj, state):
+    """Replace obj's mesh with the replayed Edit Poly output."""
+    mesh = obj.data
+    shape = Mesh3d()
+    shape.verts = state.positions.astype(np.float32).ravel()
+    new = draw_shape(mesh.name, shape, state.faces)
+    corner_loops = (np.concatenate(state.corners) if state.corners
+                    else np.empty(0, dtype=np.int64))
+    copy_corner_data(mesh, new, corner_loops)
+    for material in mesh.materials:
+        new.materials.append(material)
+    new.update(calc_edges=True)
+    if state.face_count:
+        new.polygons.foreach_set("material_index", state.materials)
+    if state.has_smoothing:
+        apply_smoothing_groups(new, state.smoothing)
+    new.update()
+    face_sources[new.as_pointer()] = (state.face_count, np.arange(state.face_count))
+    edit_mesh_outputs.add(new.as_pointer())
+    obj.data = new
+    face_sources.pop(mesh.as_pointer(), None)
+    bpy.data.meshes.remove(mesh)
+
+
+def evaluate_stack(obj, stack, mod_apps, uv_enabled, node_name=None):
     """Evaluate supported modifiers bottom-up; return the stack indices used.
 
     Modifiers are reproduced only while the mesh still equals the stack's
     state at that point; after any modifier that is not evaluated,
     geometry-dependent modifiers stop. ``ordered`` also requires MAX's
-    vertex and face order, which Edit Mesh needs; Unwrap UVW replaces the
+    vertex and face order, which Edit Mesh and Edit Poly need; Unwrap UVW replaces the
     whole channel by face index, so it applies whenever its faces match and
     the order is still MAX's. Once a Blender modifier (TurboSmooth, Shell) is
     added, only further Blender modifiers can follow it.
@@ -3315,6 +3437,14 @@ def evaluate_stack(obj, stack, mod_apps, uv_enabled):
             if edit is not None and apply_edit_mesh(obj, edit):
                 used.add(index)
                 edited = True
+                continue
+        elif uid == max_editpoly.EDIT_POLY and shaped and not live and obj.type == 'MESH':
+            result = apply_edit_poly(obj, mod_app, node_name, ordered)
+            if result is not None:
+                used.add(index)
+                edited = True
+                if result == 'REORDERED':
+                    ordered = False
                 continue
         elif uid == UVW_MAP_MODIFIER and shaped and not live:
             if not uv_enabled:
@@ -3485,7 +3615,7 @@ def create_shell(context, settings, node, shell, mat, mtx):
         # them bottom-up and reports which ones it could reproduce.
         applied = None
         for obj in created:
-            used = evaluate_stack(obj, stack, mod_apps, 'UV' in settings[1])
+            used = evaluate_stack(obj, stack, mod_apps, 'UV' in settings[1], get_node_name(node))
             applied = used if applied is None else applied & used
         applied = applied or set()
         modifiers = [

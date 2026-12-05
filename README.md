@@ -38,6 +38,9 @@ texture discovery, and researcher-facing format documentation.
 - Edit Mesh vertex moves, vertex and face deletions, rebuilt faces, and
   smoothing groups on Editable Mesh bases, evaluated bottom-up with the UVW
   Map and Unwrap modifiers around them.
+- Edit Poly modifiers whose saved history holds only vertex moves, vertex and
+  face deletions, material IDs and smoothing groups, replayed on the
+  incoming mesh and checked against the element counts MAX saved.
 - XForm, Material, Normal, Smooth, and Symmetry modifiers baked into the
   mesh; TurboSmooth and MeshSmooth as a Subdivision Surface modifier and
   Shell as a Solidify modifier, so the base mesh stays editable.
@@ -126,9 +129,9 @@ Support is necessarily class- and version-specific.
   as empties with a `max_class` property, so their name, transform and
   children survive; other unsupported classes are skipped. Both are listed
   in the import report.
-- Modifier stacks are evaluated bottom-up for Edit Mesh, UVW Map, Unwrap
-  UVW, XForm, Material, Normal, Smooth, Symmetry, TurboSmooth, MeshSmooth,
-  and Shell.
+- Modifier stacks are evaluated bottom-up for Edit Mesh, Edit Poly, UVW Map,
+  Unwrap UVW, XForm, Material, Normal, Smooth, Symmetry, TurboSmooth,
+  MeshSmooth, and Shell.
   Evaluation of geometry stops at the first other modifier; all modifiers
   that were not applied are listed in the import report. Once a TurboSmooth,
   MeshSmooth or Shell becomes a Blender modifier, only further modifiers of
@@ -138,11 +141,17 @@ Support is necessarily class- and version-specific.
   a moved gizmo center, TurboSmooth separation by material or smoothing
   group, MeshSmooth's Classic and Quad Output methods (subdivided as
   Catmull-Clark), smoothness below 1 and render iterations, Shell segments
-  and edge options, Mirror, and Edit Poly modifiers are not reproduced.
+  and edge options, and Mirror modifiers are not reproduced.
   TurboSmooth and MeshSmooth are capped at 3 viewport and 5 render levels.
 - Edit Mesh vertex/face creation and map edits, Edit Mesh on primitive or
   Editable Poly bases, and face selections that limit a UVW Map above an
   Edit Mesh are not reproduced.
+- An Edit Poly is applied only if every operation in its history is one of
+  the decoded ones (see [scene data](docs/scene-data.md#edit-poly-modifier));
+  extrude, chamfer, bevel, weld, connect, cut, attach, clone and the other
+  modeling operations leave the modifier unapplied and reported. Edit Poly on
+  primitive bases, and edits to a selection of faces over an Editable Mesh
+  base (whose triangles MAX joins into polygons first), are not reproduced.
 - Unwrap UVW is skipped on primitive bases and when unevaluated modifiers
   below it change the face count.
 - UVW Map spherical, shrink-wrap, and face projections are not evaluated.
@@ -160,8 +169,8 @@ Support is necessarily class- and version-specific.
   Orientation/LookAt constraints only as well as those bones are imported.
   Bezier Morpher weight keys use Blender's automatic handles, and progressive
   or vertex-selection Morpher channels are skipped.
-- Edit Normals is skipped when an Edit Mesh or another modifier that changes
-  topology sits below it.
+- Edit Normals is skipped when an Edit Mesh, Edit Poly or another modifier
+  that changes topology sits below it.
 - Sliced Tube and Capsule primitives are built whole, without the slice;
   both are listed in the import report.
 - Text objects use the stored string, size, and font name; MAX's own glyph

@@ -374,6 +374,7 @@ Relevant modifier class IDs are:
 | `0x72BA4E1F02DF2E3A` | Unwrap UVW (3ds Max 3) |
 | `0x72BA4F2902DF2E3A` | UnwrapUVW+ |
 | `0x0000000000000050` | Edit Mesh (3ds Max 3) |
+| `0x71A075B779AA6E1D` | Edit Poly |
 | `0x0000000025215824` | XForm |
 | `0x00000000000F8612` | Material |
 | `0x00000000000F8613` | Smooth |
@@ -384,7 +385,7 @@ Relevant modifier class IDs are:
 | `0x6D84E8D03B9B1A16` | Shell |
 
 BlenderMax imports the base object and then evaluates the stack from the
-bottom up. Edit Mesh and UVW Map are applied while the mesh still equals the
+bottom up. Edit Mesh, Edit Poly and UVW Map are applied while the mesh still equals the
 stack's state at that point, that is, while every modifier below them was
 evaluated. Unwrap UVW replaces the whole channel by face index, so it is
 applied whenever its face count matches the current mesh. Evaluation of
@@ -585,6 +586,65 @@ unknown operation chunk. A `0x2760` array shorter than the vertex count also
 occurs; padding it with zero offsets was wrong for most checked objects, so
 such data is rejected. The stored counts are compared before any array is
 sized from them, because corrupt counts occur.
+
+### Edit Poly modifier
+
+**Observed** on 296 Edit Poly modifiers in 31 Halo scenes;
+not confirmed with synthetic files. Unlike Edit Mesh, Edit Poly saves no
+result: its ModApp `0x2512` holds the operations committed so far, oldest
+first, and MAX replays them on the incoming mesh.
+
+| Chunk | Content |
+|---:|---|
+| `0x0230` | `uint32` operation ID; starts an operation |
+| `0x0234` -> `0x0600` | The operation's settings (below) |
+| `0x0238` | The operation's own data, for some operations |
+| `0x0200` / `0x0210` / `0x0220` -> `0x2700` | Output vertex / edge / face selection |
+| `0x0224` / `0x0228` -> `0x2700` | Output vertex / face bit arrays; **Unknown** (hidden?) |
+| `0x0260` | `uint32` ID of the uncommitted current operation |
+| `0x0268` | Its data; empty in all but one observed file |
+
+Inside `0x0600`, `0x0400` holds the selection the operation acted on as a
+`0x2700` bit array (absent for operations without one), and each `0x0410` is
+8 bytes: a modifier ParamBlock2 ID and the 4-byte value the operation used.
+A `0x2700` bit array is a `uint32` bit count followed by the bits, least
+significant first, padded to 32- or 64-bit words.
+
+The bit counts of each selection are the element counts at that step, and
+the output selections give the final vertex, edge and face counts. These
+make the history checkable: the counts must follow from every operation.
+
+| ID | Operation | Evidence |
+|---:|---|---|
+| 10 | Delete vertices; parameter 26 removes vertices left without faces | Vertex selection; the count falls by the selection plus newly isolated vertices |
+| 11 | Delete faces; parameter 26 as above | Face selection; the next face selection is shorter by exactly the selected count |
+| 53 | Transform | `0x0238` repeats `0x12C3` (`uint32` vertex count), `0x12C4` (one object-space Point3 offset per vertex) and `0x12C5` (UTF-16 node name) per node |
+| 68 | Auto smooth; parameter 55 threshold (45 degrees) | Face selection |
+| 69 | Set smoothing groups: parameter 56 bits set, 57 bits cleared | Face selection |
+| 70 | Set material ID; parameter 58, 0-based | Face selection; 0 occurs, so it is not 1-based |
+
+Other IDs, with their inferred meaning and parameters, are not replayed:
+9 (cap?), 13, 21 (slice: two plane matrices), 22 (weld vertices, parameter 27
+threshold, default 0.1), 34 (parameter 35 amount), 35 (cut, `0x0840`), 41,
+43 (extrude, parameter 31 type), 44, 50, 54 (remove edge), 58 (attach: a
+complete Editable Poly mesh in `0x0E00`), 59 (target weld: vertex pairs in
+`0x06C0`/`0x06C4`), 65 (clone faces), 80 (relax, parameters 72-75), 81
+(`0x1235` vertex count, `0x1236` per-vertex records), 82 (bridge?). Op 65 on
+`k` faces appends `n` vertices and `k` faces, and the next transform moves
+exactly the appended vertex range; the order of the appended vertices is not
+yet known, so it is not replayed.
+
+The transform offsets match their node: a forge platform's physics box,
+moved only by Edit Poly transforms, comes out with the bounds of the
+separately modelled collision mesh.
+
+BlenderMax replays a history only when every operation is one of the
+decoded ones and the mesh still has MAX's vertex and face order. Each
+selection must match the element count at its step, the result must match
+the saved output counts, and an uncommitted operation with data stops the
+replay. Operations on an empty selection, and transforms that move nothing,
+change nothing; a history made only of those is accepted on any incoming mesh.
+Material IDs map to slots through the object's Multi/Sub material.
 
 ### Unwrap UVW modifier
 
@@ -1050,7 +1110,8 @@ faces.
 - Sub-object selections that limit a UVW Map, Material, Normal, or Smooth
   modifier, and Unwrap UVW data on stacks whose face list changes below the
   Unwrap without being evaluated.
-- MeshSmooth, Mirror, and Edit Poly modifiers; XForm with a moved center.
+- Mirror; Edit Poly modeling operations other than vertex moves, deletions,
+  material IDs and smoothing groups; XForm with a moved center.
 - Skin, Physique or Morpher on an XRef source object.
 - Exact renderer-material parity.
 - Procedural textures other than Checker, Bitmap U/V angles and
