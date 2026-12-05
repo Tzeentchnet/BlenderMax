@@ -39,8 +39,9 @@ texture discovery, and researcher-facing format documentation.
   smoothing groups on Editable Mesh bases, evaluated bottom-up with the UVW
   Map and Unwrap modifiers around them.
 - Edit Poly modifiers whose saved history holds only vertex moves, vertex and
-  face deletions, material IDs and smoothing groups, replayed on the
-  incoming mesh and checked against the element counts MAX saved.
+  face deletions, flipped faces, connected vertices, material IDs and
+  smoothing groups, replayed on the incoming mesh and checked against the
+  element counts MAX saved.
 - XForm, Material, Normal, Smooth, and Symmetry modifiers baked into the
   mesh; TurboSmooth and MeshSmooth as a Subdivision Surface modifier and
   Shell as a Solidify modifier, so the base mesh stays editable.
@@ -148,8 +149,11 @@ Support is necessarily class- and version-specific.
   Edit Mesh are not reproduced.
 - An Edit Poly is applied only if every operation in its history is one of
   the decoded ones (see [scene data](docs/scene-data.md#edit-poly-modifier));
-  extrude, chamfer, bevel, weld, connect, cut, attach, clone and the other
-  modeling operations leave the modifier unapplied and reported. Edit Poly on
+  extrude, chamfer, bevel, weld, edge connect, cut, attach, clone and the
+  other modeling operations leave the modifier unapplied and reported.
+  Connected vertices split faces in an order MAX may not share, so face
+  edits after them, and modifiers above that need MAX's face order, are not
+  reproduced. Edit Poly on
   primitive bases, and edits to a selection of faces over an Editable Mesh
   base (whose triangles MAX joins into polygons first), are not reproduced.
 - Unwrap UVW is skipped on primitive bases and when unevaluated modifiers

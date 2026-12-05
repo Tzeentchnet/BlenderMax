@@ -614,25 +614,45 @@ The bit counts of each selection are the element counts at that step, and
 the output selections give the final vertex, edge and face counts. These
 make the history checkable: the counts must follow from every operation.
 
-| ID | Operation | Evidence |
-|---:|---|---|
-| 10 | Delete vertices; parameter 26 removes vertices left without faces | Vertex selection; the count falls by the selection plus newly isolated vertices |
-| 11 | Delete faces; parameter 26 as above | Face selection; the next face selection is shorter by exactly the selected count |
-| 53 | Transform | `0x0238` repeats `0x12C3` (`uint32` vertex count), `0x12C4` (one object-space Point3 offset per vertex) and `0x12C5` (UTF-16 node name) per node |
-| 68 | Auto smooth; parameter 55 threshold (45 degrees) | Face selection |
-| 69 | Set smoothing groups: parameter 56 bits set, 57 bits cleared | Face selection |
-| 70 | Set material ID; parameter 58, 0-based | Face selection; 0 occurs, so it is not 1-based |
+Operation IDs are the SDK's `epolyModButtonOp` enum and parameter IDs its
+`epolyModParameters` enum (`iEPolyMod.h`, 3ds Max 2012 SDK, values by
+declaration order). Every ID observed in the corpus behaves as its SDK name
+says, and every parameter an operation saves is one the SDK names for it.
 
-Other IDs, with their inferred meaning and parameters, are not replayed:
-9 (cap?), 13, 21 (slice: two plane matrices), 22 (weld vertices, parameter 27
-threshold, default 0.1), 34 (parameter 35 amount), 35 (cut, `0x0840`), 41,
-43 (extrude, parameter 31 type), 44, 50, 54 (remove edge), 58 (attach: a
-complete Editable Poly mesh in `0x0E00`), 59 (target weld: vertex pairs in
-`0x06C0`/`0x06C4`), 65 (clone faces), 80 (relax, parameters 72-75), 81
-(`0x1235` vertex count, `0x1236` per-vertex records), 82 (bridge?). Op 65 on
+| ID | SDK name | Replayed as | Evidence |
+|---:|---|---|---|
+| 10 | `ep_op_delete_vertex` | Delete vertices; parameter 26 (`epm_delete_isolated_verts`) removes vertices left without faces | Vertex selection; the count falls by the selection plus newly isolated vertices |
+| 11 | `ep_op_delete_face` | Delete faces; parameter 26 as above | Face selection; the next face selection is shorter by exactly the selected count |
+| 30 | `ep_op_flip_face` | Reverse the selected faces' winding | Face selection, no parameters; counts unchanged |
+| 31 | `ep_op_flip_element` | Reverse every face connected to a selected face | Face selection, no parameters; counts unchanged |
+| 44 | `ep_op_connect_vertex` | Split each face between its two selected vertices | Vertex selection, no parameters; the vertex count is unchanged |
+| 53 | `ep_op_transform` | Move vertices | `0x0238` repeats `0x12C3` (`uint32` vertex count), `0x12C4` (one object-space Point3 offset per vertex) and `0x12C5` (UTF-16 node name) per node |
+| 65 | `ep_op_clone_face` | Only with no face selected | `k` selected faces append `k` faces and their vertices |
+| 68 | `ep_op_autosmooth` | Only with no face selected; parameter 55 threshold | Face selection |
+| 69 | `ep_op_smooth` | Set smoothing groups: parameter 56 bits set, 57 bits cleared | Face selection |
+| 70 | `ep_op_set_material` | Set material ID; parameter 58, 0-based | Face selection; 0 occurs, so it is not 1-based |
+
+Connect vertex splits a face into the part from the first selected corner to
+the second, kept in place, and the rest, appended. MAX's order for the two
+parts is not known, so after a split no later operation may select faces,
+and the result does not count as MAX's face order. A face with more than two
+selected vertices is not replayed.
+
+Other operations observed, with the data they save, are not replayed:
+9 `cap`, 13 `detach_face`, 17 `collapse_edge`, 21 `slice_face` (two plane
+`Matrix3` chunks `0x03E8`), 22 `weld_vertex` (parameter 27 threshold,
+default 0.1), 34 `chamfer_edge` (parameters 35 amount, 86 segments, 101
+open), 35 `cut` (`0x0840`), 41 `extrude_face` (36 type, 37 height),
+43 `connect_edge` (31 segments), 49 `remove_vertex`, 50 `remove_edge`,
+54 `delete_edge`, 58 `attach` (a complete Editable Poly mesh in `0x0E00`),
+59 `target_weld_vertex` (vertex pairs in `0x06C0`/`0x06C4`), 64
+`clone_edge`, 66 `insert_vertex_edge`, 76-78 `make_planar_x/y/z`, 79
+`turn_edge`, 80 `relax` (parameters 72-75), 81 `paint_deform` (`0x1235`
+vertex count, `0x1236` per-vertex records), 82 `bridge_edge`. Clone face on
 `k` faces appends `n` vertices and `k` faces, and the next transform moves
 exactly the appended vertex range; the order of the appended vertices is not
-yet known, so it is not replayed.
+yet known. Detach face sometimes appends the selected faces and sometimes
+leaves every count unchanged.
 
 The transform offsets match their node: a forge platform's physics box,
 moved only by Edit Poly transforms, comes out with the bounds of the

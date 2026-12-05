@@ -3280,9 +3280,7 @@ def apply_edit_mesh(obj, edit):
     new.update()
     face_sources[new.as_pointer()] = (len(edit["alive_faces"]), np.asarray(kept, dtype=np.int64))
     edit_mesh_outputs.add(new.as_pointer())
-    obj.data = new
-    face_sources.pop(mesh.as_pointer(), None)
-    bpy.data.meshes.remove(mesh)
+    replace_mesh(obj, new)
     return True
 
 
@@ -3376,11 +3374,28 @@ def apply_edit_poly(obj, mod_app, node_name, ordered=True):
             apply_smoothing_groups(mesh, state.smoothing)
         mesh.update()
     edit_mesh_outputs.add(obj.data.as_pointer())
+    if not state.face_order_known:
+        # Split faces were appended in an order MAX may not share.
+        return 'REORDERED'
     if moves_only and max_editpoly.count_mismatch(state, history):
         # Moved in place, but MAX's mesh had other faces (joined triangles,
         # faces dropped on import), so its face order is not ours.
         return 'REORDERED'
     return 'APPLIED'
+
+
+def replace_mesh(obj, new):
+    """Give obj the rebuilt mesh ``new``, under the old mesh's name.
+
+    The old mesh is removed unless another object still uses it.
+    """
+    mesh = obj.data
+    name = mesh.name
+    obj.data = new
+    if mesh.users == 0:
+        face_sources.pop(mesh.as_pointer(), None)
+        bpy.data.meshes.remove(mesh)
+        new.name = name
 
 
 def rebuild_edit_poly_mesh(obj, state):
@@ -3402,9 +3417,7 @@ def rebuild_edit_poly_mesh(obj, state):
     new.update()
     face_sources[new.as_pointer()] = (state.face_count, np.arange(state.face_count))
     edit_mesh_outputs.add(new.as_pointer())
-    obj.data = new
-    face_sources.pop(mesh.as_pointer(), None)
-    bpy.data.meshes.remove(mesh)
+    replace_mesh(obj, new)
 
 
 def evaluate_stack(obj, stack, mod_apps, uv_enabled, node_name=None):

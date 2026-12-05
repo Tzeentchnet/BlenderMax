@@ -219,9 +219,70 @@ class ReplayTests(unittest.TestCase):
         self.assertEqual(reason, "result has 8 vertices; MAX saved 9")
 
     def test_unknown_operation_is_reported(self):
-        history = ep.read_history(local_data([operation(65, [True, False, False])], (8, 10, 3)))
+        history = ep.read_history(local_data([operation(22, [True] + [False] * 7, {27: 0.1})], (8, 10, 3)))
         self.assertFalse(ep.is_noop(history, "Strip"))
-        self.assertEqual(ep.replay(strip_state(), history, "Strip", no_slot), "operations 65 not reproduced")
+        self.assertEqual(ep.replay(strip_state(), history, "Strip", no_slot), "operations 22 not reproduced")
+
+    def test_clone_faces_is_replayed_only_without_a_selection(self):
+        history = ep.read_history(local_data([operation(ep.OP_CLONE_FACES, [False] * 3)], (8, 10, 3)))
+        self.assertTrue(ep.is_noop(history, "Strip"))
+        self.assertIsNone(ep.replay(strip_state(), history, "Strip", no_slot))
+        history = ep.read_history(local_data([operation(ep.OP_CLONE_FACES, [True, False, False])], (12, 14, 4)))
+        self.assertFalse(ep.is_noop(history, "Strip"))
+        self.assertEqual(ep.replay(strip_state(), history, "Strip", no_slot), "cloning 1 selected faces")
+
+    def test_flip_face_reverses_winding_and_corners(self):
+        state, reason = self._replay([operation(ep.OP_FLIP_FACE, [False, True, False])], (8, 10, 3))
+        self.assertIsNone(reason)
+        self.assertEqual(state.faces[1].tolist(), [2, 3, 5, 4])
+        self.assertEqual(state.corners[1].tolist(), [4, 7, 6, 5])
+        self.assertEqual(state.faces[0].tolist(), [0, 2, 3, 1])
+        self.assertTrue(state.topology_changed)
+
+    def test_flip_element_flips_every_connected_face(self):
+        positions = [(x, y, 0.0) for x in range(4) for y in (0, 1)] + [(9, 0, 0), (9, 1, 0), (10, 0, 0)]
+        faces = [(2 * i, 2 * i + 2, 2 * i + 3, 2 * i + 1) for i in range(3)] + [(8, 10, 9)]
+        corners = [np.arange(4 * i, 4 * i + 4) for i in range(3)] + [np.arange(12, 15)]
+        state = ep.PolyState(positions, faces, corners, [0] * 4, [1] * 4)
+        state, reason = self._replay(
+            [operation(ep.OP_FLIP_ELEMENT, [True, False, False, False])], (11, 13, 4), state)
+        self.assertIsNone(reason)
+        self.assertEqual([face.tolist() for face in state.faces],
+                         [[0, 1, 3, 2], [2, 3, 5, 4], [4, 5, 7, 6], [8, 10, 9]])
+
+    def test_connect_vertex_splits_the_shared_face(self):
+        state = ep.PolyState([(0, 0, 0), (1, 0, 0), (2, 0, 0), (2, 1, 0), (1, 1, 0), (0, 1, 0)],
+                             [(0, 1, 2, 3, 4, 5)], [np.arange(6)], [3], [2])
+        selection = [False, True, False, False, True, False]
+        state, reason = self._replay([operation(ep.OP_CONNECT_VERTEX, selection)], (6, 7, 2), state)
+        self.assertIsNone(reason)
+        self.assertEqual([face.tolist() for face in state.faces], [[1, 2, 3, 4], [4, 5, 0, 1]])
+        self.assertEqual([corner.tolist() for corner in state.corners], [[1, 2, 3, 4], [4, 5, 0, 1]])
+        self.assertEqual(state.materials.tolist(), [3, 3])
+        self.assertEqual(state.smoothing.tolist(), [2, 2])
+        self.assertFalse(state.face_order_known)
+
+    def test_connect_vertex_on_an_edge_changes_nothing(self):
+        selection = [False] * 8
+        selection[2] = selection[3] = True
+        state, reason = self._replay([operation(ep.OP_CONNECT_VERTEX, selection)], (8, 10, 3))
+        self.assertIsNone(reason)
+        self.assertFalse(state.topology_changed)
+        self.assertTrue(state.face_order_known)
+
+    def test_faces_cannot_be_selected_after_a_connect(self):
+        selection = [False] * 8
+        selection[0] = selection[3] = True
+        state, reason = self._replay([
+            operation(ep.OP_CONNECT_VERTEX, selection),
+            operation(ep.OP_SET_MATERIAL, [True, False, False, False], {ep.PARAM_MATERIAL: 0}),
+        ], (8, 11, 4), slot=lambda material_id: 0)
+        self.assertEqual(reason, "operation 70 selects faces whose order is not known")
+
+    def test_connect_with_three_vertices_in_a_face_is_not_replayed(self):
+        selection = [True, False, True, True, False, False, False, False]
+        state, reason = self._replay([operation(ep.OP_CONNECT_VERTEX, selection)], (8, 11, 4))
+        self.assertEqual(reason, "connecting 3 vertices of one face")
 
     def test_pending_operation_with_data_is_not_replayed(self):
         history = ep.read_history(local_data([], (8, 10, 3), pending=(81, [Node(0x1235, data=u32(8))])))
@@ -289,6 +350,26 @@ class StackTests(unittest.TestCase):
         local = local_data([transform(offsets)], (8, 6, 2))
         self.assertEqual(import_max.apply_edit_poly(obj, Node(0x2500, [local]), "Strip"), 'REORDERED')
         self.assertEqual(obj.data.vertices[0].co.z, 1.0)
+
+    def test_rebuilt_mesh_keeps_its_name_and_spares_shared_meshes(self):
+        obj = self._object()
+        name = obj.data.name
+        local = local_data([operation(ep.OP_FLIP_FACE, [True, False, False])], (8, 10, 3))
+        self.assertEqual(import_max.apply_edit_poly(obj, Node(0x2500, [local]), "Strip"), 'APPLIED')
+        self.assertEqual(obj.data.name, name)
+        other = bpy.data.objects.new("Instance", obj.data)
+        shared = obj.data
+        import_max.apply_edit_poly(obj, Node(0x2500, [local]), "Strip")
+        self.assertIs(other.data, shared)
+        self.assertIsNot(obj.data, shared)
+
+    def test_connected_vertices_rebuild_the_mesh_out_of_order(self):
+        obj = self._object()
+        selection = [False] * 8
+        selection[0] = selection[3] = True
+        local = local_data([operation(ep.OP_CONNECT_VERTEX, selection)], (8, 11, 4))
+        self.assertEqual(import_max.apply_edit_poly(obj, Node(0x2500, [local]), "Strip"), 'REORDERED')
+        self.assertEqual((len(obj.data.vertices), len(obj.data.edges), len(obj.data.polygons)), (8, 11, 4))
 
     def test_unsupported_history_is_left_out(self):
         obj = self._object()

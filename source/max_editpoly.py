@@ -17,8 +17,9 @@ Only operations whose effect the saved data itself shows are replayed, and
 a history is applied only if every operation in it is one of them. Every
 selection must match the element count at its step and the result must
 match the stored output counts; anything else leaves the modifier
-unapplied rather than guessing. Operation meanings were inferred from Halo
-scenes (see ``EVIDENCE``), not from the SDK.
+unapplied rather than guessing. Operation and parameter IDs are the SDK's
+``epolyModButtonOp`` and ``epolyModParameters`` enums (iEPolyMod.h); every ID
+seen in Halo scenes behaves as its SDK name says (see ``EVIDENCE``).
 """
 
 import struct
@@ -44,18 +45,23 @@ TRANSFORM_COUNT = 0x12C3
 TRANSFORM_OFFSETS = 0x12C4
 TRANSFORM_NODE = 0x12C5
 
-OP_DELETE_VERTEX = 10
-OP_DELETE_FACE = 11
-OP_TRANSFORM = 53
-OP_AUTOSMOOTH = 68
-OP_SET_SMOOTHING = 69
-OP_SET_MATERIAL = 70
+# epolyModButtonOp values (iEPolyMod.h) of the operations replayed here.
+OP_DELETE_VERTEX = 10     # ep_op_delete_vertex
+OP_DELETE_FACE = 11       # ep_op_delete_face
+OP_FLIP_FACE = 30         # ep_op_flip_face
+OP_FLIP_ELEMENT = 31      # ep_op_flip_element
+OP_CONNECT_VERTEX = 44    # ep_op_connect_vertex
+OP_TRANSFORM = 53         # ep_op_transform
+OP_CLONE_FACES = 65       # ep_op_clone_face
+OP_AUTOSMOOTH = 68        # ep_op_autosmooth
+OP_SET_SMOOTHING = 69     # ep_op_smooth
+OP_SET_MATERIAL = 70      # ep_op_set_material
 
-# Modifier ParamBlock2 IDs an operation saves with itself.
-PARAM_DELETE_ISOLATED = 26
-PARAM_SMOOTHING_SET = 56
-PARAM_SMOOTHING_CLEAR = 57
-PARAM_MATERIAL = 58
+# epolyModParameters IDs an operation saves with itself.
+PARAM_DELETE_ISOLATED = 26  # epm_delete_isolated_verts
+PARAM_SMOOTHING_SET = 56    # epm_smooth_group_set
+PARAM_SMOOTHING_CLEAR = 57  # epm_smooth_group_clear
+PARAM_MATERIAL = 58         # epm_material
 
 EVIDENCE = {
     OP_DELETE_VERTEX: "vertex selection; the vertex count falls by the selected "
@@ -68,6 +74,16 @@ EVIDENCE = {
                    "when no face is selected",
     OP_SET_SMOOTHING: "face selection, set bits and clear mask",
     OP_SET_MATERIAL: "face selection and a 0-based material ID",
+    OP_FLIP_FACE: "face selection, no parameters; every count unchanged",
+    OP_FLIP_ELEMENT: "face selection, no parameters; every count unchanged",
+    OP_CONNECT_VERTEX: "vertex selection of two or more vertices, no parameters; "
+                       "the vertex count is unchanged. Replayed when every face "
+                       "holds at most two selected vertices; the order of the "
+                       "split faces is not known",
+    OP_CLONE_FACES: "face selection; k selected faces append k faces, and with "
+                    "none selected the next face selection is as long as before. "
+                    "Replayed only when no face is selected: the order of the "
+                    "appended vertices is not known",
 }
 
 SUPPORTED = set(EVIDENCE)
@@ -235,6 +251,7 @@ class PolyState:
         self.has_smoothing = True  # False when the mesh carries no smoothing groups
         self.topology_changed = False
         self.smoothing_changed = False
+        self.face_order_known = True  # False once faces were split in an unknown order
 
     @property
     def vertex_count(self):
@@ -287,11 +304,73 @@ class PolyState:
         self.topology_changed = True
 
 
+    def flip_faces(self, selected):
+        """Reverse the winding of the selected faces, keeping each first corner."""
+        for index in np.flatnonzero(selected):
+            order = np.concatenate(([0], np.arange(len(self.faces[index]) - 1, 0, -1)))
+            self.faces[index] = self.faces[index][order]
+            self.corners[index] = self.corners[index][order]
+        self.topology_changed = True
+
+    def elements(self, selected):
+        """Faces sharing a vertex, directly or through other faces, with a selected face."""
+        parent = np.arange(self.vertex_count)
+
+        def root(vertex):
+            while parent[vertex] != vertex:
+                parent[vertex] = parent[parent[vertex]]
+                vertex = parent[vertex]
+            return vertex
+
+        for face in self.faces:
+            first = root(face[0])
+            for vertex in face[1:]:
+                other = root(vertex)
+                if other != first:
+                    parent[other] = first
+        roots = np.array([root(face[0]) for face in self.faces], dtype=np.int64)
+        return np.isin(roots, roots[selected])
+
+    def connect_vertices(self, selected):
+        """Split each face between its two selected, non-adjacent vertices.
+
+        Returns the number of faces split; raises Unsupported for a face with
+        more than two selected vertices.
+        """
+        split = 0
+        for index in range(self.face_count):
+            face = self.faces[index]
+            hits = np.flatnonzero(selected[face])
+            if len(hits) < 2:
+                continue
+            if len(hits) > 2:
+                raise Unsupported("connecting %d vertices of one face" % len(hits))
+            first, second = hits
+            if second - first in (1, len(face) - 1):
+                continue  # Already joined by an edge of this face.
+            keep = np.arange(first, second + 1)
+            new = np.concatenate((np.arange(second, len(face)), np.arange(0, first + 1)))
+            corner = self.corners[index]
+            self.faces.append(face[new])
+            self.corners.append(corner[new])
+            self.faces[index] = face[keep]
+            self.corners[index] = corner[keep]
+            self.materials = np.append(self.materials, self.materials[index])
+            self.smoothing = np.append(self.smoothing, self.smoothing[index])
+            split += 1
+        if split:
+            self.topology_changed = True
+            self.face_order_known = False
+        return split
+
+
 class Unsupported(Exception):
     """The history holds something this replay does not reproduce."""
 
 
 def _face_selection(state, operation):
+    if not state.face_order_known and operation.selection is not None and operation.selection.any():
+        raise Unsupported("operation %d selects faces whose order is not known" % operation.id)
     if operation.selection is None or len(operation.selection) != state.face_count:
         raise Unsupported("operation %d selects %s faces of %d"
                           % (operation.id, None if operation.selection is None
@@ -358,6 +437,20 @@ def apply_operation(state, operation, node_name, material_slot):
     elif op_id == OP_AUTOSMOOTH:
         if _face_selection(state, operation).any():
             raise Unsupported("auto smooth on selected faces")
+    elif op_id == OP_FLIP_FACE:
+        selected = _face_selection(state, operation)
+        if selected.any():
+            state.flip_faces(selected)
+    elif op_id == OP_FLIP_ELEMENT:
+        selected = _face_selection(state, operation)
+        if selected.any():
+            state.flip_faces(state.elements(selected))
+    elif op_id == OP_CONNECT_VERTEX:
+        state.connect_vertices(_vertex_selection(state, operation))
+    elif op_id == OP_CLONE_FACES:
+        selected = _face_selection(state, operation)
+        if selected.any():
+            raise Unsupported("cloning %d selected faces" % selected.sum())
     else:
         raise Unsupported("operation %d" % op_id)
 
