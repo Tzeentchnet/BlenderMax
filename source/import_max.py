@@ -3320,14 +3320,20 @@ def edit_poly_material_slot(obj):
     return slot
 
 
-def apply_edit_poly(obj, mod_app, node_name, ordered=True):
+def apply_edit_poly(obj, mod_app, node_name, ordered=True, faces_ordered=None):
     """Replay an Edit Poly modifier's history on obj's mesh.
 
-    ``ordered`` says the mesh still has MAX's vertex and face order; without
-    it only a history that changes nothing is accepted. Returns 'APPLIED',
+    ``ordered`` says the mesh still has MAX's vertex and face order, and
+    ``faces_ordered`` (default: ``ordered``) its face order alone; with only
+    face order, operations that select or move vertices are not replayed.
+    Without either, only a history that changes nothing is accepted. Returns
+    'APPLIED', 'FACES' (applied; only the face order is known to be MAX's),
     'REORDERED' (applied, but the output's element order is not known to be
     MAX's) or None when the modifier is left out.
     """
+    if faces_ordered is None:
+        faces_ordered = ordered
+    kept_order = 'APPLIED' if ordered else 'FACES'
     mesh = obj.data
     source = face_sources.get(mesh.as_pointer())
     local = mod_app.get_first(max_editpoly.LOCAL_DATA) if mod_app is not None else None
@@ -3343,13 +3349,14 @@ def apply_edit_poly(obj, mod_app, node_name, ordered=True):
         return None
     if noop:
         # The output equals the input; it is MAX's only if MAX saw the same mesh.
-        if not ordered or source is None:
+        if not faces_ordered or source is None:
             return 'REORDERED'
-        return 'REORDERED' if max_editpoly.count_mismatch(edit_poly_state(mesh), history) else 'APPLIED'
+        return 'REORDERED' if max_editpoly.count_mismatch(edit_poly_state(mesh), history) else kept_order
     # Primitives are rebuilt here, not read: their vertex order is not MAX's.
-    if not ordered or source is None:
+    if not faces_ordered or source is None:
         return None
     state = edit_poly_state(mesh)
+    state.vertex_order_known = ordered
     moves_only = max_editpoly.moves_only(history)
     if source[0] != len(mesh.polygons) and not moves_only:
         # Degenerate faces were dropped on import: face selections no longer line up.
@@ -3381,7 +3388,7 @@ def apply_edit_poly(obj, mod_app, node_name, ordered=True):
         # Moved in place, but MAX's mesh had other faces (joined triangles,
         # faces dropped on import), so its face order is not ours.
         return 'REORDERED'
-    return 'APPLIED'
+    return kept_order
 
 
 def replace_mesh(obj, new):
@@ -3426,13 +3433,15 @@ def evaluate_stack(obj, stack, mod_apps, uv_enabled, node_name=None):
     Modifiers are reproduced only while the mesh still equals the stack's
     state at that point; after any modifier that is not evaluated,
     geometry-dependent modifiers stop. ``ordered`` also requires MAX's
-    vertex and face order, which Edit Mesh and Edit Poly need; Unwrap UVW replaces the
+    vertex and face order, which Edit Mesh and Edit Poly need; Edit Poly can
+    also replay face operations with ``faces_ordered`` alone (above a
+    Symmetry, whose welded vertex order is not known). Unwrap UVW replaces the
     whole channel by face index, so it applies whenever its faces match and
     the order is still MAX's. Once a Blender modifier (TurboSmooth, Shell) is
     added, only further Blender modifiers can follow it.
     """
     used = set()
-    shaped = ordered = len(mod_apps) == len(stack)
+    shaped = ordered = faces_ordered = len(mod_apps) == len(stack)
     live = False
     reordered = False  # vertex or face order no longer MAX's, whatever follows
     edited = False  # an Edit Mesh below may limit later modifiers to a selection
@@ -3452,12 +3461,14 @@ def evaluate_stack(obj, stack, mod_apps, uv_enabled, node_name=None):
                 edited = True
                 continue
         elif uid == max_editpoly.EDIT_POLY and shaped and not live and obj.type == 'MESH':
-            result = apply_edit_poly(obj, mod_app, node_name, ordered)
+            result = apply_edit_poly(obj, mod_app, node_name, ordered, faces_ordered)
             if result is not None:
                 used.add(index)
                 edited = True
-                if result == 'REORDERED':
+                if result != 'APPLIED':
                     ordered = False
+                if result == 'REORDERED':
+                    faces_ordered = False
                 continue
         elif uid == UVW_MAP_MODIFIER and shaped and not live:
             if not uv_enabled:
@@ -3479,8 +3490,12 @@ def evaluate_stack(obj, stack, mod_apps, uv_enabled, node_name=None):
             result = apply_baked_modifier(obj, modifier, mod_app, uid, edited)
             if result is not None:
                 used.add(index)
-                if result == 'REORDERED':
+                if result != 'APPLIED':
                     ordered = False
+                if result == 'REORDERED':
+                    faces_ordered = False
+                if result != 'APPLIED' or uid == max_modifiers.SYMMETRY:
+                    # Unwrap pairs corners too; a mirrored face's first corner is not known.
                     reordered = True
                 continue
         elif uid in max_modifiers.LIVE and shaped and obj.type == 'MESH':
@@ -3492,7 +3507,7 @@ def evaluate_stack(obj, stack, mod_apps, uv_enabled, node_name=None):
                 used.add(index)
                 live = reordered = True
                 continue
-        shaped = ordered = False
+        shaped = ordered = faces_ordered = False
     return used
 
 
@@ -3532,7 +3547,8 @@ def apply_baked_modifier(obj, modifier, mod_app, uid, edited):
     """Bake XForm, Material, Normal, Smooth or Symmetry into obj's mesh.
 
     Returns None when not applied, 'REORDERED' when the mesh no longer has
-    MAX's vertex and face order, and 'APPLIED' otherwise. Sub-object
+    MAX's vertex and face order, 'FACES' when only its face order is still
+    MAX's, and 'APPLIED' otherwise. Sub-object
     selections are not decoded: Material, Normal and Smooth affect every
     face, and are skipped above an Edit Mesh, whose selection may limit them.
     """
@@ -3589,10 +3605,18 @@ def apply_baked_modifier(obj, modifier, mod_app, uid, edited):
         return None
     gizmo = np.array(create_matrix(refs[1])) if refs[1] is not None else np.eye(4)
     frame = max_modifiers.symmetry_frame(gizmo, context)
-    if frame is None or not max_modifiers.apply_symmetry(mesh, frame, settings):
+    source = face_sources[mesh.as_pointer()]
+    # MAX's face order follows the input's only if every MAX face was imported.
+    complete = source[0] == len(mesh.polygons) == len(source[1])
+    result = max_modifiers.apply_symmetry(mesh, frame, settings) if frame is not None else None
+    if result is None:
         return None
     edit_mesh_outputs.add(mesh.as_pointer())
-    return 'REORDERED'
+    faces_ordered, vertices_ordered = result
+    if not (complete and faces_ordered):
+        return 'REORDERED'
+    face_sources[mesh.as_pointer()] = (len(mesh.polygons), np.arange(len(mesh.polygons)))
+    return 'APPLIED' if vertices_ordered else 'FACES'
 
 
 def apply_uvw_mappings(obj, mappings):

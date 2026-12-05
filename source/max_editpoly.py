@@ -252,6 +252,7 @@ class PolyState:
         self.topology_changed = False
         self.smoothing_changed = False
         self.face_order_known = True  # False once faces were split in an unknown order
+        self.vertex_order_known = True  # False when the input's vertex order is not MAX's
 
     @property
     def vertex_count(self):
@@ -379,6 +380,8 @@ def _face_selection(state, operation):
 
 
 def _vertex_selection(state, operation):
+    if not state.vertex_order_known and operation.selection is not None and operation.selection.any():
+        raise Unsupported("operation %d selects vertices whose order is not known" % operation.id)
     if operation.selection is None or len(operation.selection) != state.vertex_count:
         raise Unsupported("operation %d selects %s vertices of %d"
                           % (operation.id, None if operation.selection is None
@@ -405,6 +408,8 @@ def apply_operation(state, operation, node_name, material_slot):
             raise Unsupported("transform moves %d vertices of %d" % (len(offsets), state.vertex_count))
         if not np.isfinite(offsets).all():
             raise Unsupported("transform offsets are not finite")
+        if not state.vertex_order_known and (offsets != 0).any():
+            raise Unsupported("transform moves vertices whose order is not known")
         state.positions += offsets
     elif op_id == OP_DELETE_FACE:
         selected = _face_selection(state, operation)

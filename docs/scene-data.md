@@ -659,7 +659,9 @@ moved only by Edit Poly transforms, comes out with the bounds of the
 separately modelled collision mesh.
 
 BlenderMax replays a history only when every operation is one of the
-decoded ones and the mesh still has MAX's vertex and face order. Each
+decoded ones and the mesh still has MAX's vertex and face order. Above a
+Symmetry that cut or welded vertices, only the face order is known, so
+operations that select or move vertices are not replayed there. Each
 selection must match the element count at its step, the result must match
 the saved output counts, and an uncommitted operation with data stops the
 replay. Operations on an empty selection, and transforms that move nothing,
@@ -720,7 +722,22 @@ Symmetry mirrors across the gizmo plane where the chosen axis is zero.
 Without flip the slice keeps the positive side; with flip, the negative side.
 All 54 sliced Halo Symmetry modifiers whose input lay entirely on one side
 of the plane follow this rule. With slice off the whole input is kept and
-mirrored. In every observed XForm the center was zero; a moved
+mirrored.
+
+Symmetry's output face order is **observed** through Edit Poly face
+selections saved directly above it (23 delete-face histories on two Halo
+Wars scenes). The kept faces stay in their input order, except that a face
+the plane cuts moves after all the others when its first corner lies on the
+discarded side. The mirrored copies follow, in the same order: every
+observed selection pairs face `i` with face `i + F/2`. Each of the 23
+deletions then leaves exactly the vertex and edge counts MAX saved, which
+keeping every cut face in place does not. Vertices follow the same pattern
+(kept input vertices in order, then slice points, then the mirrored copies),
+but the order of slice points and which vertex of a welded seam pair
+survives are **Unknown**: in two scenes, three and four seam vertices of the
+kept half are dropped in favour of their mirrored copies. MAX also leaves
+some seams partly unwelded where every seam vertex lies on the plane (16
+vertices in one observed modifier); the cause is **Unknown**. In every observed XForm the center was zero; a moved
 center is not applied. Mirror (`0x511BBE75EF92AA7C`, PRS gizmo, parameters
 not inline) is not yet decoded.
 

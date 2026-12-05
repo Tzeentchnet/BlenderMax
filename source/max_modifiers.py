@@ -232,12 +232,21 @@ def apply_symmetry(mesh, frame, settings):
 
     ``frame`` maps object space to mirror-gizmo space, where the plane is
     ``axis == 0``. Without flip the positive side is kept.
+
+    Faces come out in MAX's order, as Edit Poly face selections above a
+    Symmetry show it: the kept faces in their input order, except that a
+    sliced face whose first corner was cut away moves after all the others,
+    then the mirrored copies in the same order. Vertices follow the same
+    pattern (kept, slice points, mirrored copies), but which vertex of a
+    welded pair MAX keeps is not known, nor the order of slice points.
+
+    Returns None when not applied, else (face order known, vertex order known).
     """
     axis = settings['axis']
     row = frame[axis, :3]
     length = float(np.linalg.norm(row))
     if length < 1e-12:
-        return False
+        return None
     normal = mathutils.Vector((row / length).tolist())
     point = normal * (-float(frame[axis, 3]) / length)
     keep = -1.0 if settings['flip'] else 1.0
@@ -253,11 +262,39 @@ def apply_symmetry(mesh, frame, settings):
         bm.from_mesh(mesh)
         extent = max((max(abs(value) for value in vert.co) for vert in bm.verts), default=1.0)
         epsilon = 1e-6 * max(extent, 1.0)
+        vertex_key = bm.verts.layers.int.new("max_symmetry_order")
+        face_key = bm.faces.layers.int.new("max_symmetry_order")
+        vertex_count, face_count = len(bm.verts), len(bm.faces)
+        side = {}
+        for index, vert in enumerate(bm.verts):
+            vert[vertex_key] = index
+            offset = distance(vert.co) * keep
+            side[vert] = 1 if offset > epsilon else (-1 if offset < -epsilon else 0)
+        faces_ordered = vertices_ordered = True
+        for index, face in enumerate(bm.faces):
+            signs = [side[loop.vert] for loop in face.loops]
+            face[face_key] = index
+            if settings['slice'] and 1 in signs and -1 in signs:
+                vertices_ordered = False  # slice points: their order is not known
+                if signs[0] < 0:
+                    face[face_key] = face_count + index
+                elif signs[0] == 0:
+                    faces_ordered = False
+            elif settings['slice'] and not any(signs):
+                faces_ordered = False  # a face in the plane: kept or not is unknown
         if settings['slice']:
-            bmesh.ops.bisect_plane(
+            on_plane = {vert for vert, sign in side.items() if sign == 0}
+            cut = bmesh.ops.bisect_plane(
                 bm, geom=bm.verts[:] + bm.edges[:] + bm.faces[:], dist=epsilon,
                 plane_co=point, plane_no=normal * keep, clear_inner=True,
             )
+            # New slice points interpolate their neighbours' keys; put them after the kept vertices.
+            for item in cut['geom_cut']:
+                if isinstance(item, bmesh.types.BMVert) and item.is_valid and item not in on_plane:
+                    item[vertex_key] = vertex_count + item[vertex_key]
+            pieces = [face[face_key] for face in bm.faces]
+            if len(pieces) != len(set(pieces)):
+                faces_ordered = False  # a face sliced into several kept pieces
         if settings['weld']:
             for vert in bm.verts:
                 offset = distance(vert.co)
@@ -273,16 +310,26 @@ def apply_symmetry(mesh, frame, settings):
         duplicate = bmesh.ops.duplicate(bm, geom=bm.verts[:] + bm.edges[:] + bm.faces[:])
         verts = [item for item in duplicate['geom'] if isinstance(item, bmesh.types.BMVert)]
         faces = [item for item in duplicate['geom'] if isinstance(item, bmesh.types.BMFace)]
+        for vert in verts:
+            vert[vertex_key] += 2 * vertex_count
+        for face in faces:
+            face[face_key] += 2 * face_count
         bmesh.ops.transform(bm, matrix=reflection, verts=verts)
         bmesh.ops.reverse_faces(bm, faces=faces)
         if settings['weld']:
             on_plane = [vert for vert in bm.verts if abs(distance(vert.co)) <= 2.0 * epsilon]
-            bmesh.ops.remove_doubles(bm, verts=on_plane, dist=4.0 * epsilon)
+            if on_plane:
+                vertices_ordered = False  # MAX keeps either vertex of a welded pair
+                bmesh.ops.remove_doubles(bm, verts=on_plane, dist=4.0 * epsilon)
+        bm.verts.sort(key=lambda vert: vert[vertex_key])
+        bm.faces.sort(key=lambda face: face[face_key])
+        bm.verts.layers.int.remove(vertex_key)
+        bm.faces.layers.int.remove(face_key)
         bm.to_mesh(mesh)
     finally:
         bm.free()
     mesh.update()
-    return True
+    return faces_ordered, vertices_ordered
 
 
 # Live modifiers -----------------------------------------------------------

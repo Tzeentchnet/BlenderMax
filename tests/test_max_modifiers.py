@@ -25,8 +25,11 @@ REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 if str(REPOSITORY_ROOT) not in sys.path:
     sys.path.insert(0, str(REPOSITORY_ROOT))
 
-from source import import_max, max_modifiers  # noqa: E402
+from source import import_max, max_editpoly as ep, max_modifiers  # noqa: E402
 from source.import_max import Mesh3d, create_shape, evaluate_stack  # noqa: E402
+
+sys.path.insert(0, str(REPOSITORY_ROOT / "tests"))
+from test_max_editpoly import local_data, operation, transform  # noqa: E402
 
 
 class Node:
@@ -110,6 +113,20 @@ def strip_mesh(xs=(-1.0, 0.0, 1.0, 2.0)):
 
 def vertex_xs(mesh):
     return sorted({round(vertex.co.x, 5) for vertex in mesh.vertices})
+
+
+def face_xs(mesh):
+    return [round(polygon.center.x, 5) for polygon in mesh.polygons]
+
+
+def quad_mesh(quads):
+    """Unit-high quads in the XY plane; each quad is the x of its four corners."""
+    shape, verts, faces = Mesh3d(), [], []
+    for xs in quads:
+        faces.append(tuple(range(len(verts), len(verts) + 4)))
+        verts += [(xs[0], 0.0, 0.0), (xs[1], 0.0, 0.0), (xs[2], 1.0, 0.0), (xs[3], 1.0, 0.0)]
+    shape.verts = np.asarray(verts, dtype=np.float32).ravel()
+    return import_max.draw_shape("quads", shape, faces)
 
 
 class DecoderTests(unittest.TestCase):
@@ -208,6 +225,21 @@ class SymmetryTests(unittest.TestCase):
         self.assertEqual(vertex_xs(mesh), [-1.0, 0.0, 1.0])
         self.assertEqual(len(mesh.vertices), 6)
 
+    def test_faces_come_out_in_max_order(self):
+        # A sliced face keeps its place only while its first corner is kept;
+        # the mirrored copies follow in the same order.
+        mesh = quad_mesh([(-1, 1, 1, -1), (1, 2, 2, 1), (2, 3, 3, 2)])
+        self.assertEqual(max_modifiers.apply_symmetry(mesh, np.eye(4), self._settings()), (True, False))
+        self.assertEqual(face_xs(mesh), [1.5, 2.5, 0.5, -1.5, -2.5, -0.5])
+        mesh = quad_mesh([(1, -1, -1, 1), (1, 2, 2, 1), (2, 3, 3, 2)])
+        max_modifiers.apply_symmetry(mesh, np.eye(4), self._settings())
+        self.assertEqual(face_xs(mesh), [0.5, 1.5, 2.5, -0.5, -1.5, -2.5])
+
+    def test_vertex_order_is_known_without_slice_points_or_welds(self):
+        mesh = quad_mesh([(1, 2, 2, 1)])
+        self.assertEqual(max_modifiers.apply_symmetry(mesh, np.eye(4), self._settings()), (True, True))
+        self.assertEqual([round(vertex.co.x, 5) for vertex in mesh.vertices], [1, 2, 2, 1, -1, -2, -2, -1])
+
     def test_plane_follows_gizmo_and_context(self):
         mesh = self._mesh()
         # Gizmo at context x = 3; context = object shifted by +2: plane at object x = 1.
@@ -276,6 +308,37 @@ class StackTests(unittest.TestCase):
         self.assertEqual(used, {1})
         apply_unwrap.assert_not_called()
         self.assertEqual(vertex_xs(obj.data), [-2.0, -1.0, 0.0, 1.0, 2.0])
+
+    def _symmetry(self):
+        return Node(0xB2, guid=max_modifiers.SYMMETRY,
+                    refs=[pb2_block({0: 0, 1: 1, 2: 1, 3: 0.1, 4: 0}), Node(0x18, matrix=np.eye(4))])
+
+    def test_edit_poly_face_operations_replay_above_symmetry(self):
+        obj = self._object()
+        selection = [False] * 8
+        selection[0] = selection[4] = True  # a triangle and its mirrored copy
+        local = local_data(
+            [operation(ep.OP_DELETE_FACE, selection, {ep.PARAM_DELETE_ISOLATED: 1})], (10, 15, 6))
+        edit_poly = Node(0x30, guid=ep.EDIT_POLY)
+        mod_apps = [Node(0x2500, [local]), Node(0x2500)]
+        with ExitStack() as patches:
+            stub_chunks(patches)
+            used = evaluate_stack(obj, [edit_poly, self._symmetry()], mod_apps, True, "Strip")
+        self.assertEqual(used, {0, 1})
+        self.assertEqual(face_xs(obj.data), [0.33333, 1.66667, 1.33333, -0.33333, -1.66667, -1.33333])
+
+    def test_edit_poly_vertex_moves_are_refused_above_a_weld(self):
+        obj = self._object()
+        offsets = np.zeros((10, 3))
+        offsets[0, 2] = 1.0
+        local = local_data([transform(offsets)], (10, 17, 8))
+        edit_poly = Node(0x30, guid=ep.EDIT_POLY)
+        mod_apps = [Node(0x2500, [local]), Node(0x2500)]
+        with ExitStack() as patches:
+            stub_chunks(patches)
+            used = evaluate_stack(obj, [edit_poly, self._symmetry()], mod_apps, True, "Strip")
+        self.assertEqual(used, {1})
+        self.assertTrue(all(abs(vertex.co.z) < 1e-6 for vertex in obj.data.vertices))
 
     def test_meshsmooth_becomes_subdivision_surface(self):
         obj = self._object()
