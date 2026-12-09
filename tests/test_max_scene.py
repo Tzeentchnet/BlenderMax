@@ -19,13 +19,14 @@ from pathlib import Path
 from unittest.mock import patch
 
 import bpy
+import numpy as np
 
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 if str(REPOSITORY_ROOT) not in sys.path:
     sys.path.insert(0, str(REPOSITORY_ROOT))
 
-from source import import_max, max_report, max_scene_objects  # noqa: E402
+from source import import_max, max_report, max_scene_objects, max_spline_render  # noqa: E402
 from source.import_max import Mesh3d, stored_mesh_layout  # noqa: E402
 from source.max_primitives import (  # noqa: E402
     build_capsule,
@@ -264,6 +265,151 @@ class ShapeTests(unittest.TestCase):
         self.assertEqual(data.body, "top\n")
         self.assertEqual(data["max_font"], "Arial")
         self.assertEqual(data.size, 25.0)
+
+
+def shape_render_values(renderable=1, thickness=2.0, sides=4, angle=0.0, gen_uvs=0, max8=None):
+    """A shape's rendering ParamBlock values: 3ds Max 7 layout, or Max 8's
+    when ``max8`` holds overrides for the rectangular and Auto Smooth part."""
+    values = {0: thickness, 1: sides, 2: angle, 3: 1.0, 4: 12, 5: 0.0,
+              6: renderable, 7: gen_uvs, 8: renderable, 9: 0, 10: 1}
+    if max8 is not None:
+        values.update({11: 0, 12: 2.0, 13: 6.0, 14: 0.0, 15: 0, 16: 2.0, 17: 6.0, 18: 0.0,
+                       19: 0, 20: 1, 21: math.radians(40.0), 22: 0})
+        values.update(max8)
+    return values
+
+
+def polyline(points, closed=False):
+    points = np.asarray(points, dtype=np.float64)
+    return points, np.zeros(len(points), dtype=bool), closed
+
+
+class RenderableSplineTests(unittest.TestCase):
+    def test_legacy_parameters(self):
+        settings = max_spline_render.render_settings(shape_render_values(thickness=0.6, sides=12, gen_uvs=1))
+        self.assertEqual(settings, {'rectangular': False, 'thickness': 0.6, 'sides': 12, 'angle': 0.0,
+                                    'gen_uvs': True, 'threshold': None})
+
+    def test_max8_rectangular_parameters(self):
+        values = shape_render_values(max8={11: 1, 12: 0.5, 13: 3.0, 14: 30.0})
+        settings = max_spline_render.render_settings(values)
+        self.assertTrue(settings['rectangular'])
+        self.assertEqual((settings['width'], settings['length'], settings['angle']), (0.5, 3.0, 30.0))
+        self.assertAlmostEqual(settings['threshold'], math.radians(40.0), places=6)
+        # Auto Smooth off leaves every face in one smoothing group.
+        values[20] = 0
+        self.assertIsNone(max_spline_render.render_settings(values)['threshold'])
+
+    def test_not_renderable_stays_a_curve(self):
+        # Enable In Viewport alone, the default block, and a Rectangle's own
+        # parameters (length, width, corner radius) are not render meshes.
+        viewport_only = shape_render_values(renderable=0)
+        viewport_only[8] = 1
+        for values in (viewport_only, shape_render_values(renderable=0, max8={}), {0: 2.0, 1: 4.0, 2: 0.0}, {}):
+            self.assertIsNone(max_spline_render.render_settings(values))
+
+    def test_unreadable_renderable_section_is_refused(self):
+        animated = shape_render_values()
+        del animated[0]
+        for values in (shape_render_values(sides=2), shape_render_values(thickness=0.0), animated,
+                       shape_render_values(max8={11: 1, 12: -1.0})):
+            with self.assertRaises(ValueError):
+                max_spline_render.render_settings(values)
+
+    def test_radial_tube_along_open_line(self):
+        settings = max_spline_render.render_settings(shape_render_values(thickness=2.0, sides=4))
+        vertices, faces, smoothing, uv = max_spline_render.sweep_mesh(
+            [polyline([(0, 0, 0), (5, 0, 0), (10, 0, 0)])], settings)
+        self.assertEqual(vertices.shape, (12, 3))
+        # Open ends stay open: two segments of four sides, no caps.
+        self.assertEqual(len(faces), 8)
+        self.assertIsNone(uv)
+        self.assertEqual(set(smoothing), {1})
+        np.testing.assert_allclose(np.hypot(vertices[:, 1], vertices[:, 2]), 1.0, atol=1e-9)
+        # Angle 0 puts the first section vertex on the shape's Z axis.
+        np.testing.assert_allclose(vertices[0], (0.0, 0.0, 1.0), atol=1e-9)
+        self.assertOutward(vertices, faces, axis=lambda p: np.array([p[0], 0.0, 0.0]))
+
+    def assertOutward(self, vertices, faces, axis):
+        for face in faces:
+            corners = vertices[list(face)]
+            normal = np.cross(corners[1] - corners[0], corners[2] - corners[0])
+            centre = corners.mean(axis=0)
+            self.assertGreater(float(np.dot(normal, centre - axis(centre))), 0.0)
+
+    def test_closed_rectangle_corners_are_mitered(self):
+        settings = max_spline_render.render_settings(shape_render_values(thickness=2.0, sides=8))
+        square = [(0, 0, 0), (10, 0, 0), (10, 10, 0), (0, 10, 0)]
+        vertices, faces, _, _ = max_spline_render.sweep_mesh([polyline(square, closed=True)], settings)
+        self.assertEqual((len(vertices), len(faces)), (32, 32))
+        corner = vertices[:8] - np.array(square[0], dtype=float)
+        # In-plane offsets grow by sqrt(2) along the corner bisector; the
+        # height of the section is unchanged.
+        self.assertAlmostEqual(float(np.abs(corner[:, 2]).max()), 1.0, places=9)
+        self.assertAlmostEqual(float(np.linalg.norm(corner[:, :2], axis=1).max()), math.sqrt(2.0), places=9)
+        self.assertAlmostEqual(float(vertices[:, 0].min()), -1.0, places=9)
+        self.assertAlmostEqual(float(vertices[:, 0].max()), 11.0, places=9)
+
+    def test_rectangular_section_and_rotation(self):
+        values = shape_render_values(max8={11: 1, 12: 1.0, 13: 4.0})
+        line = [polyline([(0, 0, 0), (10, 0, 0)])]
+        vertices = max_spline_render.sweep_mesh(line, max_spline_render.render_settings(values))[0]
+        # Length runs along the shape's Z, Width across the path.
+        self.assertAlmostEqual(float(np.ptp(vertices[:, 2])), 4.0, places=9)
+        self.assertAlmostEqual(float(np.ptp(vertices[:, 1])), 1.0, places=9)
+        values[14] = 90.0
+        vertices = max_spline_render.sweep_mesh(line, max_spline_render.render_settings(values))[0]
+        self.assertAlmostEqual(float(np.ptp(vertices[:, 2])), 1.0, places=9)
+        self.assertAlmostEqual(float(np.ptp(vertices[:, 1])), 4.0, places=9)
+
+    def test_auto_smooth_splits_flat_sides_and_sharp_corners(self):
+        values = shape_render_values(sides=4, max8={})
+        corner = [polyline([(0, 0, 0), (10, 0, 0), (10, 10, 0)])]
+        _, faces, smoothing, _ = max_spline_render.sweep_mesh(corner, max_spline_render.render_settings(values))
+        groups = np.array(smoothing).reshape(2, 4)
+        # 90-degree sides and the 90-degree corner both exceed 40 degrees.
+        for segment in range(2):
+            for side in range(4):
+                self.assertFalse(groups[segment, side] & groups[segment, (side + 1) % 4])
+            self.assertFalse(set(groups[0]) & set(groups[1]))
+        values[1] = 12
+        _, _, smoothing, _ = max_spline_render.sweep_mesh(corner, max_spline_render.render_settings(values))
+        groups = np.array(smoothing).reshape(2, 12)
+        self.assertEqual(len(set(groups[0])), 1)
+        self.assertFalse(groups[0, 0] & groups[1, 0])
+
+    def test_mapping_coordinates(self):
+        settings = max_spline_render.render_settings(shape_render_values(sides=6, gen_uvs=1))
+        _, faces, _, uv = max_spline_render.sweep_mesh(
+            [polyline([(0, 0, 0), (1, 0, 0), (4, 0, 0)])], settings)
+        coords, uv_faces = uv
+        self.assertEqual(len(uv_faces), len(faces))
+        # U wraps once around the section (with a seam column), V runs once
+        # along the spline by length.
+        self.assertEqual(sorted(set(np.round(coords[:, 1], 6))), [0.0, 0.25, 1.0])
+        self.assertEqual((coords[:, 0].min(), coords[:, 0].max()), (0.0, 1.0))
+        self.assertEqual(len(coords), 3 * 7)
+
+    def test_vertical_and_non_planar_paths(self):
+        settings = max_spline_render.render_settings(shape_render_values(sides=6))
+        vertices = max_spline_render.sweep_mesh([polyline([(0, 0, 0), (0, 0, 5)])], settings)[0]
+        np.testing.assert_allclose(np.hypot(vertices[:, 0], vertices[:, 1]), 1.0, atol=1e-9)
+        # A closed helix-like loop: every ring stays perpendicular to its
+        # path and at the tube radius from it.
+        angles = np.linspace(0.0, 2.0 * math.pi, 24, endpoint=False)
+        loop = np.column_stack([10 * np.cos(angles), 10 * np.sin(angles), 3 * np.sin(2 * angles)])
+        vertices, faces, _, _ = max_spline_render.sweep_mesh([polyline(loop, closed=True)], settings)
+        rings = vertices.reshape(24, 6, 3) - loop[:, None, :]
+        self.assertEqual(len(faces), 24 * 6)
+        self.assertTrue((np.linalg.norm(rings, axis=2) >= 1.0 - 1e-9).all())
+        self.assertTrue((np.linalg.norm(rings, axis=2) < 1.2).all())
+
+    def test_rejects_degenerate_paths(self):
+        settings = max_spline_render.render_settings(shape_render_values())
+        with self.assertRaises(ValueError):
+            max_spline_render.sweep_mesh([polyline([(0, 0, 0), (0, 0, 0)])], settings)
+        with self.assertRaises(ValueError):
+            max_spline_render.sweep_mesh([], settings)
 
 
 class CameraLightTests(unittest.TestCase):
