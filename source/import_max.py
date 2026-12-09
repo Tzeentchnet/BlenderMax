@@ -2572,18 +2572,39 @@ def diagonal_triangles(count, diagonals):
     return [tuple(piece) for piece in pieces]
 
 
+COLLINEAR_HEIGHT = 1e-5  # Triangle height, relative to its longest edge, below which it has no area.
+
+
+def has_area(positions, face, triangle):
+    """Whether a triangle of ``face`` corners is more than a collinear sliver.
+
+    A polygon with holes often has corners on a straight edge, and its saved
+    triangulation can cut off a triangle of three such corners. Its area is
+    float noise, and so is its normal, which can point anywhere; 3ds Max
+    gives such a face no normal, while Blender weights it by its corner
+    angle of nearly 180 degrees, so it flips the smooth normals around it.
+    """
+    first, second, third = (positions[face[corner]] for corner in triangle)
+    longest = max(np.linalg.norm(second - first), np.linalg.norm(third - second), np.linalg.norm(first - third))
+    doubled = np.linalg.norm(np.cross(second - first, third - first))
+    # Twice the area over the longest edge is the height on that edge.
+    return doubled > COLLINEAR_HEIGHT * longest * longest
+
+
 def triangulate_slit_face(positions, face, diagonals=()):
     """Triangles, as corner-index triples, covering a polygon that passes a vertex twice.
 
     The polygon's saved triangulation (``diagonals``, see
     ``diagonal_triangles``) is used when it is complete. Otherwise the outer boundary and holes found by
     ``slit_face_loops`` are filled in the polygon's plane. ``positions`` is
-    an (N, 3) vertex array. Triangles without three distinct vertices are
-    left out; an empty list means nothing with area is left.
+    an (N, 3) vertex array. Triangles without three distinct vertices, or
+    whose corners are collinear (see ``has_area``), are left out; an empty
+    list means nothing with area is left.
     """
     triangles = diagonal_triangles(len(face), diagonals)
     if triangles is not None:
-        return [triangle for triangle in triangles if len({face[corner] for corner in triangle}) == 3]
+        return [triangle for triangle in triangles
+                if len({face[corner] for corner in triangle}) == 3 and has_area(positions, face, triangle)]
     loops = slit_face_loops(face)
     if not loops:
         return []
@@ -2602,6 +2623,7 @@ def triangulate_slit_face(positions, face, diagonals=()):
         (corners[a], corners[b], corners[c])
         for a, b, c in mathutils.geometry.tessellate_polygon(points)
         if len({face[corners[a]], face[corners[b]], face[corners[c]]}) == 3
+        and has_area(positions, face, (corners[a], corners[b], corners[c]))
     ]
     if not triangles:
         return []

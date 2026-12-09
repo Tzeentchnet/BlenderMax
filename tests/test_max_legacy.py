@@ -26,6 +26,7 @@ from source.import_max import (  # noqa: E402
     MaterialSlotMap,
     Mesh3d,
     apply_edit_mesh,
+    apply_smoothing_groups,
     apply_unwrap,
     channel_one_layer,
     create_mesh,
@@ -310,6 +311,30 @@ class MeshRobustnessTests(unittest.TestCase):
         area = self._filled_area(mesh, mesh.faces)
         self.assertTrue((area[:, 2] > 0).all())
         self.assertAlmostEqual(area[:, 2].sum(), 12.0, places=5)
+
+    def test_sanitize_drops_zero_area_triangles_of_face_with_hole(self):
+        # Vertex 8 sits halfway along the bottom edge, a float error inside it,
+        # so the saved diagonal from corner 0 to corner 2 cuts off a triangle of
+        # three nearly collinear points that winds the wrong way.
+        mesh, _face = self._holed_square()
+        mesh.verts = np.concatenate((mesh.verts, np.asarray((2, 1e-5, 0), dtype=np.float32)))
+        mesh.faces = [(0, 8, 1, 2, 3, 0, 4, 7, 6, 5, 4)]
+        mesh.diagonals = [(0, 2, 0, 9, 2, 9, 3, 9, 3, 8, 4, 8, 4, 7, 5, 7)]
+        mesh.smoothing = np.asarray((1,), dtype=np.uint32)
+
+        self.assertEqual(sanitize_faces(mesh), 0)
+        area = self._filled_area(mesh, mesh.faces)
+        self.assertEqual(len(area), 8)
+        self.assertTrue((area[:, 2] > 0).all())
+        self.assertAlmostEqual(area[:, 2].sum(), 12.0, places=4)
+
+        # A zero-area triangle has no reliable direction; kept, its normal
+        # flips the smooth normals of the flat face around it.
+        shape = draw_shape("collinear", mesh, mesh.faces)
+        apply_smoothing_groups(shape, mesh.smoothing)
+        normals = np.asarray([corner.vector[:] for corner in shape.corner_normals])
+        np.testing.assert_allclose(normals, np.tile((0.0, 0.0, 1.0), (len(normals), 1)), atol=1e-5)
+        bpy.data.meshes.remove(shape)
 
     def test_sanitize_fills_face_with_hole_when_saved_diagonals_are_invalid(self):
         for diagonals in ((0, 1) * 7, (0, 8, 1, 8)):

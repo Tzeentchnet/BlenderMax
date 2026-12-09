@@ -1146,6 +1146,15 @@ corners it uses. When the diagonals are missing or do not triangulate the
 polygon, the opposite bridge edges are removed to recover the outer boundary
 and the holes, which are filled in the polygon's plane.
 
+Such a polygon often has corners on a straight edge, and its saved
+triangulation can cut off a triangle of three of them. These triangles
+(height under 1e-5 of their longest edge) are left out: their area is float
+noise and their normal can point anywhere. 3ds Max gives a zero-area face no
+normal, but Blender weights each face by its corner angle, nearly 180 degrees
+here, so a kept sliver flipped the smooth normals of the flat face around it
+and showed as dark streaks (a scene of photo frames: 17 slivers, corner normals
+tilted up to 180 degrees).
+
 A triangulated face no longer lines up one to one with the MAX face list, so
 Edit Poly operations that select faces, Unwrap UVW and Edit Mesh are not
 applied to such a mesh, Symmetry treats its face order as unknown, and saved
