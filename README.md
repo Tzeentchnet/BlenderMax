@@ -20,6 +20,9 @@ texture discovery, and researcher-facing format documentation.
 - Line, Circle, Rectangle, Ellipse, NGon, Star, Donut, and Editable Spline
   shapes as Blender curves; Text and TextPlus as Blender text objects that
   keep the string, size, and font name.
+- Shapes with Enable In Renderer as meshes: the radial or rectangular section
+  swept along the interpolated splines, with Auto Smooth and the generated
+  mapping coordinates.
 - Lathe, Extrude, and Bevel modifiers on those shapes as meshes, with the
   spline interpolation steps, caps, material IDs and smoothing groups MAX
   generates; modifiers above them are evaluated like on any other mesh.
@@ -168,6 +171,11 @@ Support is necessarily class- and version-specific.
   patch default of 5 steps, Bevel's curved sides are straight levels, and
   Edit Mesh above a generated mesh is not applied. Other modifiers on shapes
   (Edit Spline, Cap Holes, Sweep, or a mesh modifier directly on a shape)
+  are not reproduced.
+- Renderable splines use the shape's own splines, so a modifier between the
+  shape and the render mesh (Edit Spline, Normalize Spline) is ignored;
+  Helix and other shapes without a decoded outline stay out, and
+  Real-World Map Size, per-segment material IDs and 3ds Max 2022+ end caps
   are not reproduced.
 - Particles and renderer proxies are not reconstructed.
 - Deformers (Skin, Physique, Morpher) on an XRef source object are not

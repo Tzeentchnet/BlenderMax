@@ -280,6 +280,53 @@ segment that starts at them straight, whatever their handles say. This is
 SplineShape in a dryer-stand scene) and used when a shape becomes a mesh (see
 [Lathe, Extrude and Bevel](#lathe-extrude-and-bevel)).
 
+### Renderable splines
+
+Every shape keeps its Rendering rollout in a legacy IParamBlock at reference
+0 (Rectangle, Circle and the other parametric shapes keep their own
+parameters after it). 3ds Max 7 and earlier save 11 parameters, 3ds Max 8
+and later 23:
+
+| Index | Parameter |
+| ---: | --- |
+| 0, 1, 2 | Radial thickness, sides, angle (degrees) |
+| 3, 4, 5 | The same for the viewport |
+| 6 | Enable In Renderer |
+| 7 | Generate Mapping Coords |
+| 8 | Enable In Viewport |
+| 9 | Use Viewport Settings |
+| 10 | Viewport/Renderer display switch (1 = Renderer) |
+| 11, 12, 13, 14 | Rectangular, width, length, angle (degrees) |
+| 15, 16, 17, 18 | The same for the viewport |
+| 19, 22 | Aspect lock, renderer and viewport |
+| 20, 21 | Auto Smooth and its threshold (radians) |
+
+Flags 6-10 follow the order of ShapeObject's `GetRenderable`, `GetGenUVs`,
+`GetDispRenderMesh`, `GetUseViewport` and `GetViewportOrRenderer`; the
+Max 8 additions have MAX's defaults (width 2, length 6, Auto Smooth on at
+40 degrees) on unchanged shapes. The layout is **observed** on 259 shapes
+in production scenes (227 with 11
+parameters, 32 with 23), 56 of them renderable, all radial. Which of flags
+6 and 8 is Enable In Renderer is **inferred**: all 56 set both, and the two
+lines of a rack scene with only flag 8 set are missing from its reference
+render. The rectangular section and the
+meaning of 19 and 22 are **unverified** on real renderable shapes.
+
+When Enable In Renderer is on, BlenderMax builds the render mesh instead of a
+curve, whether or not shapes are imported: the splines are sampled like a
+Lathe's profile and the section is swept along them. A radial section starts
+at the shape's local Z axis and turns toward the side of the path; a
+rectangular one puts Length along Z and Width across the path; Angle rotates
+either. Planar shapes keep Z as their up axis; other paths carry it along
+without twisting, and a closed path spreads the remaining twist along its
+length. Corners are mitered and open ends stay open, as in 3ds Max before
+its capping options. With Auto Smooth on, sides and path corners turning by
+more than the threshold get separate smoothing groups; otherwise (and in
+Max 7 files) the whole mesh is one smoothing group. Generate Mapping Coords
+gives map channel 1 with U once around the section and V once along each
+spline. Viewport settings, Real-World Map Size and per-segment material IDs
+are not read; every face uses material ID 1.
+
 Text objects do not save a laid-out shape. They store the string in `0x1010`
 (`uint16` byte count, then ANSI text), the font name in `0x1000` (`uint32`
 count, then text), the size as parameter 0 of the first parameter block, and

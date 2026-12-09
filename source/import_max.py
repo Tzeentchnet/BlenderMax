@@ -57,6 +57,7 @@ from . import max_modifiers
 from . import max_normals
 from . import max_rig
 from . import max_scene_objects
+from . import max_spline_render
 from . import max_splines
 from . import max_texmaps
 from . import max_xref
@@ -2810,6 +2811,65 @@ def create_shape_object(context, node, source, uid):
     return [obj]
 
 
+def shape_polylines(base):
+    """A shape's splines sampled the way 3ds Max interpolates them.
+
+    Raises ValueError when no spline geometry can be read.
+    """
+    curves = max_scene_objects.compact_splines(base)
+    if not curves:
+        curves = max_scene_objects.parametric_splines(base, get_guid(base))
+    if not curves:
+        raise ValueError("no supported saved spline geometry")
+    steps, optimize = max_splines.interpolation(base)
+    return max_splines.sample_splines(curves, steps, optimize)
+
+
+def shape_render_settings(source):
+    """Renderer settings of a shape with Enable In Renderer on, else None.
+
+    Raises ValueError when the shape is renderable but its section cannot
+    be read.
+    """
+    if get_guid(source) not in SHAPE_TYPES or get_guid(source) == max_scene_objects.TEXT:
+        return None
+    refs = get_references(source)
+    block = refs[max_spline_render.RENDER_PARAMS_REF] if refs else None
+    if block is None or get_guid(block) != LEGACY_PARAMBLOCK:
+        return None
+    return max_spline_render.render_settings(get_paramblock_values(block))
+
+
+def is_render_spline(source):
+    """Whether Enable In Renderer is on, readable section or not."""
+    try:
+        return shape_render_settings(source) is not None
+    except ValueError:
+        return True
+
+
+def create_render_spline(context, settings, node, source, mat):
+    """A mesh object for a renderable shape; [] when it is not renderable or
+    its render mesh cannot be built (the shape then imports as a curve)."""
+    try:
+        render = shape_render_settings(source)
+        if render is None:
+            return []
+        vertices, faces, smoothing, uv = max_spline_render.sweep_mesh(shape_polylines(source), render)
+    except (ValueError, TypeError, IndexError) as exc:
+        note("Shape", "render mesh not built: %s" % exc)
+        return []
+    mesh = Mesh3d()
+    mesh.verts = vertices.astype(np.float32).ravel()
+    mesh.faces = faces
+    mesh.mats = [0] * len(faces)
+    mesh.smoothing = smoothing
+    if uv is not None:
+        mesh.maps[1] = (uv[0].astype(np.float32).ravel(), uv[1])
+    object_list.clear()
+    return create_shape(context, settings, node, mesh, mat)
+
+
 def spline_generator(stack, base):
     """Stack index of a Lathe, Extrude or Bevel applied directly to a shape, or None."""
     uid = get_guid(base) if base is not None else None
@@ -2828,13 +2888,7 @@ def spline_generator_mesh(base, modifier, mod_app):
     """
     uid = get_guid(modifier)
     refs = get_references(modifier)
-    curves = max_scene_objects.compact_splines(base)
-    if not curves:
-        curves = max_scene_objects.parametric_splines(base, get_guid(base))
-    if not curves:
-        raise ValueError("no supported saved spline geometry")
-    steps, optimize = max_splines.interpolation(base)
-    polylines = max_splines.sample_splines(curves, steps, optimize)
+    polylines = shape_polylines(base)
     if uid == max_splines.LATHE:
         # Reference 0 is the axis sub-object, 1 the parameters.
         values = get_modifier_values(refs[1:])
@@ -4088,8 +4142,12 @@ def create_mesh(context, settings, node, msh, mat, mtx):
               and get_super_id(msh) == 0x30 and 'LIGHT' in settings[1]):
             created = [create_light_object(context, node, msh, uid)]
         elif (((uid in SHAPE_TYPES and get_super_id(msh) == 0x40) or uid == TEXT_PLUS)
-              and 'SHAPE' in settings[1]):
-            created = create_shape_object(context, node, msh, uid)
+              and ('SHAPE' in settings[1] or is_render_spline(msh))):
+            # Enable In Renderer makes a shape render as a swept mesh, which
+            # is imported like other geometry whether or not shapes are.
+            created = create_render_spline(context, settings, node, msh, mat)
+            if not created and 'SHAPE' in settings[1]:
+                created = create_shape_object(context, node, msh, uid)
         elif (uid == BOOLEAN):
             boolrefs = get_references(get_references(msh)[0])
             for ref in boolrefs:

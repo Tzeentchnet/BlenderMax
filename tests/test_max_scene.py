@@ -412,6 +412,46 @@ class RenderableSplineTests(unittest.TestCase):
             max_spline_render.sweep_mesh([], settings)
 
 
+class RenderableShapeImportTests(unittest.TestCase):
+    def tearDown(self):
+        for obj in list(bpy.data.objects):
+            bpy.data.objects.remove(obj)
+        for curve in list(bpy.data.curves):
+            bpy.data.curves.remove(curve)
+        max_report.clear()
+
+    def create(self, values, types):
+        points = [(0, 0, 0), (10, 0, 0), (10, 5, 0)]
+        records = b"".join(knot_record(p, p, p) for p in points)
+        spline = Node(0x1010, [Node(0x2900, data=u32(3)), Node(0x290A, data=records), Node(0x290D, data=u32(0))])
+        line = Node(0x1040, [Node(0x2000, [Node(0x1010, [spline])])], super_id=0x40, refs=[legacy_block(values)])
+        node = Node(0x0001, [Node(0x0962, data="Line01")], super_id=0x1)
+        with ExitStack() as stack:
+            stub_chunk_access(stack)
+            created, _ = import_max.create_mesh(bpy.context, ("scene.max", types, False, None), node, line, None, None)
+        return created
+
+    def test_renderable_line_becomes_a_mesh(self):
+        for types in ({'SHAPE', 'UV'}, {'UV'}):
+            created = self.create(shape_render_values(sides=6, gen_uvs=1), types)
+            self.assertEqual([(obj.name, obj.type) for obj in created], [("Line01", 'MESH')])
+            mesh = created[0].data
+            # Straight segments are not subdivided: three rings of six.
+            self.assertEqual((len(mesh.vertices), len(mesh.polygons)), (18, 12))
+            self.assertIn("UVMap", mesh.uv_layers)
+            for obj in created:
+                bpy.data.objects.remove(obj)
+
+    def test_shape_without_enable_in_renderer_stays_a_curve(self):
+        self.assertEqual([obj.type for obj in self.create(shape_render_values(renderable=0), {'SHAPE'})], ['CURVE'])
+        self.assertEqual(self.create(shape_render_values(renderable=0), {'UV'}), [])
+
+    def test_unreadable_section_keeps_the_curve(self):
+        created = self.create(shape_render_values(sides=2), {'SHAPE'})
+        self.assertEqual([obj.type for obj in created], ['CURVE'])
+        self.assertTrue(any("render mesh not built" in entry[3] for entry in max_report.entries()))
+
+
 class CameraLightTests(unittest.TestCase):
     def tearDown(self):
         for light in list(bpy.data.lights):
