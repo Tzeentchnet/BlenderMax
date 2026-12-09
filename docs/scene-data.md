@@ -59,6 +59,8 @@ The table uses the combined 64-bit form
 | `0x00007F9E00000000` | GeoSphere primitive |
 | `0x79C939A96D3D77AC` | Capsule primitive |
 | `0x0000000000007B21` | Tube primitive |
+| `0x48EA0F971AD73F40` | ChamferBox primitive |
+| `0x21A446A17B9A546E` | ChamferCyl primitive |
 | `0x01BBAC5F7BC209AF` | Boolean object |
 | `0x000000000000000A` | Editable Spline |
 | `0x0000000000001040` | Line |
@@ -918,6 +920,57 @@ modifiers, reference an `IParamBlock` (class `0x0008`). Its children are:
 
 **Confirmed** for float, int, and colour parameters.
 
+### ChamferBox and ChamferCyl
+
+Both extended primitives keep their settings in a legacy parameter block and
+store no mesh. Every sample in the archive uses the legacy block:
+
+| Index | ChamferBox | ChamferCyl |
+|---|---|---|
+| 0 | length (y) | radius |
+| 1 | width (x) | height |
+| 2 | height | fillet |
+| 3 | fillet | height segments |
+| 4 | length segments | fillet segments |
+| 5 | width segments | sides |
+| 6 | height segments | cap segments |
+| 7 | fillet segments | smooth |
+| 8 | smooth | slice on |
+| 9 | generate mapping coordinates | slice from |
+| 10 | | slice to |
+| 11 | | generate mapping coordinates |
+
+The ChamferBox indices 8 and 9 are **Inferred**: the one sample that sets
+them stores `1` and `0`, and extended primitives put mapping last. The other
+indices are **Confirmed** against copies of the same objects that MAX saved
+collapsed to Editable Poly. The importer rebuilds both classes so that
+vertices, faces, smoothing groups and texture coordinates match those copies:
+
+- The pivot is the center of the base, and z runs from 0 to the signed
+  height. A negative height mirrors the mesh and reverses its winding.
+- ChamferBox vertices run: top grid (rows from +y down, x ascending), the
+  fillet rings, the side rows, the lower fillet rings, then the bottom grid
+  rotated half a turn. Each ring starts at the (-x, +y) corner and runs
+  counter-clockwise. The grid borders close the fillets, so the corners are
+  triangle fans.
+- ChamferCyl vertices run: top center, cap rings outward, top fillet, side
+  rows, bottom fillet, bottom cap rings inward, bottom center. Each ring
+  starts at angle 0 and runs counter-clockwise.
+- Smoothing: ChamferBox puts every face in group 1 and ChamferCyl in group 4.
+  A ChamferCyl with one fillet segment puts its caps in 4, its chamfer in 8
+  and its sides in 16. Smooth off clears every group. The importer gives a
+  one-segment ChamferBox chamfer group 2; no sample confirms it.
+- Every face of a collapsed chamfer primitive has material ID 1, so the
+  importer assigns no per-side IDs.
+- Mapping: the caps and fillets are planar over the full size; the bottom
+  of a ChamferBox flips v. The side band of a ChamferBox runs u along the
+  ring's chord length divided by the perimeter plus four fillet radii, with
+  the seam at u = 1. A ChamferCyl's side band runs u = side / sides. Both run
+  v from 1 at the top of the band to 0 at its bottom.
+- A fillet larger than half the smallest box dimension, or than the radius
+  or half the cylinder's height, is clamped. A zero fillet gives a plain box
+  or cylinder because coincident vertices are welded.
+
 ## Material classes
 
 Known combined class IDs:
@@ -1137,7 +1190,9 @@ faces.
 - Character Studio Physique's spline deformation of deformable vertices,
   Physique above modifiers that change the vertex count, and Biped animation.
 - Edit Normals above modifiers that change the topology.
-- Tube and Capsule slices, and MAX's own Text glyph layout.
+- Tube, Capsule, and ChamferCyl slices, and MAX's own Text glyph layout.
+- ChamferBox smoothing with one fillet segment, and the real-world map size
+  option of the chamfer primitives.
 - Smoothing groups outside the confirmed Editable Mesh `0x0912` and Editable
   Poly `0x011A` variants.
 - N-gon boundary and hidden-edge semantics in every Editable Poly version.
