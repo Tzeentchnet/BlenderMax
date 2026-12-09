@@ -123,6 +123,21 @@ EDIT_MESH_MODIFIER = 0x0000000000000050
 # Edit Mesh mesh-delta chunks this decoder does not understand (vertex and
 # face creation, map-channel edits). Their presence disables evaluation.
 EDIT_MESH_UNSUPPORTED = {0x2770, 0x2771, 0x2772, 0x2775, 0x2776, 0x2781}
+# Later Edit Mesh local data stores a MeshDelta (ModApp 0x2512 -> 0x4000)
+# instead of the 0x2765 delta. Decoded chunks: input counts, vertex creates,
+# vertex moves and face creates; map-channel counts and selection bit arrays
+# are bookkeeping. Any other chunk (deletes, clones, remaps, map edits)
+# disables evaluation.
+MESH_DELTA_VERTEX_COUNT = 0x0100
+MESH_DELTA_FACE_COUNT = 0x0110
+MESH_DELTA_VERTEX_CREATE = 0x0130  # u32 count, then (u32 original, Point3)
+MESH_DELTA_VERTEX_MOVE = 0x0140  # u32 count, then (u32 vertex, Point3 offset)
+MESH_DELTA_FACE_CREATE = 0x0208  # u32 count, then (u32 original, u32 v[3], u32 smoothing, u32 flags)
+MESH_DELTA_BOOKKEEPING = {
+    0x0300, 0x0320, 0x0324, 0x0328, 0x0340,  # map channel counts and support
+    0x0400, 0x0410, 0x0420, 0x2700,  # vertex, edge and face selection
+}
+MESH_DELTA_NONE = 0xFFFFFFFF  # "original" of a created vertex or face
 UNWRAP_MODIFIERS = {
     0x72BA4E1F02DF2E3A: 'Unwrap UVW',
     0x72BA4F2902DF2E3A: 'UnwrapUVW+',
@@ -3106,7 +3121,8 @@ def get_edit_mesh(mod_app, vertex_count, face_count):
     local = mod_app.get_first(0x2512) if mod_app is not None else None
     delta = local.get_first(0x2765) if local is not None else None
     if delta is None:
-        return None
+        blob = local.get_first(0x4000) if local is not None else None
+        return get_mesh_delta(blob, vertex_count, face_count) if blob is not None else None
     if any(child.types in EDIT_MESH_UNSUPPORTED for child in delta.children):
         return None
     if (
@@ -3157,6 +3173,102 @@ def get_edit_mesh(mod_app, vertex_count, face_count):
     }
 
 
+def _mesh_delta_records(chunk, record_size):
+    """The u32 count and record bytes of a MeshDelta table, or None."""
+    data = chunk.data if chunk is not None else None
+    if not isinstance(data, bytes) or len(data) < 4:
+        return None
+    count = struct.unpack_from("<I", data)[0]
+    if len(data) != 4 + count * record_size:
+        return None
+    return count, data[4:]
+
+
+def get_mesh_delta(blob, vertex_count, face_count):
+    """Decode MeshDelta Edit Mesh local data (0x2512 -> 0x4000), or None.
+
+    Supports vertex moves and created vertices and faces, which are appended
+    after the input ones. Returns the get_edit_mesh() layout plus
+    ``new_vertices`` (N x 3) and ``new_faces`` (vertex triple, smoothing
+    group, 0-based material ID), or None when the delta holds anything else
+    or its stored input counts do not match (the face count only matters
+    when faces are created).
+    """
+    decoded = {
+        MESH_DELTA_VERTEX_COUNT, MESH_DELTA_FACE_COUNT, MESH_DELTA_VERTEX_CREATE,
+        MESH_DELTA_VERTEX_MOVE, MESH_DELTA_FACE_CREATE,
+    }
+    pending = list(blob.children)
+    while pending:
+        chunk = pending.pop()
+        if chunk.types in MESH_DELTA_BOOKKEEPING:
+            pending.extend(getattr(chunk, "children", None) or ())
+        elif chunk.types not in decoded:
+            return None
+    # Edit Mesh works on a triangle mesh, so above an Editable Poly its stored
+    # face count is the triangle count. Vertex order survives that conversion,
+    # so moves still apply; created faces need the face counts to agree.
+    if _u32(blob.get_first(MESH_DELTA_VERTEX_COUNT)) != vertex_count:
+        return None
+    faces_match = _u32(blob.get_first(MESH_DELTA_FACE_COUNT)) == face_count
+
+    new_vertices = np.empty((0, 3), dtype=np.float64)
+    creates = blob.get_first(MESH_DELTA_VERTEX_CREATE)
+    if creates is not None:
+        table = _mesh_delta_records(creates, 16)
+        if table is None:
+            return None
+        records = np.frombuffer(table[1], dtype=np.dtype([("original", "<u4"), ("co", "<f4", 3)]))
+        # A clone keeps its original's index; only plain creation is known.
+        if (records["original"] != MESH_DELTA_NONE).any():
+            return None
+        new_vertices = records["co"].astype(np.float64)
+    total = vertex_count + len(new_vertices)
+
+    offsets = None
+    moves = blob.get_first(MESH_DELTA_VERTEX_MOVE)
+    if moves is not None:
+        table = _mesh_delta_records(moves, 16)
+        if table is None:
+            return None
+        records = np.frombuffer(table[1], dtype=np.dtype([("vertex", "<u4"), ("offset", "<f4", 3)]))
+        if len(records) and int(records["vertex"].max()) >= total:
+            return None
+        offsets = np.zeros((total, 3), dtype=np.float64)
+        np.add.at(offsets, records["vertex"].astype(np.int64), records["offset"].astype(np.float64))
+
+    new_faces = []
+    faces = blob.get_first(MESH_DELTA_FACE_CREATE)
+    if faces is not None:
+        table = _mesh_delta_records(faces, 24)
+        if table is None or (table[0] and not faces_match):
+            return None
+        records = np.frombuffer(table[1], dtype=np.dtype([
+            ("original", "<u4"), ("v", "<u4", 3), ("smoothing", "<u4"), ("flags", "<u4"),
+        ]))
+        if (records["original"] != MESH_DELTA_NONE).any():
+            return None
+        if len(records) and int(records["v"].max()) >= total:
+            return None
+        # Face flags keep edge visibility in the low bits, the material ID high.
+        new_faces = [
+            (tuple(int(v) for v in record["v"]), int(record["smoothing"]), int(record["flags"]) >> 16)
+            for record in records
+        ]
+
+    return {
+        "vertex_count": vertex_count,
+        "face_count": face_count,
+        "offsets": offsets,
+        "alive_vertices": np.arange(total, dtype=np.int64),
+        "alive_faces": np.arange(face_count, dtype=np.int64),
+        "faces": None,
+        "smoothing": None,
+        "new_vertices": new_vertices,
+        "new_faces": new_faces,
+    }
+
+
 CORNER_DATA_FIELDS = {
     'FLOAT': ("value", 1, np.float32),
     'INT': ("value", 1, np.int32),
@@ -3170,7 +3282,8 @@ CORNER_DATA_FIELDS = {
 def copy_corner_data(mesh, new, corner_loops):
     """Copy UV maps, color and other face-corner attributes to a rebuilt mesh.
 
-    ``corner_loops`` gives, for each corner of ``new``, the source loop.
+    ``corner_loops`` gives, for each corner of ``new``, the source loop, or
+    -1 for a corner without one, which gets zeros.
     UV maps are copied first and in order so channel 1 keeps index 0.
     """
     uv_names = [layer.name for layer in mesh.uv_layers]
@@ -3188,8 +3301,10 @@ def copy_corner_data(mesh, new, corner_loops):
         key, width, dtype = field
         values = np.empty(len(mesh.loops) * width, dtype=dtype)
         attribute.data.foreach_get(key, values)
+        # A trailing zero row serves corners without a source loop (-1).
+        rows = np.vstack((values.reshape(-1, width), np.zeros((1, width), dtype=dtype)))
         target = new.attributes.new(name=name, type=attribute.data_type, domain='CORNER')
-        target.data.foreach_set(key, values.reshape(-1, width)[corner_loops].ravel())
+        target.data.foreach_set(key, rows[corner_loops].ravel())
     if mesh.uv_layers.active is not None and mesh.uv_layers.active.name in new.uv_layers:
         new.uv_layers.active = new.uv_layers[mesh.uv_layers.active.name]
     active_color = mesh.color_attributes.active_color
@@ -3207,6 +3322,8 @@ def apply_edit_mesh(obj, edit):
 
     Output face i comes from surviving input face i: its material, UVs, and
     (unless the Edit Mesh stores new ones) smoothing groups are carried over.
+    Faces a MeshDelta creates follow them, with their stored smoothing group
+    and material ID and zero UVs.
     """
     mesh = obj.data
     source = face_sources.get(mesh.as_pointer()) if obj.type == 'MESH' else None
@@ -3216,9 +3333,16 @@ def apply_edit_mesh(obj, edit):
         or len(mesh.vertices) != edit["vertex_count"]
     ):
         return False
+    new_faces = edit.get("new_faces", ())
+    material_slot = edit_poly_material_slot(obj) if new_faces else None
+    if new_faces and len(mesh.materials) > 1 and material_slot(0) is None:
+        return False
     positions = np.empty(len(mesh.vertices) * 3, dtype=np.float64)
     mesh.vertices.foreach_get("co", positions)
     positions = positions.reshape(-1, 3)
+    new_vertices = edit.get("new_vertices")
+    if new_vertices is not None and len(new_vertices):
+        positions = np.vstack((positions, new_vertices))
     if edit["offsets"] is not None:
         positions = positions + edit["offsets"]
     alive_vertices = edit["alive_vertices"]
@@ -3265,6 +3389,19 @@ def apply_edit_mesh(obj, edit):
         smoothing.append(
             int(edit["smoothing"][out_index]) if edit["smoothing"] is not None else int(old_smoothing[poly])
         )
+    face_materials = [int(material_index[poly]) for poly in face_poly]
+
+    # MeshDelta-created faces follow the surviving input faces. They carry no
+    # map data, so their corners get zero UVs and colors (source loop -1).
+    for number, (vertices, group, material_id) in enumerate(new_faces):
+        face = remap[np.asarray(vertices, dtype=np.int64)]
+        if (face < 0).any() or len(set(face.tolist())) != len(face):
+            continue
+        faces.append(face)
+        kept.append(len(edit["alive_faces"]) + number)
+        corner_loops.extend((-1,) * len(face))
+        smoothing.append(group)
+        face_materials.append(material_slot(material_id) if len(mesh.materials) > 1 else 0)
 
     shape = Mesh3d()
     shape.verts = positions[alive_vertices].astype(np.float32).ravel()
@@ -3274,11 +3411,13 @@ def apply_edit_mesh(obj, edit):
     for material in mesh.materials:
         new.materials.append(material)
     new.update(calc_edges=True)
-    if len(face_poly):
-        new.polygons.foreach_set("material_index", material_index[np.asarray(face_poly)])
+    if len(face_materials):
+        new.polygons.foreach_set("material_index", np.asarray(face_materials, dtype=np.int32))
     apply_smoothing_groups(new, np.asarray(smoothing, dtype=np.uint32))
     new.update()
-    face_sources[new.as_pointer()] = (len(edit["alive_faces"]), np.asarray(kept, dtype=np.int64))
+    face_sources[new.as_pointer()] = (
+        len(edit["alive_faces"]) + len(new_faces), np.asarray(kept, dtype=np.int64)
+    )
     edit_mesh_outputs.add(new.as_pointer())
     replace_mesh(obj, new)
     return True

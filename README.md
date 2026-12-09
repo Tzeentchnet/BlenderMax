@@ -37,7 +37,9 @@ texture discovery, and researcher-facing format documentation.
   match the incoming mesh.
 - Edit Mesh vertex moves, vertex and face deletions, rebuilt faces, and
   smoothing groups on Editable Mesh bases, evaluated bottom-up with the UVW
-  Map and Unwrap modifiers around them.
+  Map and Unwrap modifiers around them. The later MeshDelta layout adds
+  created vertices and faces, and its vertex moves also apply above an
+  Editable Poly.
 - Edit Poly modifiers whose saved history holds only vertex moves, vertex and
   face deletions, flipped faces, connected vertices, material IDs and
   smoothing groups, replayed on the incoming mesh and checked against the
@@ -144,9 +146,11 @@ Support is necessarily class- and version-specific.
   Catmull-Clark), smoothness below 1 and render iterations, Shell segments
   and edge options, and Mirror modifiers are not reproduced.
   TurboSmooth and MeshSmooth are capped at 3 viewport and 5 render levels.
-- Edit Mesh vertex/face creation and map edits, Edit Mesh on primitive or
-  Editable Poly bases, and face selections that limit a UVW Map above an
-  Edit Mesh are not reproduced.
+- Edit Mesh vertex/face creation and map edits in the 3ds Max 3 layout,
+  MeshDelta deletes, clones and map edits (created faces get zero UVs), Edit
+  Mesh on primitive bases or (beyond MeshDelta vertex moves) Editable Poly
+  bases, and face selections that limit a UVW Map above an Edit Mesh are not
+  reproduced.
 - An Edit Poly is applied only if every operation in its history is one of
   the decoded ones (see [scene data](docs/scene-data.md#edit-poly-modifier));
   extrude, chamfer, bevel, weld, edge connect, cut, attach, clone and the
