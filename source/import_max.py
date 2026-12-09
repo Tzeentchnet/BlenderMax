@@ -3685,6 +3685,22 @@ def create_shell(context, settings, node, shell, mat, mtx):
     return created
 
 
+def add_primitive(context, operator, base_height=0.0, **size):
+    """A Blender primitive at the world origin, its base raised to the pivot.
+
+    The add operators otherwise place the object at the 3D cursor, and the
+    node transform is applied on top of that location. MAX builds Box,
+    Cylinder and Cone upward from the pivot (downward for a negative height)
+    while Blender centers them, so their mesh is moved by half the signed
+    height. Sphere, Torus and Plane are centered in both.
+    """
+    operator(align='WORLD', location=(0.0, 0.0, 0.0), rotation=(0.0, 0.0, 0.0), **size)
+    obj = context.selected_objects[0]
+    if base_height:
+        obj.data.transform(mathutils.Matrix.Translation((0.0, 0.0, base_height / 2)))
+    return obj
+
+
 def create_plane(context, settings, node, plane, mat, mtx):
     created = []
     name = node.get_first(0x0962)
@@ -3701,8 +3717,7 @@ def create_plane(context, settings, node, plane, mat, mtx):
         except:
             length = UNPACK_BOX_DATA(parablock.children[1].data)[6]
             width = UNPACK_BOX_DATA(parablock.children[2].data)[6]
-    bpy.ops.mesh.primitive_plane_add(size=1.0, scale=(width, length, 0.0))
-    obj = context.selected_objects[0]
+    obj = add_primitive(context, bpy.ops.mesh.primitive_plane_add, size=1.0, scale=(width, length, 0.0))
     if name is not None:
         obj.name = name.data
     if ('MATERIAL' in obtypes):
@@ -3733,8 +3748,8 @@ def create_box(context, settings, node, box, mat, mtx):
                 width  = UNPACK_BOX_DATA(values[2].data)[6]
                 depth = UNPACK_BOX_DATA(values[3].data)[6]
         height = -depth if (depth < 0) else depth
-        bpy.ops.mesh.primitive_cube_add(size=1.0, scale=(width, length, height))
-        obj = context.selected_objects[0]
+        obj = add_primitive(context, bpy.ops.mesh.primitive_cube_add, depth,
+                            size=1.0, scale=(width, length, height))
         if name is not None:
             obj.name = name.data
         if ('MATERIAL' in obtypes):
@@ -3764,8 +3779,7 @@ def create_sphere(context, settings, node, sphere, mat, mtx):
             rd = get_float(value.data)[0]
         except:
             rd = UNPACK_BOX_DATA(parablock.children[1].data)[6]
-    bpy.ops.mesh.primitive_uv_sphere_add(radius=rd)
-    obj = context.selected_objects[0]
+    obj = add_primitive(context, bpy.ops.mesh.primitive_uv_sphere_add, radius=rd)
     if name is not None:
         obj.name = name.data
     if ('MATERIAL' in obtypes):
@@ -3791,8 +3805,7 @@ def create_torus(context, settings, node, torus, mat, mtx):
         except:
             rd1 = UNPACK_BOX_DATA(parablock.children[1].data)[6]
             rd2 = UNPACK_BOX_DATA(parablock.children[2].data)[6]
-    bpy.ops.mesh.primitive_torus_add(major_radius=rd1, minor_radius=rd2)
-    obj = context.selected_objects[0]
+    obj = add_primitive(context, bpy.ops.mesh.primitive_torus_add, major_radius=rd1, minor_radius=rd2)
     if name is not None:
         obj.name = name.data
     if ('MATERIAL' in obtypes):
@@ -3821,8 +3834,7 @@ def create_cylinder(context, settings, node, cylinder, mat, mtx):
                 hg = UNPACK_BOX_DATA(values[2].data)[6]
         rad = -rd if (rd < 0) else rd
         height = -hg if (hg < 0) else hg
-        bpy.ops.mesh.primitive_cylinder_add(radius=rad, depth=height)
-        obj = context.selected_objects[0]
+        obj = add_primitive(context, bpy.ops.mesh.primitive_cylinder_add, hg, radius=rad, depth=height)
         if name is not None:
             obj.name = name.data
         if ('MATERIAL' in obtypes):
@@ -3855,8 +3867,10 @@ def create_cone(context, settings, node, cone, mat, mtx):
             rd2 = UNPACK_BOX_DATA(parablock.children[2].data)[6]
             hgt = UNPACK_BOX_DATA(parablock.children[3].data)[6]
     height = -hgt if (hgt < 0) else hgt
-    bpy.ops.mesh.primitive_cone_add(radius1=rd1, radius2=rd2, depth=height)
-    obj = context.selected_objects[0]
+    if hgt < 0:
+        # Radius 1 stays at the pivot, now the top of the downward cone.
+        rd1, rd2 = rd2, rd1
+    obj = add_primitive(context, bpy.ops.mesh.primitive_cone_add, hgt, radius1=rd1, radius2=rd2, depth=height)
     if name is not None:
         obj.name = name.data
     if ('MATERIAL' in obtypes):

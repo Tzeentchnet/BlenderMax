@@ -189,6 +189,73 @@ class PrimitiveTests(unittest.TestCase):
         self.assertEqual(len(mesh.verts) // 3, 4 * 12)
 
 
+class PrimitivePlacementTests(unittest.TestCase):
+    """Box, Cylinder and Cone stand on their pivot; nothing follows the 3D cursor."""
+
+    def setUp(self):
+        self.objects = []
+
+    def tearDown(self):
+        bpy.context.scene.cursor.location = (0.0, 0.0, 0.0)
+        for obj in self.objects:
+            mesh = obj.data
+            bpy.data.objects.remove(obj)
+            if mesh is not None and not mesh.users:
+                bpy.data.meshes.remove(mesh)
+
+    def build(self, creator, *values):
+        # Packed ParamBlock2 records: parameter values follow the first child.
+        block = Node(0x0008, [Node(0x0001, data=u32(len(values)))]
+                     + [pb2_parameter(i, v) for i, v in enumerate(values)])
+        node = Node(0x0001, [Node(0x0962, data="Prim")])
+        settings = ("scene.max", {'PRIMITIVE'}, False, None)
+        with ExitStack() as stack:
+            stub_chunk_access(stack)
+            created = creator(bpy.context, settings, node, Node(0x10, refs=[block]), None, Node(0x2005, guid=0))
+        self.objects.extend(created)
+        self.assertEqual(len(created), 1)
+        obj = created[0]
+        return [obj.matrix_world @ vertex.co for vertex in obj.data.vertices]
+
+    def z_range(self, points):
+        return round(min(p.z for p in points), 5), round(max(p.z for p in points), 5)
+
+    def radius_at(self, points, z):
+        return round(max(math.hypot(p.x, p.y) for p in points if abs(p.z - z) < 1e-5), 5)
+
+    def test_box_base_sits_on_pivot(self):
+        points = self.build(import_max.create_box, 4.0, 2.0, 3.0)
+        self.assertEqual(self.z_range(points), (0.0, 3.0))
+        self.assertEqual(round(max(p.x for p in points), 5), 1.0)
+        self.assertEqual(round(max(p.y for p in points), 5), 2.0)
+        self.assertEqual(self.z_range(self.build(import_max.create_box, 4.0, 2.0, -3.0)), (-3.0, 0.0))
+
+    def test_cylinder_base_sits_on_pivot(self):
+        self.assertEqual(self.z_range(self.build(import_max.create_cylinder, 1.5, 4.0)), (0.0, 4.0))
+        self.assertEqual(self.z_range(self.build(import_max.create_cylinder, 1.5, -4.0)), (-4.0, 0.0))
+
+    def test_cone_keeps_radius_one_on_pivot(self):
+        points = self.build(import_max.create_cone, 2.0, 0.5, 4.0)
+        self.assertEqual(self.z_range(points), (0.0, 4.0))
+        self.assertEqual(self.radius_at(points, 0.0), 2.0)
+        self.assertEqual(self.radius_at(points, 4.0), 0.5)
+        points = self.build(import_max.create_cone, 2.0, 0.5, -4.0)
+        self.assertEqual(self.z_range(points), (-4.0, 0.0))
+        self.assertEqual(self.radius_at(points, 0.0), 2.0)
+        self.assertEqual(self.radius_at(points, -4.0), 0.5)
+
+    def test_sphere_stays_centered(self):
+        points = self.build(import_max.create_sphere, 2.0)
+        self.assertEqual(self.z_range(points), (-2.0, 2.0))
+
+    def test_ignores_3d_cursor(self):
+        bpy.context.scene.cursor.location = (5.0, 6.0, 7.0)
+        points = self.build(import_max.create_sphere, 2.0)
+        self.assertEqual(tuple(self.objects[-1].matrix_world.translation), (0.0, 0.0, 0.0))
+        self.assertEqual(self.z_range(points), (-2.0, 2.0))
+        self.assertEqual(round(max(p.x for p in points), 5), 2.0)
+
+
 class StoredMeshTests(unittest.TestCase):
     def test_recognizes_triangle_and_poly_layouts(self):
         tri = Node(0x08FE, [Node(0x0914, data=u32(3) + bytes(36)), Node(0x0912, data=u32(1) + bytes(20))])
