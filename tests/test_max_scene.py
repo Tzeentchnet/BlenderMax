@@ -960,6 +960,24 @@ class XRefTests(unittest.TestCase):
         self.assertIsNone(import_max.xref_source(str(self.master), xref_object("C:\\gone\\x.max", "Hall")))
         self.assertTrue(any("not found" in entry[3] for entry in max_report.entries()))
 
+    def test_source_found_through_the_import_search_settings(self):
+        # A library that ships its source scenes in a maps folder beside the scenes folder.
+        root = Path(self.folder.name)
+        (root / "scenes").mkdir()
+        (root / "textures" / "city").mkdir(parents=True)
+        shipped = root / "textures" / "city" / "tower.max"
+        shipped.write_bytes(b"")
+        master = str(root / "scenes" / "layout.max")
+        record = xref_object("D:\\work\\city\\tower.max", "Tower", nested=True)
+
+        self.assertIsNone(import_max.xref_source(master, record))
+        found = import_max.xref_source(master, record, import_max.TextureResolver(master))
+        self.assertEqual(found, (shipped.resolve(), "Tower"))
+        no_search = import_max.TextureResolver(master, recursive=False)
+        self.assertIsNone(import_max.xref_source(master, record, no_search))
+        directory = import_max.TextureResolver(master, str(root / "textures" / "city"), recursive=False)
+        self.assertEqual(import_max.xref_source(master, record, directory), (shipped.resolve(), "Tower"))
+
     def test_builds_source_object_with_the_xref_node_offset(self):
         from mathutils import Matrix
 
