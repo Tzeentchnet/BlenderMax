@@ -998,6 +998,46 @@ class XRefTests(unittest.TestCase):
         self.assertIs(again[0].data, created[0].data)
         self.assertEqual(again[0].name, "Hall02")
 
+    def import_xref_to(self, names, wanted="Hall"):
+        """Import one XRef naming ``wanted`` from a source scene holding ``names``."""
+        built = []
+
+        def build(context, settings, node, msh, mat, prs):
+            built.append(node)
+            mesh = bpy.data.meshes.new("Hall")
+            mesh.from_pydata([(0, 0, 0), (1, 0, 0), (0, 1, 0)], [], [(0, 1, 2)])
+            obj = bpy.data.objects.new("Hall", mesh)
+            context.collection.objects.link(obj)
+            return [obj], 0
+
+        with ExitStack() as stack:
+            stub_chunk_access(stack)
+            stack.enter_context(patch.object(import_max, "read_xref_scene",
+                                             return_value=(import_max.scene_state(), names)))
+            stack.enter_context(patch.object(import_max, "create_mesh", side_effect=build))
+            stack.enter_context(patch.object(import_max, "apply_saved_normals"))
+            record = xref_object(str(self.source), wanted)
+            _, created = import_max.create_object(bpy.context, self.settings, scene_node("Hall01", record), False)
+        return built, created
+
+    def test_renamed_source_object_falls_back_to_the_only_geometry(self):
+        renamed = scene_node("Hall_v2", Node(0x08FE, super_id=0x10))
+        camera = scene_node("Camera01", Node(0x1001, super_id=0x20))
+        helper = scene_node("Root", None)
+        built, created = self.import_xref_to({"Hall_v2": renamed, "Camera01": camera, "Root": helper})
+        self.assertEqual(built, [renamed])
+        self.assertEqual([obj.name for obj in created], ["Hall01"])
+        self.assertTrue(any("'Hall' not found in hallways.max; using its only geometry object 'Hall_v2'" in entry[3]
+                            for entry in max_report.entries()))
+
+    def test_renamed_source_object_among_several_stays_unresolved(self):
+        first = scene_node("Hall_a", Node(0x08FE, super_id=0x10))
+        second = scene_node("Hall_b", Node(0x08FE, super_id=0x10))
+        built, created = self.import_xref_to({"Hall_a": first, "Hall_b": second})
+        self.assertEqual((built, created), ([], []))
+        messages = [entry[3] for entry in max_report.entries()]
+        self.assertIn("object 'Hall' not found in hallways.max", messages)
+
     def test_missing_source_object_is_reported(self):
         record = xref_object(str(self.source), "Ghost")
         with ExitStack() as stack:
