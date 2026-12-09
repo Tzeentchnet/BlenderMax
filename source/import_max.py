@@ -110,6 +110,8 @@ EDIT_MESH = 0x00000000E44F10B3  # Editable Mesh
 EDIT_POLY = 0x192F60981BF8338D  # Editable Poly
 POLY_MESH = 0x000000005D21369A  # PolyMeshObject
 CAMERA_TARGET = 0x0000000000001020  # Camera Target
+NODE_GROUP_HEAD = 0x00000040  # node flag: heads a group
+NODE_HIDDEN = 0x00100000  # node flag: hidden
 LAYER_MTL = 0x8425554E65486584  # CoronaLayeredMtl
 COPHY_MTL = 0x871517206912AB89  # CoronaPhysicalMtl
 SURF_MTL = 0x62F74B4C7E73161F  # Standard Surface
@@ -4117,15 +4119,58 @@ def assign_layers(context, imported_nodes):
     return collections
 
 
+def get_node_flags(node):
+    """The node flag word, the second ``uint32`` of ``0x0960``; 0 when absent."""
+    chunk = node.get_first(0x0960) if node is not None else None
+    data = getattr(chunk, 'raw_data', None) if chunk is not None else None
+    if isinstance(data, bytes) and len(data) >= 8:
+        return struct.unpack_from('<I', data, 4)[0]
+    return 0
+
+
+def is_node_hidden(node):
+    """Whether MAX hides the node: its own hidden flag, or that of a group it is in.
+
+    Hiding a linked parent does not hide its children in MAX, so only group
+    heads pass their state down.
+    """
+    seen = set()
+    while node is not None and id(node) not in seen:
+        seen.add(id(node))
+        if get_node_flags(node) & NODE_HIDDEN:
+            return True
+        node = get_node_parent(node)
+        if not get_node_flags(node) & NODE_GROUP_HEAD:
+            return False
+    return False
+
+
 def mark_group_heads(imported_nodes):
     """Flag the empties that head a MAX group (node flag 0x40)."""
     for node, nodename, objects in imported_nodes:
-        chunk = node.get_first(0x0960)
-        data = getattr(chunk, 'raw_data', None) if chunk is not None else None
-        if isinstance(data, bytes) and len(data) >= 8 and struct.unpack_from('<I', data, 4)[0] & 0x40:
+        if get_node_flags(node) & NODE_GROUP_HEAD:
             for obj in objects:
                 if obj.type == 'EMPTY':
                     obj['max_group_head'] = True
+
+
+def hide_hidden_nodes(context, imported_nodes):
+    """Hide objects of nodes hidden in MAX in the viewport and the render.
+
+    Hidden lights keep rendering, as MAX still lights the scene with them.
+    Objects outside the view layer are disabled in viewports instead.
+    """
+    view_layer = context.view_layer
+    for node, nodename, objects in imported_nodes:
+        if not is_node_hidden(node):
+            continue
+        for obj in objects:
+            try:
+                obj.hide_set(True, view_layer=view_layer)
+            except RuntimeError:
+                obj.hide_viewport = True
+            if obj.type != 'LIGHT':
+                obj.hide_render = True
 
 
 _SCENE_STATE = ("CONFIG", "CLS_DATA", "DLL_DIR_LIST", "CLS_DIR3_LIST", "VID_PST_QUE", "SCENE_LIST", "META_DATA")
@@ -4442,6 +4487,7 @@ def make_scene(context, settings, mscale, transform, parent, animation_options):
     if import_options.get("use_layers", True):
         assign_layers(context, imported_nodes)
     mark_group_heads(imported_nodes)
+    hide_hidden_nodes(context, imported_nodes)
 
     # Apply matrix and assign parents to objects. Nodes, not names, are the
     # keys: several MAX nodes may share a name.

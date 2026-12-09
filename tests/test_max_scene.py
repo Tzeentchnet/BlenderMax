@@ -1138,6 +1138,91 @@ class ScriptedMaterialTests(unittest.TestCase):
         self.assertEqual(len(self.obj.data.materials), 0)
 
 
+def flagged_node(name, parent_index, flags):
+    """A scene node whose 0x0960 holds its parent index and node flags."""
+    return Node(0x0001, [Node(0x0960, data=u32(parent_index) + u32(flags)), Node(0x0962, data=name)],
+                super_id=0x1)
+
+
+class HiddenNodeTests(unittest.TestCase):
+    HIDDEN = import_max.NODE_HIDDEN
+    GROUP = import_max.NODE_GROUP_HEAD
+    MEMBER = 0x100  # group member bit; never read by the importer
+
+    def setUp(self):
+        # Child index: 0 root, 1 visible, 2 hidden, 3 hidden linked parent,
+        # 4 its visible child, 5 hidden group head, 6 member not itself
+        # flagged, 7 nested group head, 8 member of the nested group, 9 light.
+        self.nodes = [
+            Node(0x0001, super_id=0x1),
+            flagged_node("Box01", 0, 0x00800800),
+            flagged_node("Plane02", 0, 0x00901000),
+            flagged_node("Arm", 0, self.HIDDEN),
+            flagged_node("Hand", 3, 0),
+            flagged_node("Group01", 0, self.HIDDEN | self.GROUP),
+            flagged_node("Seat", 5, self.MEMBER),
+            flagged_node("Group02", 5, self.GROUP | self.MEMBER),
+            flagged_node("Leg", 7, self.MEMBER),
+            flagged_node("Omni01", 0, self.HIDDEN),
+        ]
+        self.scene = Node(0x2000, self.nodes)
+        self.stack = ExitStack()
+        self.stack.enter_context(patch.object(import_max, "SCENE_LIST", [self.scene]))
+
+    def tearDown(self):
+        self.stack.close()
+        for obj in list(bpy.data.objects):
+            bpy.data.objects.remove(obj)
+        for light in list(bpy.data.lights):
+            bpy.data.lights.remove(light)
+        for mesh in list(bpy.data.meshes):
+            bpy.data.meshes.remove(mesh)
+
+    def test_hidden_flag_and_hidden_groups(self):
+        hidden = [import_max.get_node_name(node) for node in self.nodes[1:] if import_max.is_node_hidden(node)]
+        self.assertEqual(hidden, ["Plane02", "Arm", "Group01", "Seat", "Group02", "Leg", "Omni01"])
+
+    def test_short_flag_chunk_is_not_hidden(self):
+        node = Node(0x0001, [Node(0x0960, data=u32(0))], super_id=0x1)
+        self.assertEqual(import_max.get_node_flags(node), 0)
+        self.assertFalse(import_max.is_node_hidden(node))
+
+    def test_object_outside_view_layer_is_disabled_in_viewports(self):
+        obj = bpy.data.objects.new("Plane02", bpy.data.meshes.new("Plane02"))
+        import_max.hide_hidden_nodes(bpy.context, [(self.nodes[2], "Plane02", [obj])])
+        self.assertEqual((obj.hide_viewport, obj.hide_render), (True, True))
+
+    def test_scene_keeps_hidden_objects_hidden(self):
+        def create_object(context, settings, node, transform):
+            name = import_max.get_node_name(node)
+            data = bpy.data.lights.new(name, 'POINT') if name.startswith("Omni") else bpy.data.meshes.new(name)
+            obj = bpy.data.objects.new(name, data)
+            context.collection.objects.link(obj)
+            return name, [obj]
+
+        settings = ("scene.max", set(), False, None)
+        with ExitStack() as stack:
+            stub_chunk_access(stack)
+            stack.enter_context(patch.object(import_max, "create_object", side_effect=create_object))
+            stack.enter_context(patch.object(import_max, "get_matrix_mesh_material", return_value=(None,) * 4))
+            stack.enter_context(patch.dict(import_max.import_options, {"use_layers": False}))
+            import_max.make_scene(bpy.context, settings, mathutils_identity(), False, self.scene,
+                                  {"enabled": False})
+
+        state = {obj.name: (obj.hide_get(), obj.hide_render) for obj in bpy.context.scene.objects}
+        self.assertEqual(state, {
+            "Box01": (False, False),
+            "Plane02": (True, True),
+            "Arm": (True, True),
+            "Hand": (False, False),
+            "Group01": (True, True),
+            "Seat": (True, True),
+            "Group02": (True, True),
+            "Leg": (True, True),
+            "Omni01": (True, False),
+        })
+
+
 class PlaceholderTests(unittest.TestCase):
     def tearDown(self):
         for obj in list(bpy.data.objects):

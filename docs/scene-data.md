@@ -11,7 +11,7 @@ Known node-local chunks:
 
 | Chunk | Interpretation | Status |
 |---|---|---|
-| `0x0960` | Parent Scene child index (`uint32`) | Confirmed |
+| `0x0960` | Parent Scene child index (`uint32`), node flags (`uint32`) | Confirmed |
 | `0x0962` | Node name (UTF-16LE) | Confirmed |
 | `0x096A` | Object/pivot translation (`float32[3]`) | Confirmed |
 | `0x096B` | Object/pivot quaternion (`float32[4]`, `x y z w`) | Confirmed |
@@ -304,6 +304,14 @@ Instanced nodes share the same geometry object in the reference graph.
 BlenderMax reuses one Blender mesh for nodes that share geometry, material,
 and object offset. Node flag `0x40` in the second `uint32` of `0x0960` marks a
 group head; such empties get the `max_group_head` property.
+
+Node flag `0x00100000` marks a hidden node. Hiding a closed group sets it on
+the head and on every member. Some scenes set it on the head of an open group
+alone (head flags `0xC0`, members `0x300`); its members count as hidden too.
+A hidden parent outside a group does not hide its linked children. BlenderMax
+imports hidden nodes hidden in the viewport (the view layer's hide state, so
+Alt+H shows them) and in renders. Hidden lights keep rendering, since MAX
+still lights the scene with them.
 
 Node names are not unique in MAX scenes. Parent, transform, and target
 lookups are keyed by the node itself, never by name.
