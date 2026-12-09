@@ -4198,6 +4198,36 @@ def xref_source(scene_path, msh):
     return resolved, record.name
 
 
+GEOMETRY_SUPER_ID = 0x10
+
+
+def xref_source_node(state, names, name, path, what="object"):
+    """The node an XRef record names in its source scene, or None.
+
+    A source object renamed after the XRef was made no longer matches the
+    record. When the source scene holds exactly one geometry object, that
+    object is used and the substitution is reported; otherwise the XRef is
+    reported as unresolved.
+    """
+    src_node = names.get(name)
+    if src_node is not None:
+        return src_node
+    outer = scene_state()
+    set_scene_state(state)
+    try:
+        geometry = [(node_name, node) for node_name, node in names.items()
+                    if get_super_id(saved_base_object(get_matrix_mesh_material(node)[1])) == GEOMETRY_SUPER_ID]
+    finally:
+        set_scene_state(outer)
+    if len(geometry) == 1:
+        only_name, only_node = geometry[0]
+        note("XRef", "%s %r not found in %s; using its only geometry object %r"
+             % (what, name, path.name, only_name))
+        return only_node
+    note("XRef", "%s %r not found in %s" % (what, name, path.name))
+    return None
+
+
 def create_xref_object(context, settings, node, msh, p_mtx, offset_key):
     """The source object of an XRef, built from its own scene.
 
@@ -4220,9 +4250,8 @@ def create_xref_object(context, settings, node, msh, p_mtx, offset_key):
     if loaded is None:
         return []
     state, names = loaded
-    src_node = names.get(name)
+    src_node = xref_source_node(state, names, name, path)
     if src_node is None:
-        note("XRef", "object %r not found in %s" % (name, path.name))
         return []
     outer = scene_state()
     set_scene_state(state)
@@ -4267,9 +4296,8 @@ def adjust_xref_material(resolver, obj, mat, name=None, depth=0):
     if loaded is None:
         return None
     state, names = loaded
-    src_node = names.get(objname)
+    src_node = xref_source_node(state, names, objname, path, "material object")
     if src_node is None:
-        note("XRef", "material object %r not found in %s" % (objname, path.name))
         return None
     outer = scene_state()
     set_scene_state(state)
