@@ -21,13 +21,15 @@ REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 if str(REPOSITORY_ROOT) not in sys.path:
     sys.path.insert(0, str(REPOSITORY_ROOT))
 
-from source import import_max  # noqa: E402
+from source import import_max, max_report  # noqa: E402
 from source.import_max import (  # noqa: E402
     MaterialSlotMap,
     Mesh3d,
     apply_edit_mesh,
     apply_unwrap,
+    calc_point_3d,
     channel_one_layer,
+    create_editable_poly,
     create_mesh,
     create_shape,
     delete_sequence,
@@ -39,6 +41,7 @@ from source.import_max import (  # noqa: E402
     get_unwrap_uvs,
     get_legacy_standard_material,
     get_paramblock_values,
+    poly_face_size,
     read_mesh_map_channels,
     read_poly_map_channels,
     remap_material_indices,
@@ -299,6 +302,77 @@ class MeshRobustnessTests(unittest.TestCase):
         self.assertEqual(created, [sentinel])
         self.assertEqual(uid, import_max.MARKER)
         dummy.assert_called_once()
+
+
+def poly_face(indices, flags=0x10, smoothing=1):
+    """One Editable Poly 0x011A face record with a smoothing mask."""
+    record = struct.pack("<I%dIH" % len(indices), len(indices), *indices, flags)
+    return record + (struct.pack("<I", smoothing) if flags & 0x10 else b"")
+
+
+class PolyFaceRecordTests(unittest.TestCase):
+    QUADS = poly_face((0, 1, 2, 3)) + poly_face((3, 2, 1, 0))
+
+    def setUp(self):
+        max_report.clear()
+
+    def tearDown(self):
+        max_report.clear()
+
+    def faces(self, data):
+        mesh = Mesh3d()
+        mesh.set(calc_point_3d(Node(0x011A, data=data)))
+        return mesh.faces
+
+    def damage_notes(self):
+        return [entry[3] for entry in max_report.entries()
+                if entry[2] == "Mesh" and "damaged" in entry[3]]
+
+    def test_reads_intact_records(self):
+        data = struct.pack("<I", 2) + self.QUADS
+        self.assertEqual(self.faces(data), [(0, 1, 2, 3), (3, 2, 1, 0)])
+        self.assertEqual(self.damage_notes(), [])
+
+    def test_stops_at_a_degree_past_the_chunk_end(self):
+        # A damaged sector of a real scene put degree 0xF4BE2F39 here; a smaller
+        # one keeps the unfixed reader from allocating the whole format string.
+        data = struct.pack("<I", 5) + self.QUADS + struct.pack("<I", 1000000) + bytes(64)
+        self.assertEqual(self.faces(data), [(0, 1, 2, 3), (3, 2, 1, 0)])
+        self.assertEqual(self.damage_notes(), ["face data is damaged after 2 of 5 faces; the rest are not imported"])
+
+    def test_stops_at_a_flag_field_past_the_chunk_end(self):
+        data = struct.pack("<I", 3) + self.QUADS + poly_face((0, 1, 2))[:-2]
+        self.assertEqual(self.faces(data), [(0, 1, 2, 3), (3, 2, 1, 0)])
+        self.assertEqual(len(self.damage_notes()), 1)
+
+    def test_record_sizes(self):
+        self.assertEqual(poly_face_size(poly_face((0, 1, 2, 3)), 0), 4 + 16 + 2 + 4)
+        diagonals = struct.pack("<5IH2I", 4, 0, 1, 2, 3, 0x20, 0, 2)
+        self.assertEqual(poly_face_size(diagonals, 0), len(diagonals))
+        self.assertIsNone(poly_face_size(struct.pack("<I", 0xF4BE2F39) + bytes(32), 0))
+        # Diagonals of a face with fewer than three corners would have a negative size.
+        self.assertIsNone(poly_face_size(struct.pack("<3IH", 2, 0, 1, 0x20) + bytes(16), 0))
+        self.assertIsNone(poly_face_size(b"\x04\x00", 0))
+
+    def test_damaged_editable_poly_keeps_the_faces_before_the_damage(self):
+        vertices = b"".join(struct.pack("<I3f", 0, *point) for point in ((0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0)))
+        faces = struct.pack("<I", 3) + self.QUADS + struct.pack("<I", 1000000) + bytes(8)
+        poly = Node(0x08FE, [
+            Node(0x0100, data=struct.pack("<I", 4) + vertices),
+            Node(0x011A, data=faces),
+        ])
+        node = Node(0x0001, [Node(0x0962, data="Damaged")])
+        context = SimpleNamespace(view_layer=bpy.context.view_layer)
+        import_max.object_list.clear()
+
+        created = create_editable_poly(context, ("damaged.max", set(), False, None), node, Node(0x0, [poly]), None)
+
+        self.assertEqual(len(created), 1)
+        obj = created[0]
+        self.assertEqual(len(obj.data.polygons), 2)
+        self.assertEqual(len(self.damage_notes()), 1)
+        bpy.data.objects.remove(obj)
+        import_max.object_list.clear()
 
 
 def unwrap_modifier(vertices, faces):
