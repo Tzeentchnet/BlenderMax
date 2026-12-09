@@ -201,6 +201,17 @@ class StoredMeshTests(unittest.TestCase):
             truncated = Node(0x08FE, [Node(0x0914, data=u32(9) + bytes(36)), Node(0x0912, data=u32(1) + bytes(20))])
             self.assertIsNone(stored_mesh_layout(Node(0x77, [truncated], super_id=0x10)))
 
+    def test_recognizes_poly_layout_with_dead_vertices(self):
+        # A dead vertex (flag 0x2) is saved as its flag word alone.
+        vertices = u32(4) + bytes(16) + u32(0x2) + bytes(32)
+        edges = Node(0x0108, data=u32(1) + bytes(24))
+        with ExitStack() as stack:
+            stub_chunk_access(stack)
+            poly = Node(0x08FE, [Node(0x0100, data=vertices), edges])
+            self.assertEqual(stored_mesh_layout(Node(0x77, [poly], super_id=0x10)), 'POLY')
+            short = Node(0x08FE, [Node(0x0100, data=vertices[:-4]), edges])
+            self.assertIsNone(stored_mesh_layout(Node(0x77, [short], super_id=0x10)))
+
 
 def knot_record(point, in_vec, out_vec, knot_type=1, line_type=1):
     return struct.pack("<2If9fI", knot_type, line_type, 0.0, *point, *in_vec, *out_vec, 0)

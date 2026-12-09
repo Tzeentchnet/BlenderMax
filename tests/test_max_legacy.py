@@ -301,6 +301,90 @@ class MeshRobustnessTests(unittest.TestCase):
         dummy.assert_called_once()
 
 
+def poly_vertices(*vertices):
+    """An Editable Poly 0x0100 payload; None marks a dead (MN_DEAD) vertex."""
+    data = struct.pack("<I", len(vertices))
+    for vertex in vertices:
+        if vertex is None:
+            data += struct.pack("<I", 0x04000002)  # dead, with an unrelated flag bit
+        else:
+            data += struct.pack("<I3f", 0x8, *vertex)
+    return data
+
+
+def poly_faces(*faces):
+    """An Editable Poly 0x011A payload of faces with no optional fields."""
+    data = struct.pack("<I", len(faces))
+    for face in faces:
+        data += struct.pack("<I%dIH" % len(face), len(face), *face, 0)
+    return data
+
+
+class EditablePolyVertexTests(unittest.TestCase):
+    QUAD = ((0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (1.0, 1.0, 0.0), (0.0, 1.0, 0.0))
+
+    def setUp(self):
+        import_max.object_list.clear()
+        self.settings = ("poly.max", {"MESH"}, False, None)
+
+    def tearDown(self):
+        import_max.object_list.clear()
+        for obj in list(bpy.data.objects):
+            bpy.data.objects.remove(obj)
+        for mesh in list(bpy.data.meshes):
+            bpy.data.meshes.remove(mesh)
+
+    def create(self, vertices, faces):
+        poly = Node(0x08FE, [Node(0x0100, data=vertices), Node(0x011A, data=faces)])
+        return import_max.create_editable_poly(
+            bpy.context, self.settings, Node(0x0001), Node(0x0000, [poly]), None)
+
+    def test_dead_vertices_store_no_coordinates(self):
+        a, b, c, d = self.QUAD
+        points, dead = import_max.get_poly_vertices(poly_vertices(a, None, b, None, None, c, d))
+
+        np.testing.assert_array_equal(dead, (False, True, False, True, True, False, False))
+        np.testing.assert_array_equal(
+            points.reshape(-1, 3)[~dead], self.QUAD)
+
+    def test_fixed_records_keep_every_vertex(self):
+        data = struct.pack("<I", 2) + struct.pack("<I3f", 0x200, 1, 2, 3) + struct.pack("<I3f", 0, 4, 5, 6)
+        points, dead = import_max.get_poly_vertices(data)
+
+        np.testing.assert_array_equal(points, (1, 2, 3, 4, 5, 6))
+        self.assertFalse(dead.any())
+
+    def test_rejects_vertex_records_that_do_not_fill_the_chunk(self):
+        complete = poly_vertices((0, 0, 0), None, (1, 0, 0))
+        for data in (
+            b"",
+            complete[:-4],  # last vertex truncated
+            complete + bytes(4),  # bytes after the last vertex
+            struct.pack("<I", 1000) + complete[4:],  # count past the data
+            struct.pack("<I", 1) + complete[4:],  # count below the records
+        ):
+            with self.subTest(size=len(data)), self.assertRaises(ValueError):
+                import_max.get_poly_vertices(data)
+
+    def test_faces_index_vertices_after_dead_ones(self):
+        a, b, c, d = self.QUAD
+        vertices = poly_vertices(a, None, b, None, None, c, d)
+        created = self.create(vertices, poly_faces((0, 2, 5, 6), (0, 1, 2)))
+
+        self.assertEqual(len(created), 1)
+        mesh = created[0].data
+        self.assertEqual(len(mesh.vertices), 4)
+        # The face through dead vertex 1 is dropped; the quad keeps its corners.
+        self.assertEqual(len(mesh.polygons), 1)
+        corners = [tuple(mesh.vertices[index].co) for index in mesh.polygons[0].vertices]
+        self.assertEqual(corners, list(self.QUAD))
+
+    def test_unreadable_vertices_skip_the_object(self):
+        vertices = poly_vertices(*self.QUAD)[:-6]
+        self.assertEqual(self.create(vertices, poly_faces((0, 1, 2, 3))), [])
+        self.assertEqual(len(bpy.data.meshes), 0)
+
+
 def unwrap_modifier(vertices, faces):
     vertices = np.asarray(vertices, dtype="<f4")
     faces = np.asarray(faces, dtype="<u4")
