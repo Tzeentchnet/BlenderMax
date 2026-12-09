@@ -43,9 +43,13 @@ from .max_animation import (
 from .max_materials import TextureResolver, clear_texture_cache
 from .max_primitives import (
     CAPSULE,
+    CHAMFER_BOX,
+    CHAMFER_CYL,
     GEOSPHERE,
     TUBE,
     build_capsule,
+    build_chamfer_box,
+    build_chamfer_cylinder,
     build_geosphere,
     build_tube,
     get_primitive_parameters,
@@ -2769,7 +2773,9 @@ def create_dummy_object(context, node, uid):
 
 
 # Built-in primitives, left out on purpose when 'PRIMITIVE' is not imported.
-PRIMITIVE_CLASSES = {0x10, 0x11, 0x12, 0x14, 0x19, 0x20, CONE, PLANE, GEOSPHERE, CAPSULE, TUBE}
+PRIMITIVE_CLASSES = {
+    0x10, 0x11, 0x12, 0x14, 0x19, 0x20, CONE, PLANE, GEOSPHERE, CAPSULE, TUBE, CHAMFER_BOX, CHAMFER_CYL,
+}
 
 
 def create_placeholder_object(context, node, msh):
@@ -3981,6 +3987,12 @@ def create_mesh(context, settings, node, msh, mat, mtx):
         elif (uid == TUBE and 'PRIMITIVE' in settings[1]):
             created = create_rebuilt_primitive(
                 context, settings, node, msh, mat, build_tube, "Tube")
+        elif (uid == CHAMFER_BOX and 'PRIMITIVE' in settings[1]):
+            created = create_rebuilt_primitive(
+                context, settings, node, msh, mat, build_chamfer_box, "ChamferBox")
+        elif (uid == CHAMFER_CYL and 'PRIMITIVE' in settings[1]):
+            created = create_rebuilt_primitive(
+                context, settings, node, msh, mat, build_chamfer_cylinder, "ChamferCyl")
         elif (uid in {0x2032, 0x2033}):
             created = create_shell(context, settings, node, msh, mat, mtx)
         elif (uid in {DUMMY, MARKER, POINT_HELPER} and 'EMPTY' in settings[1]):
