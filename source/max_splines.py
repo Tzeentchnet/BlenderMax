@@ -246,7 +246,7 @@ def lathe_mesh(polylines, settings, to_axis):
     IDs, smoothing groups).
     """
     columns = settings['segments'] * (PATCH_DIVISIONS if settings['output'] != 1 else 1)
-    full = abs(settings['degrees']) >= 360.0 - 1e-4
+    full = settings['degrees'] >= 360.0 - 1e-4
     sweep = math.radians(settings['degrees'])
     angles = np.linspace(0.0, sweep, columns if full else columns + 1, endpoint=not full)
     cosines, sines = np.cos(angles), np.sin(angles)
