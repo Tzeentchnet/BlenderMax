@@ -336,6 +336,21 @@ class MeshRobustnessTests(unittest.TestCase):
         np.testing.assert_allclose(normals, np.tile((0.0, 0.0, 1.0), (len(normals), 1)), atol=1e-5)
         bpy.data.meshes.remove(shape)
 
+    def test_sanitize_refills_face_with_hole_when_saved_triangles_fold_over(self):
+        # Vertex 7 was moved after MAX saved the triangulation, so its saved
+        # triangle (corners 4, 5, 6: vertices 0, 4, 7) now winds backwards.
+        mesh, face = self._holed_square()
+        mesh.verts = mesh.verts.copy()
+        mesh.verts[7 * 3:7 * 3 + 2] = (2.5, 2.0)
+        mesh.faces = [face]
+        mesh.diagonals = [(0, 8, 1, 8, 2, 8, 2, 7, 3, 7, 3, 6, 4, 6)]
+
+        self.assertEqual(sanitize_faces(mesh), 0)
+        area = self._filled_area(mesh, mesh.faces)
+        self.assertTrue((area[:, 2] > 0).all())
+        # The 4 x 4 square minus the moved hole, (1, 1) (2.5, 2) (3, 3) (3, 1).
+        self.assertAlmostEqual(area[:, 2].sum(), 14.5, places=5)
+
     def test_sanitize_fills_face_with_hole_when_saved_diagonals_are_invalid(self):
         for diagonals in ((0, 1) * 7, (0, 8, 1, 8)):
             with self.subTest(diagonals=diagonals):

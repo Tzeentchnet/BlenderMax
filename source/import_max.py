@@ -2595,25 +2595,33 @@ def triangulate_slit_face(positions, face, diagonals=()):
     """Triangles, as corner-index triples, covering a polygon that passes a vertex twice.
 
     The polygon's saved triangulation (``diagonals``, see
-    ``diagonal_triangles``) is used when it is complete. Otherwise the outer boundary and holes found by
+    ``diagonal_triangles``) is used when it is complete and none of its
+    triangles winds against the polygon. A saved triangle that does is
+    folded over its neighbours, as when vertices were moved after MAX
+    triangulated the face; its normal opposes the face's, and Blender's
+    smooth normals around it flip. Otherwise the outer boundary and holes found by
     ``slit_face_loops`` are filled in the polygon's plane. ``positions`` is
     an (N, 3) vertex array. Triangles without three distinct vertices, or
     whose corners are collinear (see ``has_area``), are left out; an empty
     list means nothing with area is left.
     """
-    triangles = diagonal_triangles(len(face), diagonals)
-    if triangles is not None:
-        return [triangle for triangle in triangles
-                if len({face[corner] for corner in triangle}) == 3 and has_area(positions, face, triangle)]
-    loops = slit_face_loops(face)
-    if not loops:
-        return []
     # The bridge edges cancel in the whole boundary's Newell normal, which
     # leaves the outer boundary's winding.
     vertices = np.asarray(face, dtype=np.int64)
     boundary = positions[vertices]
     normal = np.cross(boundary, np.roll(boundary, -1, axis=0)).sum(axis=0)
-    if not normal.any():
+    triangles = diagonal_triangles(len(face), diagonals)
+    if triangles is not None:
+        saved = [triangle for triangle in triangles
+                 if len({face[corner] for corner in triangle}) == 3 and has_area(positions, face, triangle)]
+        if not saved or not normal.any():
+            return saved
+        corners = positions[vertices[np.asarray(saved, dtype=np.int64)]]
+        facing = np.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0]) @ normal
+        if (facing > 0).all():
+            return saved
+    loops = slit_face_loops(face)
+    if not loops or not normal.any():
         return []
     # tessellate_polygon is given the polygon flattened into its plane.
     plane = mathutils.Vector(normal).to_track_quat('Z', 'Y').to_matrix().transposed()
