@@ -200,7 +200,7 @@ def apply_saved_normals(mesh, source, base, poly, offset, face_source, base_topo
                         get_guid, get_references, transparent, flip=False):
     """Set custom split normals from Edit Normals or the base specification.
 
-    ``face_source`` is (MAX face count, kept MAX face indices) for the
+    ``face_source`` is (MAX face count, MAX face index of each polygon) for the
     mesh's current topology; ``base_topology`` says whether that topology is
     still the base object's (no Edit Mesh applied). With ``flip`` the
     polygons' winding is reversed once the normals are mapped, as it must be
@@ -218,7 +218,11 @@ def apply_saved_normals(mesh, source, base, poly, offset, face_source, base_topo
             return False, "Edit Normals skipped: an Edit Mesh below it changed the mesh"
         return False, None
     source_face_count, kept = face_source
-    face_map = {int(source_index): imported for imported, source_index in enumerate(kept)}
+    # A MAX face imported as several polygons (a triangulated face with holes)
+    # maps to None and keeps Blender's normals.
+    face_map = {}
+    for imported, source_index in enumerate(kept):
+        face_map[int(source_index)] = None if int(source_index) in face_map else imported
     normal_matrix = offset.to_3x3().inverted_safe().transposed()
     base_spec = geometry.get_first(BASE_SPEC_POLY if poly else BASE_SPEC_TRI)
     for spec in (edit_spec, base_spec):

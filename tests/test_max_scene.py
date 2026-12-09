@@ -431,6 +431,28 @@ class SavedNormalTests(unittest.TestCase):
         self.assertFalse(applied)
         self.assertIn("Edit Mesh", message)
 
+    def test_face_split_into_triangles_keeps_blender_normals(self):
+        from source import max_normals
+
+        # MAX polygon 0 was imported as two triangles; polygon 1 as one.
+        self.mesh.clear_geometry()
+        self.mesh.from_pydata([(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0), (2, 0.5, 0)], [],
+                              [(0, 1, 2), (0, 2, 3), (1, 4, 2)])
+        tilt = (0.0, 0.6, 0.8)
+        spec = normal_spec([(1, 0, 0), tilt], {0: (0, 0, 0, 0), 1: (1, 1, 1)}, 2, poly=True)
+        base = Node(0xE44F10B3, [Node(0x08FE, [spec])])
+
+        applied, message = max_normals.apply_saved_normals(
+            self.mesh, base, base, True, mathutils_identity(), (2, [0, 0, 1]), True,
+            lambda c: c.guid, lambda c: c.refs, set(),
+        )
+
+        self.assertTrue(applied)
+        self.assertIsNone(message)
+        normals = self.corner_normals()
+        self.assertEqual(normals[6:], [tilt] * 3)
+        self.assertEqual(normals[:6], [(0.0, 0.0, 1.0)] * 6)
+
     def test_rejects_face_count_mismatch(self):
         spec = normal_spec([(0, 0, 1)], {0: (0, 0, 0)}, 5)
         base = Node(0xE44F10B3, [Node(0x08FE, [spec])])
