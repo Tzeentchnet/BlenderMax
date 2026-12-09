@@ -4459,14 +4459,19 @@ def make_scene(context, settings, mscale, transform, parent, animation_options):
                     note("Hierarchy", "parent %r not assigned: %s"
                          % (get_node_name(parent_node), te), node=nodename)
             if obj_mtx:
-                if obj.parent and obj.parent.empty_display_type != 'SINGLE_ARROW':
+                relative = obj.parent and obj.parent.empty_display_type != 'SINGLE_ARROW'
+                if relative:
                     trans_mtx = obj.parent.matrix_world @ obj_mtx
                 else:
                     trans_mtx = prt_mtx @ obj_mtx
                 if transform:
                     offset = offset_dict.get(obj.name)
                     obj.matrix_world = trans_mtx if offset is None else trans_mtx @ offset
-                obj.matrix_world = mscale @ obj.matrix_world
+                # A matrix built on the parent's world matrix already carries
+                # the import scale and axes; applying them again would scale
+                # every level of the hierarchy once more.
+                if not (transform and relative):
+                    obj.matrix_world = mscale @ obj.matrix_world
 
     for source_node, target_node in target_dict.items():
         sources = objects.get(source_node, ())
