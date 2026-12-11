@@ -211,8 +211,12 @@ if flags & 0x20:
 ```
 
 `material_group` is used as a face material ID. The `flags & 0x10` value is
-the face's smoothing-group mask. The meanings of `flag1`, `flag2`, and
-`extra_bits` remain tentative.
+the face's smoothing-group mask. `extra_bits` is the face's triangulation:
+`point_index_count - 3` diagonals, each a pair of corner indices into
+`point_indices`. Every polygon with more than three corners in the scenes
+checked has it; cutting the polygon along its diagonals gives
+`point_index_count - 2` triangles in the polygon's winding. The meanings of `flag1` and
+`flag2` remain tentative.
 
 ## Smoothing groups and generated normals
 
@@ -1121,14 +1125,43 @@ a whole: the resolver tries the stored path's directory tails under each
 ancestor of the opened scene, longest tail first, before falling back to
 basename searches.
 
-## Coincident faces
+## Coincident faces and faces with holes
 
 Scenes may contain coincident faces with opposite winding, typically to make
 walls double-sided. Blender's `Mesh.validate()` deletes such duplicates, which
 also breaks the alignment of per-face smoothing, material, and UV arrays. The
-importer instead removes only faces with out-of-range or repeated vertex
-indices, filters the per-face arrays with the same mask, and keeps coincident
-faces.
+importer instead removes only faces with out-of-range vertex indices or fewer
+than three distinct vertices, filters the per-face arrays with the same mask,
+and keeps coincident faces.
+
+Editable Poly stores a face with holes as one polygon whose boundary runs along
+a bridge edge from the outer boundary to each hole, around the hole, and back
+along the same edge (a keyhole polygon). Its vertex list repeats the bridge
+vertices, which a Blender polygon cannot do; dropping such faces leaves gaps
+in plates with cut-out logos, projector fronts, and countertops with sink
+holes. The importer replaces such a face with triangles cut along its saved
+diagonals (`0x011A` `extra_bits`). Each triangle keeps the face's
+material ID and smoothing mask and takes the map-channel corners of the face
+corners it uses. When the diagonals are missing or do not triangulate the
+polygon, the opposite bridge edges are removed to recover the outer boundary
+and the holes, which are filled in the polygon's plane.
+
+Such a polygon often has corners on a straight edge, and its saved
+triangulation can cut off a triangle of three of them. These triangles
+(height under 1e-5 of their longest edge) are left out: their area is float
+noise and their normal can point anywhere. 3ds Max gives a zero-area face no
+normal, but Blender weights each face by its corner angle, nearly 180 degrees
+here, so a kept sliver flipped the smooth normals of the flat face around it
+and showed as dark streaks (a scene of photo frames: 17 slivers, corner normals
+tilted up to 180 degrees).
+
+A triangulated face no longer lines up one to one with the MAX face list, so
+Edit Poly operations that select faces, Unwrap UVW and Edit Mesh are not
+applied to such a mesh, Symmetry treats its face order as unknown, and saved
+normals are not mapped onto those triangles. In seven production scenes
+(kitchens, electronics and a ship) 191 such faces were recovered, all with saved
+diagonals; for each, the triangles' area matches the outer boundary's minus
+the holes' to within 1%.
 
 ## Known gaps
 

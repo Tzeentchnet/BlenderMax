@@ -26,6 +26,7 @@ from source.import_max import (  # noqa: E402
     MaterialSlotMap,
     Mesh3d,
     apply_edit_mesh,
+    apply_smoothing_groups,
     apply_unwrap,
     channel_one_layer,
     create_mesh,
@@ -243,6 +244,157 @@ class MeshRobustnessTests(unittest.TestCase):
         self.assertEqual(sanitize_faces(mesh), 2)
         self.assertEqual(mesh.faces, [(0, 1, 2, 3)])
         self.assertEqual(mesh.mats, [1])
+
+    @staticmethod
+    def _holed_square(clockwise=False):
+        # A 4 x 4 square with a 2 x 2 hole, saved as one boundary that runs
+        # from vertex 0 along a bridge edge to the hole, around it, and back.
+        mesh = Mesh3d()
+        mesh.verts = np.asarray(
+            ((0, 0, 0), (4, 0, 0), (4, 4, 0), (0, 4, 0), (1, 1, 0), (3, 1, 0), (3, 3, 0), (1, 3, 0)),
+            dtype=np.float32,
+        ).ravel()
+        face = (0, 1, 2, 3, 0, 4, 7, 6, 5, 4)
+        return mesh, tuple(reversed(face)) if clockwise else face
+
+    @staticmethod
+    def _filled_area(mesh, faces):
+        points = np.asarray(mesh.verts, dtype=np.float64).reshape(-1, 3)
+        corners = points[np.asarray(faces, dtype=np.int64)]
+        return np.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0]) / 2
+
+    def test_sanitize_triangulates_face_with_hole(self):
+        mesh, face = self._holed_square()
+        mesh.faces = [face, (0, 1, 0, 1), (0, 1, 2)]
+        mesh.mats = [7, 8, 9]
+        mesh.smoothing = np.asarray((1, 2, 4), dtype=np.uint32)
+        mesh.maps = {
+            1: (np.zeros(39, dtype=np.float32), [tuple(range(10)), (10, 11, 10, 11), (10, 11, 12)]),
+            # A split face whose map face has another corner count cannot be mapped.
+            0: (np.zeros(9, dtype=np.float32), [(0, 1, 2), (0, 1, 2), (0, 1, 2)]),
+        }
+
+        self.assertEqual(sanitize_faces(mesh), 1)
+        self.assertEqual(len(mesh.faces), 9)
+        self.assertEqual(mesh.faces[-1], (0, 1, 2))
+        self.assertTrue(all(len(set(triangle)) == 3 for triangle in mesh.faces))
+        area = self._filled_area(mesh, mesh.faces[:8])
+        # Every triangle faces +Z like the saved face, and the hole stays open.
+        self.assertTrue((area[:, 2] > 0).all())
+        self.assertAlmostEqual(area[:, 2].sum(), 12.0, places=5)
+        self.assertEqual(mesh.mats, [7] * 8 + [9])
+        np.testing.assert_array_equal(mesh.smoothing, [1] * 8 + [4])
+        self.assertEqual(mesh.face_source[0], 3)
+        np.testing.assert_array_equal(mesh.face_source[1], [0] * 8 + [2])
+        # Map corners follow the face corners they came from.
+        for triangle, corners in zip(mesh.faces[:8], mesh.maps[1][1]):
+            self.assertEqual(tuple(face[corner] for corner in corners), triangle)
+        self.assertNotIn(0, mesh.maps)
+
+        shape = draw_shape("holed", mesh, mesh.faces)
+        draw_maps(shape, mesh.maps, "holed")
+        self.assertEqual(len(shape.polygons), 9)
+        self.assertIn("UVMap", shape.uv_layers)
+        bpy.data.meshes.remove(shape)
+
+    def test_sanitize_uses_saved_triangulation_of_face_with_hole(self):
+        mesh, face = self._holed_square()
+        mesh.faces = [face]
+        # The seven diagonals an Editable Poly face of ten corners saves.
+        mesh.diagonals = [(0, 8, 1, 8, 2, 8, 2, 7, 3, 7, 3, 6, 4, 6)]
+        mesh.maps = {1: (np.zeros(30, dtype=np.float32), [tuple(range(10))])}
+
+        self.assertEqual(sanitize_faces(mesh), 0)
+        corners = sorted(tuple(sorted(triangle)) for triangle in mesh.maps[1][1])
+        self.assertEqual(corners, [(0, 1, 8), (0, 8, 9), (1, 2, 8), (2, 3, 7), (2, 7, 8), (3, 4, 6), (3, 6, 7),
+                                   (4, 5, 6)])
+        area = self._filled_area(mesh, mesh.faces)
+        self.assertTrue((area[:, 2] > 0).all())
+        self.assertAlmostEqual(area[:, 2].sum(), 12.0, places=5)
+
+    def test_sanitize_drops_zero_area_triangles_of_face_with_hole(self):
+        # Vertex 8 sits halfway along the bottom edge, a float error inside it,
+        # so the saved diagonal from corner 0 to corner 2 cuts off a triangle of
+        # three nearly collinear points that winds the wrong way.
+        mesh, _face = self._holed_square()
+        mesh.verts = np.concatenate((mesh.verts, np.asarray((2, 1e-5, 0), dtype=np.float32)))
+        mesh.faces = [(0, 8, 1, 2, 3, 0, 4, 7, 6, 5, 4)]
+        mesh.diagonals = [(0, 2, 0, 9, 2, 9, 3, 9, 3, 8, 4, 8, 4, 7, 5, 7)]
+        mesh.smoothing = np.asarray((1,), dtype=np.uint32)
+
+        self.assertEqual(sanitize_faces(mesh), 0)
+        area = self._filled_area(mesh, mesh.faces)
+        self.assertEqual(len(area), 8)
+        self.assertTrue((area[:, 2] > 0).all())
+        self.assertAlmostEqual(area[:, 2].sum(), 12.0, places=4)
+
+        # A zero-area triangle has no reliable direction; kept, its normal
+        # flips the smooth normals of the flat face around it.
+        shape = draw_shape("collinear", mesh, mesh.faces)
+        apply_smoothing_groups(shape, mesh.smoothing)
+        normals = np.asarray([corner.vector[:] for corner in shape.corner_normals])
+        np.testing.assert_allclose(normals, np.tile((0.0, 0.0, 1.0), (len(normals), 1)), atol=1e-5)
+        bpy.data.meshes.remove(shape)
+
+    def test_sanitize_refills_face_with_hole_when_saved_triangles_fold_over(self):
+        # Vertex 7 was moved after MAX saved the triangulation, so its saved
+        # triangle (corners 4, 5, 6: vertices 0, 4, 7) now winds backwards.
+        mesh, face = self._holed_square()
+        mesh.verts = mesh.verts.copy()
+        mesh.verts[7 * 3:7 * 3 + 2] = (2.5, 2.0)
+        mesh.faces = [face]
+        mesh.diagonals = [(0, 8, 1, 8, 2, 8, 2, 7, 3, 7, 3, 6, 4, 6)]
+
+        self.assertEqual(sanitize_faces(mesh), 0)
+        area = self._filled_area(mesh, mesh.faces)
+        self.assertTrue((area[:, 2] > 0).all())
+        # The 4 x 4 square minus the moved hole, (1, 1) (2.5, 2) (3, 3) (3, 1).
+        self.assertAlmostEqual(area[:, 2].sum(), 14.5, places=5)
+
+    def test_sanitize_fills_face_with_hole_when_saved_diagonals_are_invalid(self):
+        for diagonals in ((0, 1) * 7, (0, 8, 1, 8)):
+            with self.subTest(diagonals=diagonals):
+                mesh, face = self._holed_square()
+                mesh.faces = [face]
+                mesh.diagonals = [diagonals]
+
+                self.assertEqual(sanitize_faces(mesh), 0)
+                area = self._filled_area(mesh, mesh.faces)
+                self.assertEqual(len(area), 8)
+                self.assertAlmostEqual(area[:, 2].sum(), 12.0, places=5)
+
+    def test_sanitize_keeps_winding_of_clockwise_face_with_hole(self):
+        mesh, face = self._holed_square(clockwise=True)
+        mesh.faces = [face]
+
+        self.assertEqual(sanitize_faces(mesh), 0)
+        area = self._filled_area(mesh, mesh.faces)
+        self.assertTrue((area[:, 2] < 0).all())
+        self.assertAlmostEqual(area[:, 2].sum(), -12.0, places=5)
+
+    def test_sanitize_splits_face_pinched_at_a_vertex(self):
+        mesh, _face = self._holed_square()
+        # Two triangles sharing vertex 2, walked as one boundary without a bridge edge.
+        mesh.faces = [(0, 1, 2, 3, 7, 2)]
+
+        self.assertEqual(sanitize_faces(mesh), 0)
+        self.assertEqual(sorted(sorted(triangle) for triangle in mesh.faces), [[0, 1, 2], [2, 3, 7]])
+        self.assertTrue((self._filled_area(mesh, mesh.faces)[:, 2] > 0).all())
+
+    def test_sanitize_fills_face_with_two_holes(self):
+        mesh = Mesh3d()
+        mesh.verts = np.asarray(
+            ((0, 0, 0), (6, 0, 0), (6, 3, 0), (0, 3, 0),
+             (1, 1, 0), (2, 1, 0), (2, 2, 0), (1, 2, 0),
+             (4, 1, 0), (5, 1, 0), (5, 2, 0), (4, 2, 0)),
+            dtype=np.float32,
+        ).ravel()
+        mesh.faces = [(0, 1, 2, 3, 0, 4, 7, 6, 5, 4, 0, 8, 11, 10, 9, 8)]
+
+        self.assertEqual(sanitize_faces(mesh), 0)
+        area = self._filled_area(mesh, mesh.faces)
+        self.assertTrue((area[:, 2] > 0).all())
+        self.assertAlmostEqual(area[:, 2].sum(), 16.0, places=5)
 
     def test_draws_mesh_without_vertices(self):
         mesh = Mesh3d()

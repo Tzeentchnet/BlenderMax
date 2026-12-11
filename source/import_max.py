@@ -169,7 +169,7 @@ VID_PST_QUE = []
 SCENE_LIST = []
 
 object_list = []
-face_sources = {}  # Blender mesh pointer -> (MAX face count, kept MAX face indices)
+face_sources = {}  # Blender mesh pointer -> (MAX face count, MAX face index of each polygon)
 camera_sources = {}  # Blender camera object name -> (MAX camera object, class ID)
 offset_dict = {}  # object name -> MAX object offset kept outside the data (text)
 instance_meshes = {}  # (MAX object, material, offset) -> shared Blender mesh
@@ -852,6 +852,9 @@ class Mesh3d(object):
         self.maps = {}
         self.mats = []
         self.smoothing = []
+        # Per face: an Editable Poly face's saved triangulation, as flattened
+        # corner-index pairs (empty when not saved).
+        self.diagonals = []
         self.points = None
         self.tris = None
         self.face_source = None
@@ -870,6 +873,7 @@ class Mesh3d(object):
             self.mats.append(key)
             self.faces.append(ply)
             self.smoothing.append(point.flag3)
+            self.diagonals.append(point.fbits)
 
 
 class Point3d(object):
@@ -2470,14 +2474,197 @@ def adjust_matrix(obj, node):
     return mtx
 
 
+def slit_face_loops(face):
+    """Split a polygon that passes a vertex twice into its boundary loops.
+
+    3ds Max stores a polygon with holes as a single boundary that runs along
+    a bridge edge to each hole, around it, and back along the same edge in
+    the opposite direction. Cutting every such pair of opposite edges, and
+    then splitting at any vertex a loop still passes twice, leaves the outer
+    boundary and the holes. Returns the loops as lists of corner indices
+    into ``face``; edge ``i`` runs from corner ``i`` to the next corner.
+    """
+    count = len(face)
+    following = [(edge + 1) % count for edge in range(count)]
+    preceding = [(edge - 1) % count for edge in range(count)]
+    alive = [True] * count
+    unpaired = {}
+
+    def link(first, second):
+        following[first] = second
+        preceding[second] = first
+
+    for edge in range(count):
+        start, end = face[edge], face[(edge + 1) % count]
+        if start == end:
+            alive[edge] = False
+            link(preceding[edge], following[edge])
+            continue
+        partners = unpaired.get((end, start))
+        if not partners:
+            unpaired.setdefault((start, end), []).append(edge)
+            continue
+        other = partners.pop()
+        alive[edge] = alive[other] = False
+        before, after = preceding[edge], following[edge]
+        other_before, other_after = preceding[other], following[other]
+        # The edge before one of the pair ends where the edge after the other starts.
+        if after == other and other_after == edge:
+            continue
+        if after == other:
+            link(before, other_after)
+        elif other_after == edge:
+            link(other_before, after)
+        else:
+            link(before, other_after)
+            link(other_before, after)
+
+    pending = []
+    for first in range(count):
+        loop = []
+        edge = first
+        while alive[edge]:
+            alive[edge] = False
+            loop.append(edge)
+            edge = following[edge]
+        if loop:
+            pending.append(loop)
+    loops = []
+    while pending:
+        loop = pending.pop()
+        seen = {}
+        for position, corner in enumerate(loop):
+            vertex = face[corner]
+            if vertex in seen:
+                start = seen[vertex]
+                pending.append(loop[start:position])
+                pending.append(loop[:start] + loop[position:])
+                break
+            seen[vertex] = position
+        else:
+            if len(loop) >= 3:
+                loops.append(loop)
+    return loops
+
+
+def diagonal_triangles(count, diagonals):
+    """Cut a polygon of ``count`` corners along saved diagonals.
+
+    ``diagonals`` holds ``count - 3`` corner-index pairs, flattened, as an
+    Editable Poly face saves its triangulation. Returns ``count - 2``
+    corner-index triples in the polygon's winding, or None when the pairs
+    do not triangulate the polygon.
+    """
+    if count < 4 or len(diagonals) != 2 * (count - 3):
+        return None
+    pieces = [list(range(count))]
+    for first, second in zip(diagonals[0::2], diagonals[1::2]):
+        for index, piece in enumerate(pieces):
+            if first in piece and second in piece:
+                start, end = sorted((piece.index(first), piece.index(second)))
+                if end - start < 2 or start + len(piece) - end < 2:
+                    return None  # Neighbouring corners: not a diagonal.
+                pieces[index] = piece[start:end + 1]
+                pieces.append(piece[end:] + piece[:start + 1])
+                break
+        else:
+            return None
+    return [tuple(piece) for piece in pieces]
+
+
+COLLINEAR_HEIGHT = 1e-5  # Triangle height, relative to its longest edge, below which it has no area.
+
+
+def has_area(positions, face, triangle):
+    """Whether a triangle of ``face`` corners is more than a collinear sliver.
+
+    A polygon with holes often has corners on a straight edge, and its saved
+    triangulation can cut off a triangle of three such corners. Its area is
+    float noise, and so is its normal, which can point anywhere; 3ds Max
+    gives such a face no normal, while Blender weights it by its corner
+    angle of nearly 180 degrees, so it flips the smooth normals around it.
+    """
+    first, second, third = (positions[face[corner]] for corner in triangle)
+    longest = max(np.linalg.norm(second - first), np.linalg.norm(third - second), np.linalg.norm(first - third))
+    doubled = np.linalg.norm(np.cross(second - first, third - first))
+    # Twice the area over the longest edge is the height on that edge.
+    return doubled > COLLINEAR_HEIGHT * longest * longest
+
+
+def triangulate_slit_face(positions, face, diagonals=()):
+    """Triangles, as corner-index triples, covering a polygon that passes a vertex twice.
+
+    The polygon's saved triangulation (``diagonals``, see
+    ``diagonal_triangles``) is used when it is complete and none of its
+    triangles winds against the polygon. A saved triangle that does is
+    folded over its neighbours, as when vertices were moved after MAX
+    triangulated the face; its normal opposes the face's, and Blender's
+    smooth normals around it flip. Otherwise the outer boundary and holes found by
+    ``slit_face_loops`` are filled in the polygon's plane. ``positions`` is
+    an (N, 3) vertex array. Triangles without three distinct vertices, or
+    whose corners are collinear (see ``has_area``), are left out; an empty
+    list means nothing with area is left.
+    """
+    # The bridge edges cancel in the whole boundary's Newell normal, which
+    # leaves the outer boundary's winding.
+    vertices = np.asarray(face, dtype=np.int64)
+    boundary = positions[vertices]
+    normal = np.cross(boundary, np.roll(boundary, -1, axis=0)).sum(axis=0)
+    triangles = diagonal_triangles(len(face), diagonals)
+    if triangles is not None:
+        saved = [triangle for triangle in triangles
+                 if len({face[corner] for corner in triangle}) == 3 and has_area(positions, face, triangle)]
+        if not saved or not normal.any():
+            return saved
+        corners = positions[vertices[np.asarray(saved, dtype=np.int64)]]
+        facing = np.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0]) @ normal
+        if (facing > 0).all():
+            return saved
+    loops = slit_face_loops(face)
+    if not loops or not normal.any():
+        return []
+    # tessellate_polygon is given the polygon flattened into its plane.
+    plane = mathutils.Vector(normal).to_track_quat('Z', 'Y').to_matrix().transposed()
+    corners = [corner for loop in loops for corner in loop]
+    points = [[(plane @ mathutils.Vector(positions[face[corner]])).to_2d() for corner in loop] for loop in loops]
+    triangles = [
+        (corners[a], corners[b], corners[c])
+        for a, b, c in mathutils.geometry.tessellate_polygon(points)
+        if len({face[corners[a]], face[corners[b]], face[corners[c]]}) == 3
+        and has_area(positions, face, (corners[a], corners[b], corners[c]))
+    ]
+    if not triangles:
+        return []
+    filled = positions[vertices[np.asarray(triangles, dtype=np.int64)]]
+    filled = np.cross(filled[:, 1] - filled[:, 0], filled[:, 2] - filled[:, 0]).sum(axis=0)
+    if np.dot(normal, filled) < 0:
+        triangles = [(a, c, b) for a, b, c in triangles]
+    return triangles
+
+
+def has_split_faces(face_source):
+    """Whether some MAX face was imported as several polygons."""
+    kept = face_source[1]
+    return len(np.unique(kept)) != len(kept)
+
+
 def sanitize_faces(mesh):
     """Drop faces Blender cannot represent and keep per-face data aligned.
 
-    Faces with out-of-range or repeated vertex indices are removed together
-    with their material ID, smoothing mask, and map-channel faces. Coincident faces,
-    such as the opposite-facing copies used for double-sided walls, are kept:
-    ``Mesh.validate()`` would delete them and leave the per-face arrays longer
-    than the polygon list.
+    Faces with out-of-range vertex indices, or without three distinct
+    vertices, are removed together with their material ID, smoothing mask,
+    and map-channel faces. A polygon that passes a vertex twice is usually a
+    face with holes (see ``slit_face_loops``). It is triangulated by
+    ``triangulate_slit_face``, with its saved diagonals from
+    ``mesh.diagonals`` when present; the triangles share its material ID
+    and smoothing mask and take its map-channel corners. A map channel whose
+    face for it has another corner count is dropped. Coincident faces, such
+    as the opposite-facing copies used for double-sided walls, are kept:
+    ``Mesh.validate()`` would delete them and leave the per-face arrays
+    longer than the polygon list.
+
+    Sets ``mesh.face_source`` to (MAX face count, MAX face index of each
+    polygon) and returns the number of faces removed.
     """
     faces = mesh.faces
     face_count = len(faces)
@@ -2485,6 +2672,7 @@ def sanitize_faces(mesh):
     if not face_count:
         return 0
     vertex_count = np.asarray(mesh.verts).size // 3
+    split = {}  # MAX face index -> corner triples of its triangles
     if isinstance(faces, np.ndarray) and faces.ndim == 2:
         keep = (
             (faces < vertex_count).all(axis=1)
@@ -2493,35 +2681,62 @@ def sanitize_faces(mesh):
             & (faces[:, 0] != faces[:, 2])
         )
     else:
-        keep = np.fromiter(
-            (
-                len(face) >= 3
-                and len(set(face)) == len(face)
-                and all(0 <= index < vertex_count for index in face)
-                for face in faces
-            ),
-            dtype=np.bool_,
-            count=face_count,
-        )
+        positions = None
+        diagonals = mesh.diagonals if len(mesh.diagonals) == face_count else None
+        keep = np.zeros(face_count, dtype=np.bool_)
+        for index, face in enumerate(faces):
+            if len(face) < 3 or not all(0 <= vertex < vertex_count for vertex in face):
+                continue
+            if len(set(face)) == len(face):
+                keep[index] = True
+                continue
+            if positions is None:
+                positions = np.asarray(mesh.verts, dtype=np.float64).reshape(-1, 3)
+            triangles = triangulate_slit_face(positions, face, diagonals[index] if diagonals else ())
+            if triangles:
+                split[index] = triangles
+                keep[index] = True
     removed = face_count - int(keep.sum())
-    if not removed:
+    if not removed and not split:
         return 0
 
-    def filtered(values):
+    kept = np.flatnonzero(keep)
+    source = np.repeat(kept, [len(split.get(int(index), (None,))) for index in kept])
+
+    def per_polygon(values):
         if len(values) != face_count:
             return values
         if isinstance(values, np.ndarray):
-            return values[keep]
-        return [value for value, kept in zip(values, keep) if kept]
+            return values[source]
+        return [values[index] for index in source]
 
-    mesh.face_source = (face_count, np.flatnonzero(keep))
-    mesh.faces = filtered(faces)
-    mesh.mats = filtered(mesh.mats)
-    mesh.smoothing = filtered(mesh.smoothing)
-    mesh.maps = {
-        channel: (coords, filtered(faces))
-        for channel, (coords, faces) in mesh.maps.items()
-    }
+    def per_corner(values):
+        """Corner lists per polygon, or None when a split face's corners do not line up."""
+        if len(values) != face_count or not split:
+            return per_polygon(values)
+        result = []
+        for index in kept.tolist():
+            face = values[index]
+            if index not in split:
+                result.append(face)
+            elif len(face) != len(faces[index]):
+                return None
+            else:
+                result.extend(tuple(face[corner] for corner in triangle) for triangle in split[index])
+        return result
+
+    maps = {}
+    for channel, (coords, map_faces) in mesh.maps.items():
+        map_faces = per_corner(map_faces)
+        if map_faces is None:
+            note("Map", "skipped map channel %d: map faces have a different corner count" % channel)
+        else:
+            maps[channel] = (coords, map_faces)
+    mesh.face_source = (face_count, source)
+    mesh.faces = per_corner(faces)
+    mesh.mats = per_polygon(mesh.mats)
+    mesh.smoothing = per_polygon(mesh.smoothing)
+    mesh.maps = maps
     return removed
 
 
@@ -3032,7 +3247,7 @@ def apply_unwrap(obj, unwrap):
     kept = source[1]
     loop_total = np.empty(len(mesh.polygons), dtype=np.int32)
     mesh.polygons.foreach_get("loop_total", loop_total)
-    if len(kept) != len(mesh.polygons) or (loop_total != 3).any():
+    if len(kept) != len(mesh.polygons) or (loop_total != 3).any() or has_split_faces(source):
         return False
     corners = faces[kept].reshape(-1)
     layer = channel_one_layer(mesh)
@@ -3213,6 +3428,7 @@ def apply_edit_mesh(obj, edit):
     if (
         source is None
         or source[0] != edit["face_count"]
+        or has_split_faces(source)
         or len(mesh.vertices) != edit["vertex_count"]
     ):
         return False
@@ -3358,6 +3574,9 @@ def apply_edit_poly(obj, mod_app, node_name, ordered=True, faces_ordered=None):
     state = edit_poly_state(mesh)
     state.vertex_order_known = ordered
     moves_only = max_editpoly.moves_only(history)
+    if has_split_faces(source) and not moves_only:
+        note("Modifier", "Edit Poly not applied: faces with holes were triangulated on import")
+        return None
     if source[0] != len(mesh.polygons) and not moves_only:
         # Degenerate faces were dropped on import: face selections no longer line up.
         note("Modifier", "Edit Poly not applied: %d of %d MAX faces imported"
@@ -3606,8 +3825,9 @@ def apply_baked_modifier(obj, modifier, mod_app, uid, edited):
     gizmo = np.array(create_matrix(refs[1])) if refs[1] is not None else np.eye(4)
     frame = max_modifiers.symmetry_frame(gizmo, context)
     source = face_sources[mesh.as_pointer()]
-    # MAX's face order follows the input's only if every MAX face was imported.
-    complete = source[0] == len(mesh.polygons) == len(source[1])
+    # MAX's face order follows the input's only if every MAX face was imported
+    # as one polygon.
+    complete = source[0] == len(mesh.polygons) == len(source[1]) and not has_split_faces(source)
     result = max_modifiers.apply_symmetry(mesh, frame, settings) if frame is not None else None
     if result is None:
         return None
