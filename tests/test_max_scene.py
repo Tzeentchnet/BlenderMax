@@ -10,6 +10,7 @@ Run with:
 
 from __future__ import annotations
 
+import collections
 import math
 import struct
 import sys
@@ -28,7 +29,10 @@ if str(REPOSITORY_ROOT) not in sys.path:
 from source import import_max, max_report, max_scene_objects  # noqa: E402
 from source.import_max import Mesh3d, stored_mesh_layout  # noqa: E402
 from source.max_primitives import (  # noqa: E402
+    CHAMFER_BOX,
     build_capsule,
+    build_chamfer_box,
+    build_chamfer_cylinder,
     build_geosphere,
     build_tube,
     get_primitive_parameters,
@@ -187,6 +191,181 @@ class PrimitiveTests(unittest.TestCase):
         # Outer wall, top cap, inner wall, bottom cap: four quad rings.
         self.assertEqual(len(mesh.faces), 4 * 12)
         self.assertEqual(len(mesh.verts) // 3, 4 * 12)
+
+
+def chamfer_box_parameters(length=2.0, width=4.0, height=1.0, fillet=0.25, segments=(1, 1, 1),
+                           fillet_segments=2, smooth=1, mapping=1):
+    values = [f32(length), f32(width), f32(height), f32(fillet), *map(i32, segments),
+              i32(fillet_segments), i32(smooth), i32(mapping)]
+    return dict(enumerate(values))
+
+
+def chamfer_cylinder_parameters(radius=1.0, height=3.0, fillet=0.2, height_segments=2, fillet_segments=3,
+                                sides=8, cap_segments=2, smooth=1, sliced=0):
+    values = [f32(radius), f32(height), f32(fillet), i32(height_segments), i32(fillet_segments), i32(sides),
+              i32(cap_segments), i32(smooth), i32(sliced), f32(0.0), f32(90.0), i32(1)]
+    return dict(enumerate(values))
+
+
+def vertices_of(mesh):
+    return [tuple(mesh.verts[i:i + 3]) for i in range(0, len(mesh.verts), 3)]
+
+
+def is_closed_surface(mesh):
+    """Every edge is shared by exactly two faces, once in each direction."""
+    edges = collections.Counter()
+    for face in mesh.faces:
+        for a, b in zip(face, face[1:] + face[:1]):
+            edges[a, b] += 1
+    return all(count == 1 and edges.get((b, a)) == 1 for (a, b), count in edges.items())
+
+
+class ChamferPrimitiveTests(unittest.TestCase):
+    def test_chamfer_box_matches_max_layout(self):
+        # Faces of a collapsed ChamferBox (one segment per side, two fillet
+        # segments) as MAX saved them in a production scene.
+        mesh = Mesh3d()
+        self.assertTrue(build_chamfer_box(mesh, chamfer_box_parameters(), True))
+        self.assertEqual(len(mesh.verts) // 3, 56)
+        self.assertEqual(len(mesh.faces), 62)
+        self.assertEqual(mesh.faces[:13], [
+            [0, 2, 3, 1], [0, 4, 5], [0, 5, 6], [0, 6, 7, 2], [2, 7, 8], [2, 8, 9], [2, 9, 10, 3],
+            [3, 10, 11], [3, 11, 12], [3, 12, 13, 1], [1, 13, 14], [1, 14, 15], [1, 15, 4, 0]])
+        self.assertEqual(mesh.faces[13], [4, 16, 17, 5])
+        self.assertEqual(mesh.faces[49:51], [[40, 55, 41], [41, 55, 42]])
+        self.assertEqual(mesh.faces[-1], [54, 52, 53, 55])
+        vertices = vertices_of(mesh)
+        # Top grid from +y, then the first fillet ring from the (-x, +y) corner.
+        self.assertEqual(vertices[0], (-1.75, 0.75, 1.0))
+        self.assertEqual(vertices[52], (1.75, -0.75, 0.0))
+        corner = vertices[4]
+        self.assertAlmostEqual(corner[1], 0.75 + 0.25 * math.sin(math.pi / 4))
+        self.assertAlmostEqual(corner[2], 0.75 + 0.25 * math.cos(math.pi / 4))
+        self.assertEqual(set(mesh.smoothing), {1})
+        self.assertTrue(is_closed_surface(mesh))
+
+    def test_chamfer_box_uvs(self):
+        mesh = Mesh3d()
+        build_chamfer_box(mesh, chamfer_box_parameters(), True)
+        coords, faces = mesh.maps[1]
+        self.assertEqual([len(f) for f in faces], [len(f) for f in mesh.faces])
+
+        def uv(face, corner):
+            index = faces[face][corner]
+            return round(coords[3 * index], 6), round(coords[3 * index + 1], 6)
+
+        # Top and bottom are planar over the whole box, the bottom mirrored in v.
+        self.assertEqual(uv(0, 0), (0.0625, 0.875))
+        self.assertEqual(uv(61, 1), (0.9375, 0.875))
+        # The side band wraps by chord length over the perimeter plus four
+        # fillet radii, and closes its seam at u = 1.
+        chord = 2 * 0.25 * math.sin(math.pi / 8)
+        perimeter = 2 * 3.5 + 2 * 1.5 + 8 * chord + 4 * 0.25
+        self.assertEqual(uv(25, 0), (0.0, 1.0))
+        self.assertEqual(uv(25, 2), (round(chord / perimeter, 6), 0.0))
+        self.assertEqual(uv(36, 2), (1.0, 0.0))
+
+    def test_chamfer_box_segments_and_options(self):
+        mesh = Mesh3d()
+        parameters = chamfer_box_parameters(segments=(3, 2, 2), fillet_segments=3, smooth=0, mapping=0)
+        self.assertTrue(build_chamfer_box(mesh, parameters, True))
+        ring = 4 * (3 + 1) + 2 * (2 - 1) + 2 * (3 - 1)
+        self.assertEqual(len(mesh.verts) // 3, 2 * (3 * 4 + 3 * ring) + ring)
+        self.assertEqual(len(mesh.faces), 2 * (6 + 3 * ring) + 2 * ring)
+        self.assertEqual(sum(len(face) == 3 for face in mesh.faces), 8 * 3)
+        self.assertEqual(set(mesh.smoothing), {0})
+        self.assertNotIn(1, mesh.maps)
+        self.assertTrue(is_closed_surface(mesh))
+
+    def test_chamfer_box_edge_cases(self):
+        # A negative height builds below the pivot with outward faces.
+        mesh = Mesh3d()
+        build_chamfer_box(mesh, chamfer_box_parameters(height=-1.0), False)
+        heights = [vertex[2] for vertex in vertices_of(mesh)]
+        self.assertEqual((min(heights), max(heights)), (-1.0, 0.0))
+        self.assertEqual(mesh.faces[0], [1, 3, 2, 0])
+        self.assertTrue(is_closed_surface(mesh))
+        # Without a fillet only the box remains.
+        mesh = Mesh3d()
+        build_chamfer_box(mesh, chamfer_box_parameters(fillet=0.0, fillet_segments=3), False)
+        self.assertEqual((len(mesh.verts) // 3, len(mesh.faces)), (8, 6))
+        self.assertTrue(is_closed_surface(mesh))
+        # A fillet over half the height is clamped; the flat band disappears.
+        mesh = Mesh3d()
+        build_chamfer_box(mesh, chamfer_box_parameters(fillet=5.0), False)
+        heights = [vertex[2] for vertex in vertices_of(mesh)]
+        self.assertEqual((min(heights), max(heights)), (0.0, 1.0))
+        self.assertEqual(len(mesh.faces), 62 - 12)
+        self.assertTrue(is_closed_surface(mesh))
+        # A single fillet segment is a chamfer with its own smoothing group.
+        mesh = Mesh3d()
+        build_chamfer_box(mesh, chamfer_box_parameters(fillet_segments=1), False)
+        self.assertEqual(set(mesh.smoothing), {1, 2})
+        self.assertFalse(build_chamfer_box(Mesh3d(), chamfer_box_parameters(width=0.0), False))
+        self.assertFalse(build_chamfer_box(Mesh3d(), {0: f32(1.0)}, False))
+
+    def test_chamfer_cylinder_matches_max_layout(self):
+        # One cap and fillet segment, two height segments: the layout and
+        # smoothing groups of a collapsed ChamferCyl in a production scene.
+        mesh = Mesh3d()
+        parameters = chamfer_cylinder_parameters(fillet_segments=1, cap_segments=1, sides=18)
+        self.assertTrue(build_chamfer_cylinder(mesh, parameters, True))
+        self.assertEqual((len(mesh.verts) // 3, len(mesh.faces)), (92, 108))
+        self.assertEqual(mesh.faces[0], [0, 1, 2])
+        self.assertEqual(mesh.faces[17], [0, 18, 1])
+        self.assertEqual(mesh.faces[18], [1, 19, 20, 2])
+        self.assertEqual(mesh.faces[90], [73, 91, 74])
+        self.assertEqual(mesh.smoothing, [4] * 18 + [8] * 18 + [16] * 36 + [8] * 18 + [4] * 18)
+        vertices = vertices_of(mesh)
+        self.assertEqual(vertices[0], (0.0, 0.0, 3.0))
+        self.assertAlmostEqual(vertices[1][0], 0.8)
+        self.assertAlmostEqual(vertices[19][0], 1.0)
+        self.assertAlmostEqual(vertices[19][2], 2.8)
+        self.assertEqual(vertices[91], (0.0, 0.0, 0.0))
+        coords, faces = mesh.maps[1]
+        side = faces[36]
+        self.assertEqual([(round(coords[3 * i], 4), coords[3 * i + 1]) for i in side],
+                         [(0.0, 1.0), (0.0, 0.5), (0.0556, 0.5), (0.0556, 1.0)])
+        cap = faces[0]
+        self.assertEqual((round(coords[3 * cap[1]], 6), coords[3 * cap[1] + 1]), (0.9, 0.5))
+        self.assertTrue(is_closed_surface(mesh))
+
+    def test_chamfer_cylinder_counts_and_slice(self):
+        mesh = Mesh3d()
+        with patch("source.max_primitives.note") as noted:
+            self.assertTrue(build_chamfer_cylinder(mesh, chamfer_cylinder_parameters(sliced=1), False))
+        noted.assert_called_once_with("Primitive", "ChamferCyl was rebuilt without its slice")
+        rows = 2 * 2 + 2 * 3 + 2 - 1
+        self.assertEqual(len(mesh.verts) // 3, 8 * rows + 2)
+        self.assertEqual(len(mesh.faces), 8 * (rows + 1))
+        self.assertEqual(set(mesh.smoothing), {4})
+        self.assertTrue(is_closed_surface(mesh))
+        # Negative height, and a fillet as large as the radius.
+        mesh = Mesh3d()
+        build_chamfer_cylinder(mesh, chamfer_cylinder_parameters(height=-3.0, fillet=2.0), False)
+        heights = [vertex[2] for vertex in vertices_of(mesh)]
+        radii = [math.hypot(vertex[0], vertex[1]) for vertex in vertices_of(mesh)]
+        self.assertEqual((min(heights), max(heights)), (-3.0, 0.0))
+        self.assertAlmostEqual(max(radii), 1.0)
+        self.assertTrue(is_closed_surface(mesh))
+        self.assertFalse(build_chamfer_cylinder(Mesh3d(), chamfer_cylinder_parameters(radius=0.0), False))
+
+    def test_legacy_parameter_block_builds_a_mesh(self):
+        node = Node(0x0001, [Node(0x0962, data="ChamferBox01")], super_id=0x1)
+        values = {0: 2.0, 1: 4.0, 2: 1.0, 3: 0.25, 4: 1, 5: 1, 6: 1, 7: 2, 8: 1, 9: 1}
+        box = Node(0x0010, guid=CHAMFER_BOX, super_id=0x10, refs=[legacy_block(values)])
+        settings = ("scene.max", {'PRIMITIVE', 'EMPTY', 'UV'}, False, None)
+        try:
+            with ExitStack() as stack:
+                stub_chunk_access(stack)
+                created, _ = import_max.create_mesh(bpy.context, settings, node, box, None, None)
+            self.assertEqual([(obj.name, obj.type) for obj in created], [("ChamferBox01", 'MESH')])
+            self.assertEqual((len(created[0].data.vertices), len(created[0].data.polygons)), (56, 62))
+            self.assertEqual(created[0].data.uv_layers.active.name, "UVMap")
+        finally:
+            for obj in list(bpy.data.objects):
+                bpy.data.objects.remove(obj)
+            max_report.clear()
 
 
 class StoredMeshTests(unittest.TestCase):

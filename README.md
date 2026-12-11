@@ -14,8 +14,8 @@ texture discovery, and researcher-facing format documentation.
 - Support for `ClassDirectory`, `ClassDirectory2`, and `ClassDirectory3`
   scene variants.
 - Editable Mesh, Editable Poly, PolyMeshObject, Boolean, and Shell geometry.
-- Box, sphere, cylinder, torus, cone, plane, GeoSphere, Capsule, and Tube
-  primitives. Other mesh-producing classes fall back to the triangle mesh
+- Box, sphere, cylinder, torus, cone, plane, GeoSphere, Capsule, Tube,
+  ChamferBox, and ChamferCyl primitives. Other mesh-producing classes fall back to the triangle mesh
   cached in the scene when one is stored.
 - Line, Circle, Rectangle, Ellipse, NGon, Star, Donut, and Editable Spline
   shapes as Blender curves; Text and TextPlus as Blender text objects that
@@ -126,9 +126,9 @@ Support is necessarily class- and version-specific.
 ### Objects and geometry
 
 - Unknown geometry plug-ins without a saved mesh (for example Halo Marker,
-  Pathfinding and Skydome helpers, or Pyramid and ChamferBox) are imported
-  as empties with a `max_class` property, so their name, transform and
-  children survive; other unsupported classes are skipped. Both are listed
+  Pathfinding and Skydome helpers, or Pyramid) are imported as empties
+  with a `max_class` property, so their name, transform and children
+  survive; other unsupported classes are skipped. Both are listed
   in the import report.
 - Modifier stacks are evaluated bottom-up for Edit Mesh, Edit Poly, UVW Map,
   Unwrap UVW, XForm, Material, Normal, Smooth, Symmetry, TurboSmooth,
@@ -175,8 +175,8 @@ Support is necessarily class- and version-specific.
   or vertex-selection Morpher channels are skipped.
 - Edit Normals is skipped when an Edit Mesh, Edit Poly or another modifier
   that changes topology sits below it.
-- Sliced Tube and Capsule primitives are built whole, without the slice;
-  both are listed in the import report.
+- Sliced Tube, Capsule, and ChamferCyl primitives are built whole, without
+  the slice; each is listed in the import report.
 - Text objects use the stored string, size, and font name; MAX's own glyph
   layout, kerning, and spline outlines are not reproduced.
 - Character Studio Biped objects are imported as helpers at a placeholder
