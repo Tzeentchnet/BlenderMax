@@ -47,6 +47,9 @@ texture discovery, and researcher-facing format documentation.
   Shell as a Solidify modifier, so the base mesh stays editable.
 - Coincident double-sided faces are kept; only faces with invalid or
   repeated vertex indices are dropped, together with their per-face data.
+- Editable Poly face records that run past their chunk, as in a damaged
+  file, end the face list there: the faces before them are imported and the
+  loss is listed in the import report.
 - Editable Mesh and Editable Poly smoothing masks, preserved as the
   `max_smoothing_group` face attribute and reconstructed as Blender smooth
   faces, sharp edges, and split normals.

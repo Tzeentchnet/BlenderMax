@@ -1203,11 +1203,50 @@ def calc_point_float(data):
     )
 
 
+def poly_face_size(data, offset):
+    """Byte length of the Editable Poly face record at ``offset``, or None.
+
+    A record is a u32 degree, that many u32 vertex indices and u16 flags,
+    followed by the fields the flags select: 0x01 two u16, 0x08 a u16
+    material ID, 0x10 a u32 smoothing mask and 0x20 2 * (degree - 3) u32
+    diagonals. None means the record does not fit in the chunk, so the
+    degree is not trusted to size a read.
+    """
+    end = len(data)
+    if offset + 4 > end:
+        return None
+    degree = struct.unpack_from('<I', data, offset)[0]
+    flags_at = offset + 4 + 4 * degree
+    if flags_at + 2 > end:
+        return None
+    flags = struct.unpack_from('<H', data, flags_at)[0]
+    if flags & 0x20 and degree < 3:
+        return None
+    size = 4 + 4 * degree + 2
+    size += 4 if flags & 0x01 else 0
+    size += 2 if flags & 0x08 else 0
+    size += 4 if flags & 0x10 else 0
+    size += 8 * (degree - 3) if flags & 0x20 else 0
+    return size if offset + size <= end else None
+
+
 def calc_point_3d(chunk):
+    """Editable Poly faces (0x011A): a u32 face count, then one record per face.
+
+    Records are read up to the first one that does not fit in the chunk. The
+    faces after a damaged record cannot be located, so only those before it
+    are returned and the loss is reported.
+    """
     data = chunk.data
     count, offset = get_long(data, 0)
     pointlist = []
+    read = 0
     while (offset < len(data)):
+        if poly_face_size(data, offset) is None:
+            note("Mesh", "face data is damaged after %d of %d faces; the rest are not imported"
+                 % (read, count))
+            break
+        read += 1
         pt = Point3d()
         long, offset = get_long(data, offset)
         pt.points, offset = get_longs(data, offset, long)

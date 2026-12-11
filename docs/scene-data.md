@@ -214,6 +214,21 @@ if flags & 0x20:
 the face's smoothing-group mask. The meanings of `flag1`, `flag2`, and
 `extra_bits` remain tentative.
 
+The chunk starts with a `uint32` face count. Records have no length of their
+own, so each record's size is computed from its degree and flags and checked
+against the chunk before it is read. A record that does not fit, or that sets
+`0x20` with fewer than three corners, ends the decode: the faces before it are
+imported and the import report notes how many of the counted faces were lost.
+The faces after a damaged record cannot be located.
+
+In one damaged scene file the `Scene` stream holds unrelated data from
+offset 10665984, a 4096-byte sector boundary (olefile reads the same bytes).
+A towel object there has 36928 faces; record 25891 runs into that
+sector and the next one declares degree 4106104633. Building a format string
+for that degree exhausted memory and killed Blender. The decoder now keeps
+25890 faces (the damaged record itself has an out-of-range vertex index and is
+removed as degenerate) and the rest of the scene imports.
+
 ## Smoothing groups and generated normals
 
 3ds Max stores a 32-bit mask on each face. A zero mask makes that face flat.
