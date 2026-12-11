@@ -172,7 +172,7 @@ their topology is distributed across different child chunks.
 
 | Chunk | Current interpretation | Confidence |
 |---:|---|---|
-| `0x0100` | Count followed by 16-byte records: `uint32 index`, `float32 xyz` | Confirmed |
+| `0x0100` | Count followed by vertex records: `uint32 flags`, then `float32 xyz` unless the vertex is dead | Confirmed |
 | `0x0108` | Variable-length polygon-loop records | Tentative |
 | `0x010A` | Triangle-index array; first `uint32` is treated as an end offset | Confirmed for known variants |
 | `0x0118` | Face container | Confirmed |
@@ -181,6 +181,27 @@ their topology is distributed across different child chunks.
 | `0x0128` | Mapping coordinates as packed `float32[3]` | Confirmed |
 | `0x012B` | Variable-length per-face mapping indices | Confirmed for known variants |
 | `0x0310` | Variable-length polygon index lists | Tentative |
+
+### Vertex records `0x0100`
+
+```text
+uint32 vertex_count
+repeat vertex_count:
+    uint32 flags
+    if not flags & 0x2:
+        float32 x, y, z
+```
+
+`0x2` is `MN_DEAD`, a deleted vertex that MAX has not yet removed from the
+array: it is saved as its flag word alone. Usually no vertex is dead and every
+record is 16 bytes. Faces index every saved vertex, dead ones included, so the
+importer keeps a slot for each while reading, then removes the dead vertices
+and renumbers the faces; no live face was seen to use a dead vertex. A chunk
+whose records do not fill it exactly is refused and the object skipped. Seen
+in two production scenes: a bowl of cereal (two objects, 6217 of 16259 and
+6141 of 16237 vertices dead) and a motor yacht (6 of 42251). Their dead
+faces, saved with no corners, still leave the `0x012B` map faces longer than
+the polygon list, so their map channel is skipped.
 
 ### Face container `0x0118`
 

@@ -1179,17 +1179,73 @@ def read_video_postqueue(maxfile, filename):
     VID_PST_QUE = read_chunks(maxfile, 'VideoPostQueue', superId=8)
 
 
-def calc_point(data):
-    count, offset = get_long(data, 0)
-    dtype = np.dtype({
-        "names": ("index", "point"),
-        "formats": ("<u4", ("<f4", 3)),
-        "offsets": (0, 4),
-        "itemsize": 16,
-    })
-    available = (len(data) - offset) // dtype.itemsize
-    records = np.frombuffer(data, dtype=dtype, count=min(count, available), offset=offset)
-    return records["point"].reshape(-1)
+MN_DEAD = 0x2  # MNVert flag of a deleted vertex
+POLY_VERTEX = np.dtype({
+    "names": ("flags", "point"),
+    "formats": ("<u4", ("<f4", 3)),
+    "offsets": (0, 4),
+    "itemsize": 16,
+})
+
+
+def get_poly_vertices(data):
+    """Editable Poly vertices (0x0100): flat XYZ coordinates and a dead mask.
+
+    Each vertex is a uint32 flag word followed by float32 x, y, z, except that
+    a vertex flagged MN_DEAD is saved as its flag word alone. Faces index every
+    saved vertex, dead ones included, so a dead vertex keeps its slot (at the
+    origin) and is marked in the mask. Raises ValueError when the records do
+    not fill the chunk exactly.
+    """
+    if not isinstance(data, bytes) or len(data) < 4:
+        raise ValueError("vertex chunk has no count")
+    count = struct.unpack_from("<I", data)[0]
+    size = len(data) - 4
+    if size == count * POLY_VERTEX.itemsize:
+        records = np.frombuffer(data, dtype=POLY_VERTEX, count=count, offset=4)
+        return records["point"].reshape(-1), (records["flags"] & MN_DEAD) != 0
+    if not count * 4 <= size < count * POLY_VERTEX.itemsize:
+        raise ValueError("%d bytes do not hold %d vertices" % (size, count))
+    points = np.zeros((count, 3), dtype=np.float32)
+    dead = np.zeros(count, dtype=np.bool_)
+    offset = 4
+    for index in range(count):
+        if offset + 4 > len(data):
+            raise ValueError("vertex %d of %d is truncated" % (index, count))
+        flags = struct.unpack_from("<I", data, offset)[0]
+        offset += 4
+        if flags & MN_DEAD:
+            dead[index] = True
+            continue
+        if offset + 12 > len(data):
+            raise ValueError("vertex %d of %d is truncated" % (index, count))
+        points[index] = struct.unpack_from("<3f", data, offset)
+        offset += 12
+    if offset != len(data):
+        raise ValueError("%d bytes follow %d vertices" % (len(data) - offset, count))
+    return points.reshape(-1), dead
+
+
+def drop_dead_vertices(mesh, dead):
+    """Remove dead vertices and renumber the face corners that follow them.
+
+    MAX does not draw a dead vertex and no live face uses one; a face that
+    does gets an out-of-range corner here, so sanitize_faces removes it.
+    """
+    if dead is None or not dead.any():
+        return
+    live = np.flatnonzero(~dead)
+    # Corners on a dead vertex or past the saved vertices map to len(live).
+    remap = np.full(len(dead) + 1, len(live), dtype=np.int64)
+    remap[live] = np.arange(len(live))
+    mesh.verts = np.asarray(mesh.verts, dtype=np.float32).reshape(-1, 3)[live].reshape(-1)
+    sizes = [len(face) for face in mesh.faces]
+    corners = np.fromiter(
+        (index for face in mesh.faces for index in face), dtype=np.int64, count=sum(sizes))
+    corners[(corners < 0) | (corners > len(dead))] = len(dead)
+    corners = remap[corners].tolist()
+    ends = np.cumsum(sizes).tolist()
+    mesh.faces = [tuple(corners[end - size:end]) for size, end in zip(sizes, ends)]
 
 
 def calc_point_float(data):
@@ -2913,11 +2969,16 @@ def create_editable_poly(context, settings, node, msh, mat):
     if (polychunk):
         mesh = Mesh3d()
         mesh.maps = read_poly_map_channels(polychunk)
+        dead = None
         for child in polychunk.children:
             if isinstance(child.data, tuple):
                 created = create_shape(context, settings, node, mesh, mat)
             elif (child.types == 0x0100):
-                mesh.verts = calc_point(child.data)
+                try:
+                    mesh.verts, dead = get_poly_vertices(child.data)
+                except ValueError as exc:
+                    note("Mesh", "Editable Poly vertices unreadable, object skipped: %s" % exc)
+                    return created
             elif (child.types == 0x0108):
                 mesh.polys = get_poly_loops(child)
             elif (child.types == 0x010A):
@@ -2932,6 +2993,8 @@ def create_editable_poly(context, settings, node, msh, mat):
                 mesh.polys = get_poly_data(child)
         if (mesh.points is not None):
             mesh.set(mesh.points)
+        drop_dead_vertices(mesh, dead)
+        if (mesh.points is not None):
             created += create_shape(context, settings, node, mesh, mat)
         elif (mesh.faces is not None):
             created += create_shape(context, settings, node, mesh, mat)
@@ -3912,7 +3975,11 @@ def stored_mesh_layout(source):
 
     if counted_records(0x0914, 12, 3) and counted_records(0x0912, 20, 1):
         return 'TRI'
-    if not counted_records(0x0100, 16, 3):
+    vertices = geometry.get_first(0x0100)
+    try:
+        if vertices is None or len(get_poly_vertices(vertices.data)[1]) < 3:
+            return None
+    except ValueError:
         return None
     faces = geometry.get_first(0x011A)
     if faces is not None and isinstance(faces.data, bytes) and len(faces.data) >= 22:
