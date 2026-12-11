@@ -222,7 +222,16 @@ def _groups(turns, threshold, side_count, side_smooth, closed):
     return (np.uint32(1) << (sides[None, :] + 3 * runs[:, None]).astype(np.uint32)).astype(np.uint32)
 
 
-def sweep_mesh(polylines, settings):
+def _cap(ring, outward):
+    """A cap face over ring vertex indices, wound to face ``outward``."""
+    face, points = ring
+    normal = np.cross(points[1] - points[0], points[2] - points[0])
+    for index in range(3, len(points)):
+        normal = normal + np.cross(points[index - 1] - points[0], points[index] - points[0])
+    return tuple(face) if float(np.dot(normal, outward)) >= 0.0 else tuple(reversed(face))
+
+
+def sweep_mesh(polylines, settings, outline=None, caps=False):
     """Sweep the section along sampled splines.
 
     ``polylines`` are ``(points (N, 3), sharp, closed)`` tuples in shape
@@ -230,8 +239,15 @@ def sweep_mesh(polylines, settings):
     (vertices (V, 3), faces, smoothing groups, uv) where ``uv`` is None or
     (coordinates (T, 3), faces) for map channel 1: U wraps once around the
     section and V runs once along each spline.
+
+    ``outline`` replaces the section the settings describe, as (N, 2) offsets
+    along the (up, side) axes wound from up toward side. ``caps`` closes the
+    ends of open splines with one flat face each (smoothing group 0); it
+    needs ``gen_uvs`` off.
     """
-    outline = section(settings)
+    if caps and settings['gen_uvs']:
+        raise ValueError("capped sweeps generate no mapping")
+    outline = section(settings) if outline is None else np.asarray(outline, dtype=np.float64)
     side_count = len(outline)
     side_turn = 2.0 * math.pi / side_count
     threshold = settings['threshold']
@@ -262,6 +278,11 @@ def sweep_mesh(polylines, settings):
                 if settings['gen_uvs']:
                     row, next_row = uv_base + segment * (side_count + 1), uv_base + (segment + 1) * (side_count + 1)
                     uv_faces.append((row + side, row + side + 1, next_row + side + 1, next_row + side))
+        if caps and not closed:
+            last = base + (count - 1) * side_count
+            for start, ring, outward in ((base, rings[0], -before[0]), (last, rings[-1], after[-1])):
+                faces.append(_cap((range(start, start + side_count), ring), outward))
+                smoothing.append(0)
     if not faces:
         raise ValueError("no renderable spline segments")
     uv = (np.asarray(uv_coords, dtype=np.float64), uv_faces) if settings['gen_uvs'] else None

@@ -842,6 +842,41 @@ Generate Material IDs on, caps get IDs 1 and 2 and sides 3, as on Lathe;
 Bevel has no such switch
 and always gets them (**Unknown** whether MAX does the same).
 
+### Sweep
+
+Sweep (`0x1F88220F25EBC866`, super class `0x810`) moves a section shape
+along the shape below it. Reference 0 is a ParamBlock2 whose records are
+chunk `0x000E` (19 bytes, laid out like `0x100E`). Each built-in section is
+a shape object of its own at reference 2 + its index in the panel's list:
+Angle, Bar, Channel, Cylinder, Half Round, Pipe, Quarter Round, Tee, Tube,
+Wide Flange. The Cylinder section is a Circle whose legacy block holds the
+radius; its interpolation (steps, optimize, adaptive) is the legacy block
+at reference 2 of the Circle.
+
+| ID | Parameter |
+| ---: | --- |
+| 1 | Use custom section (0 = built-in) |
+| 3 | Built-in section index |
+| 5, 6 | Mirror on XZ, mirror on XY |
+| 7, 8 | X offset, Y offset |
+| 9 | Angle |
+| 21 | Pivot alignment (2 in every observed Sweep) |
+
+The IDs are **observed** on the 22 Sweeps of two production scenes (a
+cake stand and a wine rack), all of them a Cylinder with no offset,
+angle or mirror; IDs 5-9 are matched to the UI by their zero defaults
+only. A search of 10,120 production models found no other Sweep.
+
+BlenderMax builds a Sweep only in that case. The Circle is sampled with its
+own interpolation, its local X taken as the path's up axis and Y as the
+side axis, and swept along the path's splines like a renderable spline's
+radial section (same frames and miters). Open paths get an n-gon cap at
+each end, facing out along the path; caps are smoothing group 0 and the
+sides one group. Every face uses material ID 1 and no mapping channel is
+generated. A custom section, any other built-in, a non-zero offset, angle
+or mirror, or a missing section shape keeps the shape as a curve and
+reports the reason.
+
 ### Edit Normals local data
 
 The Edit Normals modifier has one parameter-block reference. Its per-node
@@ -1244,7 +1279,8 @@ faces.
   material IDs and smoothing groups; XForm with a moved center.
 - Lathe, Extrude and Bevel mapping coordinates, shape material IDs, Bevel's
   curved sides and keep-lines-from-crossing, and MAX's exact patch
-  tessellation; other shape modifiers (Edit Spline, Cap Holes, Sweep, mesh
+  tessellation; Sweep sections other than an unrotated built-in Cylinder;
+  other shape modifiers (Edit Spline, Cap Holes, mesh
   modifiers that convert a shape).
 - Skin, Physique or Morpher on an XRef source object.
 - Exact renderer-material parity.

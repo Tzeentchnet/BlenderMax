@@ -26,6 +26,8 @@ texture discovery, and researcher-facing format documentation.
 - Lathe, Extrude, and Bevel modifiers on those shapes as meshes, with the
   spline interpolation steps, caps, material IDs and smoothing groups MAX
   generates; modifiers above them are evaluated like on any other mesh.
+- Sweep modifiers with the built-in Cylinder section as capped tubes along
+  the shape's splines, using the section circle's own interpolation.
 - Layers as Blender collections, shared instance meshes for MAX instances,
   and the `max_group_head` flag on group-head dummies.
 - XRef objects built from their source scene, found through the stored path
@@ -138,8 +140,8 @@ Support is necessarily class- and version-specific.
   in the import report.
 - Modifier stacks are evaluated bottom-up for Edit Mesh, Edit Poly, UVW Map,
   Unwrap UVW, XForm, Material, Normal, Smooth, Symmetry, TurboSmooth,
-  MeshSmooth, and Shell, and for a Lathe, Extrude, or Bevel directly on a
-  shape.
+  MeshSmooth, and Shell, and for a Lathe, Extrude, Bevel, or Sweep directly
+  on a shape.
   Evaluation of geometry stops at the first other modifier; all modifiers
   that were not applied are listed in the import report. Once a TurboSmooth,
   MeshSmooth or Shell becomes a Blender modifier, only further modifiers of
@@ -170,8 +172,13 @@ Support is necessarily class- and version-specific.
   shape material IDs; patch and NURBS output become a mesh tessellated at the
   patch default of 5 steps, Bevel's curved sides are straight levels, and
   Edit Mesh above a generated mesh is not applied. Other modifiers on shapes
-  (Edit Spline, Cap Holes, Sweep, or a mesh modifier directly on a shape)
-  are not reproduced.
+  (Edit Spline, Cap Holes, or a mesh modifier directly on a shape) are not
+  reproduced.
+- Sweep is built only with the built-in Cylinder section and no section
+  offset, angle or mirror; custom sections and the other built-ins keep the
+  shape as a curve and are reported. Sweep generates no mapping coordinates,
+  and banking, Smooth Section/Path, Pivot Alignment and Union Intersections
+  are not read.
 - Renderable splines use the shape's own splines, so a modifier between the
   shape and the render mesh (Edit Spline, Normalize Spline) is ignored;
   Helix and other shapes without a decoded outline stay out, and

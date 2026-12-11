@@ -59,6 +59,7 @@ from . import max_rig
 from . import max_scene_objects
 from . import max_spline_render
 from . import max_splines
+from . import max_sweep
 from . import max_texmaps
 from . import max_xref
 from .max_scene_objects import (
@@ -2871,13 +2872,14 @@ def create_render_spline(context, settings, node, source, mat):
 
 
 def spline_generator(stack, base):
-    """Stack index of a Lathe, Extrude or Bevel applied directly to a shape, or None."""
+    """Stack index of a Lathe, Extrude, Bevel or Sweep applied directly to a shape, or None."""
     uid = get_guid(base) if base is not None else None
     if uid not in SHAPE_TYPES or uid == max_scene_objects.TEXT or get_super_id(base) != 0x40:
         return None
     for index in range(len(stack) - 1, -1, -1):
         if stack[index] is not None:
-            return index if get_guid(stack[index]) in max_splines.GENERATORS else None
+            uid = get_guid(stack[index])
+            return index if uid in max_splines.GENERATORS or uid == max_sweep.SWEEP else None
     return None
 
 
@@ -2887,6 +2889,8 @@ def spline_generator_mesh(base, modifier, mod_app):
     Raises ValueError when the shape or the modifier cannot be read.
     """
     uid = get_guid(modifier)
+    if uid == max_sweep.SWEEP:
+        return sweep_generator_mesh(base, modifier)
     refs = get_references(modifier)
     polylines = shape_polylines(base)
     if uid == max_splines.LATHE:
@@ -2921,8 +2925,42 @@ def spline_generator_mesh(base, modifier, mod_app):
     return result
 
 
+def sweep_section_polylines(section):
+    """A Sweep section shape sampled with its own interpolation block.
+
+    Raises ValueError when no spline geometry can be read.
+    """
+    curves = max_scene_objects.compact_splines(section)
+    if not curves:
+        curves = max_scene_objects.parametric_splines(section, get_guid(section))
+    if not curves:
+        raise ValueError("no supported section geometry")
+    refs = get_references(section)
+    block = refs[max_sweep.INTERPOLATION_REF] if len(refs) > max_sweep.INTERPOLATION_REF else None
+    interpolation = None
+    if block is not None and get_guid(block) == LEGACY_PARAMBLOCK:
+        interpolation = max_sweep.section_interpolation(get_paramblock_values(block))
+    steps, optimize = interpolation or max_splines.interpolation(section)
+    return max_splines.sample_splines(curves, steps, optimize)
+
+
+def sweep_generator_mesh(base, modifier):
+    """(vertices, faces, material IDs, smoothing groups) of a Sweep.
+
+    Raises ValueError when the shape, the section or the settings cannot be
+    reproduced.
+    """
+    refs = get_reference(modifier)
+    settings = max_sweep.sweep_settings(max_sweep.paramblock2_values(refs.get(0)))
+    section = refs.get(settings['section_slot'])
+    if section is None or get_guid(section) not in SHAPE_TYPES:
+        raise ValueError(f"no {settings['section']} section shape")
+    outline = max_sweep.section_outline(sweep_section_polylines(section))
+    return max_sweep.sweep_mesh(shape_polylines(base), outline)
+
+
 def create_spline_mesh(context, settings, node, base, modifier, mod_app, mat):
-    """A mesh object for a shape below a Lathe, Extrude or Bevel; [] if refused."""
+    """A mesh object for a shape below a Lathe, Extrude, Bevel or Sweep; [] if refused."""
     try:
         vertices, faces, materials, smoothing = spline_generator_mesh(base, modifier, mod_app)
     except (ValueError, TypeError, IndexError, np.linalg.LinAlgError) as exc:
