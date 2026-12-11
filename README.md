@@ -20,6 +20,12 @@ texture discovery, and researcher-facing format documentation.
 - Line, Circle, Rectangle, Ellipse, NGon, Star, Donut, and Editable Spline
   shapes as Blender curves; Text and TextPlus as Blender text objects that
   keep the string, size, and font name.
+- Shapes with Enable In Renderer as meshes: the radial or rectangular section
+  swept along the interpolated splines, with Auto Smooth and the generated
+  mapping coordinates.
+- Lathe, Extrude, and Bevel modifiers on those shapes as meshes, with the
+  spline interpolation steps, caps, material IDs and smoothing groups MAX
+  generates; modifiers above them are evaluated like on any other mesh.
 - Layers as Blender collections, shared instance meshes for MAX instances,
   and the `max_group_head` flag on group-head dummies.
 - XRef objects built from their source scene, found through the stored path
@@ -132,7 +138,8 @@ Support is necessarily class- and version-specific.
   in the import report.
 - Modifier stacks are evaluated bottom-up for Edit Mesh, Edit Poly, UVW Map,
   Unwrap UVW, XForm, Material, Normal, Smooth, Symmetry, TurboSmooth,
-  MeshSmooth, and Shell.
+  MeshSmooth, and Shell, and for a Lathe, Extrude, or Bevel directly on a
+  shape.
   Evaluation of geometry stops at the first other modifier; all modifiers
   that were not applied are listed in the import report. Once a TurboSmooth,
   MeshSmooth or Shell becomes a Blender modifier, only further modifiers of
@@ -159,6 +166,17 @@ Support is necessarily class- and version-specific.
 - Unwrap UVW is skipped on primitive bases and when unevaluated modifiers
   below it change the face count.
 - UVW Map spherical, shrink-wrap, and face projections are not evaluated.
+- Lathe, Extrude, and Bevel do not generate mapping coordinates or read
+  shape material IDs; patch and NURBS output become a mesh tessellated at the
+  patch default of 5 steps, Bevel's curved sides are straight levels, and
+  Edit Mesh above a generated mesh is not applied. Other modifiers on shapes
+  (Edit Spline, Cap Holes, Sweep, or a mesh modifier directly on a shape)
+  are not reproduced.
+- Renderable splines use the shape's own splines, so a modifier between the
+  shape and the render mesh (Edit Spline, Normalize Spline) is ignored;
+  Helix and other shapes without a decoded outline stay out, and
+  Real-World Map Size, per-segment material IDs and 3ds Max 2022+ end caps
+  are not reproduced.
 - Particles and renderer proxies are not reconstructed.
 - Deformers (Skin, Physique, Morpher) on an XRef source object are not
   imported.
