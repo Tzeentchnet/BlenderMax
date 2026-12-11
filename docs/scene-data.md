@@ -571,8 +571,32 @@ face `i`; its material ID and texture coordinates carry over, and `0x2780`
 gives its corners in the renumbered vertex list. Output vertex `j` is the
 `j`-th surviving input vertex plus its `0x2760` offset.
 
-A later layout with a `0x4000` container (vertex-move records, face creates,
-remaps, and changes) occurs in a small number of files and is not decoded.
+A later layout stores the edit as a MeshDelta: `0x2512` holds `0x2740` and a
+`0x4000` container instead of `0x2765`. It occurs in a small number of files.
+**Observed** in 9 of 10,962 scenes from a commercial model library:
+
+| Chunk | Content |
+|---:|---|
+| `0x0100` / `0x0110` | `uint32` incoming vertex / face count; above an Editable Poly the face count is its triangle count |
+| `0x0130` | Vertex creates: `uint32` count, then `(uint32 original, Point3)` per vertex; original `0xFFFFFFFF` for a new vertex |
+| `0x0140` | Vertex moves: `uint32` count, then `(uint32 vertex, Point3 offset)` |
+| `0x0208` | Face creates: `uint32` count, then `(uint32 original, uint32 v[3], uint32 smoothing, uint32 flags)` per face; flags hold edge visibility in the low bits and the 0-based material ID in the high 16 bits |
+| `0x0300` -> `0x0320` / `0x0324` / `0x0328` / `0x0340` | Map-channel counts and support bits |
+| `0x0400` / `0x0410` / `0x0420` -> `0x2700` | Vertex / edge / face selection bit arrays |
+
+Created vertices follow the incoming ones and created faces follow the
+incoming faces; created faces index the output vertex list, and so do vertex
+moves. In the observed files no face creates referenced incoming vertices and
+no move targeted a created vertex, so the output order is inferred from the
+counts, not confirmed. Created faces store no map data. Other chunks (deletes,
+clones with an original index, remaps, map edits) are not decoded.
+
+Evidence: in the 6 scenes where it changed geometry, the result matched the
+reference renders or the evidently intended model: a window's right
+sash width, a chair frame's legs, an armchair's seat and arms (also in a scene
+that contains it), three stockings hung overlapping, and three tealights added
+to a candle holder (the only scene with creates). The other 3 scenes hold the
+layout under stacks that are not evaluated or with no moves.
 
 Evidence: across 338 scenes with matching exporter output, objects whose
 Edit Mesh was applied matched the exported geometry exactly for 99% of
@@ -585,7 +609,11 @@ the actual incoming mesh, the base is an Editable Mesh, and the delta uses no
 unknown operation chunk. A `0x2760` array shorter than the vertex count also
 occurs; padding it with zero offsets was wrong for most checked objects, so
 such data is rejected. The stored counts are compared before any array is
-sized from them, because corrupt counts occur.
+sized from them, because corrupt counts occur. A MeshDelta is applied under
+the same rule, except that vertex moves alone also apply above an Editable
+Poly: its stored face count is the triangle count, and its vertex order
+survives the conversion. Created faces get zero texture coordinates and the
+material of their ID.
 
 ### Edit Poly modifier
 
@@ -1142,8 +1170,10 @@ faces.
   Poly `0x011A` variants.
 - N-gon boundary and hidden-edge semantics in every Editable Poly version.
 - More than one unnumbered `0x2394` channel group in one Editable Mesh.
-- Edit Mesh vertex/face creation, map-channel edits, the `0x4000` delta
-  layout, and Edit Mesh on primitive or Editable Poly bases.
+- Edit Mesh vertex/face creation and map-channel edits in the 3ds Max 3
+  `0x2765` delta, MeshDelta deletes, clones and map edits, texture
+  coordinates of MeshDelta-created faces, and Edit Mesh on primitive bases
+  or (beyond MeshDelta vertex moves) Editable Poly bases.
 - Sub-object selections that limit a UVW Map, Material, Normal, or Smooth
   modifier, and Unwrap UVW data on stacks whose face list changes below the
   Unwrap without being evaluated.

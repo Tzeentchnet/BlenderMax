@@ -488,6 +488,90 @@ class EditMeshTests(unittest.TestCase):
         app.children[0].children[1].children.append(Node(0x2771, data=bytes(12)))
         self.assertIsNone(get_edit_mesh(app, 8, 4))
 
+    def test_mesh_delta_moves_input_vertices(self):
+        obj = self._two_quads()
+        edit = get_edit_mesh(mesh_delta_app(8, 4, moves=((1, (0, 0, 3)), (1, (0, 0, 1)))), 8, 4)
+
+        self.assertTrue(apply_edit_mesh(obj, edit))
+        self.assertEqual(tuple(obj.data.vertices[1].co), (1.0, 0.0, 4.0))
+        self.assertEqual(len(obj.data.vertices), 8)
+        self.assertEqual(len(obj.data.polygons), 4)
+
+    def test_mesh_delta_moves_apply_over_a_triangulated_face_count(self):
+        # Above an Editable Poly the delta stores the triangle count.
+        obj = self._two_quads()
+        edit = get_edit_mesh(mesh_delta_app(8, 7, moves=((2, (0, 0, 1)),)), 8, 4)
+
+        self.assertTrue(apply_edit_mesh(obj, edit))
+        self.assertEqual(tuple(obj.data.vertices[2].co), (1.0, 1.0, 1.0))
+        self.assertEqual(len(obj.data.polygons), 4)
+
+    def test_mesh_delta_appends_created_vertices_and_faces(self):
+        obj = self._two_quads()
+        # A new triangle on three created vertices (8-10); vertex 9 is then
+        # moved, as vertex moves index the output list.
+        edit = get_edit_mesh(mesh_delta_app(
+            8, 4,
+            creates=((0, 0, 5), (1, 0, 5), (0, 1, 5)),
+            moves=((9, (1, 0, 0)),),
+            faces=(((8, 9, 10), 4, 0x00000007), ((8, 8, 9), 4, 0x00000007)),
+        ), 8, 4)
+
+        self.assertTrue(apply_edit_mesh(obj, edit))
+        mesh = obj.data
+        self.assertEqual(len(mesh.vertices), 11)
+        self.assertEqual(tuple(mesh.vertices[9].co), (2.0, 0.0, 5.0))
+        # The degenerate second face is skipped; the first follows the input faces.
+        self.assertEqual(len(mesh.polygons), 5)
+        self.assertEqual(tuple(mesh.polygons[4].vertices), (8, 9, 10))
+        self.assertEqual(mesh.attributes["max_smoothing_group"].data[4].value, 4)
+        uv = np.empty(len(mesh.loops) * 2)
+        mesh.uv_layers[0].data.foreach_get("uv", uv)
+        np.testing.assert_array_equal(uv.reshape(-1, 2)[12:15], np.zeros((3, 2)))
+        count, kept = face_sources[mesh.as_pointer()]
+        self.assertEqual(count, 6)
+        np.testing.assert_array_equal(kept, (0, 1, 2, 3, 4))
+
+    def test_mesh_delta_rejects_unknown_or_malformed_data(self):
+        self.assertIsNone(get_edit_mesh(mesh_delta_app(9, 4), 8, 4))
+        # A face count of another shape (an Editable Poly's triangles) only
+        # matters once faces are created.
+        self.assertIsNone(get_edit_mesh(mesh_delta_app(8, 5, faces=(((0, 1, 2), 0, 0),)), 8, 4))
+        # A face deletion (or any other undecoded chunk) disables evaluation.
+        app = mesh_delta_app(8, 4)
+        app.children[0].children[1].children.append(Node(0x0200, data=u32s(1, 0)))
+        self.assertIsNone(get_edit_mesh(app, 8, 4))
+        # Clones of existing vertices, and moves or faces past the output list.
+        clone = mesh_delta_app(8, 4, creates=((0, 0, 0),))
+        clone.children[0].children[1].get_first(0x0130).data = u32s(1, 3) + struct.pack("<3f", 0, 0, 0)
+        self.assertIsNone(get_edit_mesh(clone, 8, 4))
+        self.assertIsNone(get_edit_mesh(mesh_delta_app(8, 4, moves=((8, (0, 0, 1)),)), 8, 4))
+        self.assertIsNone(get_edit_mesh(mesh_delta_app(8, 4, faces=(((0, 1, 8), 0, 0),)), 8, 4))
+        # A table whose length disagrees with its count.
+        short = mesh_delta_app(8, 4, moves=((1, (0, 0, 1)),))
+        short.children[0].children[1].get_first(0x0140).data += bytes(4)
+        self.assertIsNone(get_edit_mesh(short, 8, 4))
+
+
+def mesh_delta_app(vertex_count, face_count, *, creates=(), moves=(), faces=()):
+    """Edit Mesh ModApp in the MeshDelta layout (0x2512 -> 0x4000)."""
+    blob = [Node(0x0100, data=u32s(vertex_count)), Node(0x0110, data=u32s(face_count))]
+    if moves:
+        blob.append(Node(0x0140, data=u32s(len(moves)) + b"".join(
+            struct.pack("<I3f", index, *offset) for index, offset in moves)))
+    if creates:
+        blob.append(Node(0x0130, data=u32s(len(creates)) + b"".join(
+            struct.pack("<I3f", 0xFFFFFFFF, *co) for co in creates)))
+    if faces:
+        blob.append(Node(0x0208, data=u32s(len(faces)) + b"".join(
+            struct.pack("<6I", 0xFFFFFFFF, *face, group, flags) for face, group, flags in faces)))
+    # Bookkeeping the decoder must tolerate: a map-support container and a
+    # face selection bit array.
+    blob.append(Node(0x0300, [Node(0x0340, [Node(0x2700, data=u32s(0, 0))])], data=u32s(2)))
+    blob.append(Node(0x0420, [Node(0x2700, data=u32s(face_count, 0))]))
+    local = [Node(0x2740, data=u32s(4)), Node(0x4000, blob)]
+    return Node(0x2500, [Node(0x2512, local)])
+
 
 def points(*xyz):
     return struct.pack("<I", len(xyz)) + b"".join(struct.pack("<3f", *p) for p in xyz)
