@@ -271,6 +271,62 @@ and `0x290D` (closed flag). 3ds Max 3 splits the same knots across `0x2908`
 point, in vector, out vector). Both layouts are **confirmed** on corpus
 scenes and become Blender Bezier curves.
 
+The BezierShape container that holds the splines also saves their
+interpolation: `0x1050` is the number of steps per segment (0-100, or
+`0xFFFFFFFF` when Adaptive is on) and `0x1060` the Optimize flag, which
+gives straight segments no steps. A spline's line-type knots draw the
+segment that starts at them straight, whatever their handles say. This is
+**observed** on production scenes (Optimize on, 6 or 10 steps, one Adaptive
+SplineShape in a dryer-stand scene) and used when a shape becomes a mesh (see
+[Lathe, Extrude and Bevel](#lathe-extrude-and-bevel)).
+
+### Renderable splines
+
+Every shape keeps its Rendering rollout in a legacy IParamBlock at reference
+0 (Rectangle, Circle and the other parametric shapes keep their own
+parameters after it). 3ds Max 7 and earlier save 11 parameters, 3ds Max 8
+and later 23:
+
+| Index | Parameter |
+| ---: | --- |
+| 0, 1, 2 | Radial thickness, sides, angle (degrees) |
+| 3, 4, 5 | The same for the viewport |
+| 6 | Enable In Renderer |
+| 7 | Generate Mapping Coords |
+| 8 | Enable In Viewport |
+| 9 | Use Viewport Settings |
+| 10 | Viewport/Renderer display switch (1 = Renderer) |
+| 11, 12, 13, 14 | Rectangular, width, length, angle (degrees) |
+| 15, 16, 17, 18 | The same for the viewport |
+| 19, 22 | Aspect lock, renderer and viewport |
+| 20, 21 | Auto Smooth and its threshold (radians) |
+
+Flags 6-10 follow the order of ShapeObject's `GetRenderable`, `GetGenUVs`,
+`GetDispRenderMesh`, `GetUseViewport` and `GetViewportOrRenderer`; the
+Max 8 additions have MAX's defaults (width 2, length 6, Auto Smooth on at
+40 degrees) on unchanged shapes. The layout is **observed** on 259 shapes
+in production scenes (227 with 11
+parameters, 32 with 23), 56 of them renderable, all radial. Which of flags
+6 and 8 is Enable In Renderer is **inferred**: all 56 set both, and the two
+lines of a rack scene with only flag 8 set are missing from its reference
+render. The rectangular section and the
+meaning of 19 and 22 are **unverified** on real renderable shapes.
+
+When Enable In Renderer is on, BlenderMax builds the render mesh instead of a
+curve, whether or not shapes are imported: the splines are sampled like a
+Lathe's profile and the section is swept along them. A radial section starts
+at the shape's local Z axis and turns toward the side of the path; a
+rectangular one puts Length along Z and Width across the path; Angle rotates
+either. Planar shapes keep Z as their up axis; other paths carry it along
+without twisting, and a closed path spreads the remaining twist along its
+length. Corners are mitered and open ends stay open, as in 3ds Max before
+its capping options. With Auto Smooth on, sides and path corners turning by
+more than the threshold get separate smoothing groups; otherwise (and in
+Max 7 files) the whole mesh is one smoothing group. Generate Mapping Coords
+gives map channel 1 with U once around the section and V once along each
+spline. Viewport settings, Real-World Map Size and per-segment material IDs
+are not read; every face uses material ID 1.
+
 Text objects do not save a laid-out shape. They store the string in `0x1010`
 (`uint16` byte count, then ANSI text), the font name in `0x1000` (`uint32`
 count, then text), the size as parameter 0 of the first parameter block, and
@@ -749,6 +805,78 @@ bake scenes and is read as NURMS. Defaults match the strength, relax,
 smoothness and soft-selection falloff readings. Render iterations are not
 located, so render levels follow the viewport.
 
+### Lathe, Extrude and Bevel
+
+These modifiers turn a shape into a mesh. Their settings are a legacy
+IParamBlock; Lathe's is reference 1, after its axis sub-object (a PRS
+controller acting in ModApp `0x2510` space, like a gizmo). The indices below
+are **observed** on 23 Lathe, 6 Extrude and 14 Bevel modifiers in
+production scenes (glassware, furniture, a dryer stand): flags that every
+scene leaves at the same value are matched to the UI default, the rest by
+their effect on the imported mesh.
+
+| Modifier | Class ID | Parameters (index: meaning) |
+|---|---|---|
+| Lathe | `0x00B0` | 0: degrees, 1: segments, 2: cap start, 3: cap end, 4: cap type, 5: weld core, 6: output (patch, mesh, NURBS), 7: generate mapping, 8: flip normals, 9: generate material IDs, 10: use shape IDs, 11: smooth |
+| Extrude | `0x00A0` | 0: amount, 1: segments, 2: cap start, 3: cap end, 4: cap type, 5: output, 6: generate mapping, 7: generate material IDs, 8: use shape IDs, 9: smooth |
+| Bevel | `0x7F9E00001017` | 0: cap start, 1: cap end, 2: cap type, 3: curved sides, 4: segments, 5: smooth across levels, 6: generate mapping, 7: keep lines from crossing, 8: separation, 9: start outline, 10/11: level 1 height/outline, 12: level 2 on, 13/14: level 2 height/outline, 15: level 3 on, 16/17: level 3 height/outline |
+
+Lathe revolves each spline about the Z axis of its axis matrix `A`: a point
+`p` goes to `inverse(A) * C * p` for the context matrix `C`, is rotated, and
+returns through `inverse(C) * A`. Patch output comes with few segments (4
+to 16 on glassware); it is tessellated like a patch at its default 5
+steps, six columns per segment. MAX winds a profile that lies on the axis
+space's -X side the other way round from the same profile on +X. Of eleven
+glass profiles that close on the axis, nine face outward under that
+rule combined with Flip Normals (five of them lie on -X and need the rule),
+and two face inward under every rule tried.
+Generated material IDs are 1 and 2 for the caps and 3 for the sides.
+
+Extrude and Bevel sweep the splines along their local Z. Bevel outlines
+are relative to the level below and grow the filled region of the shape, so
+a spline inside an odd number of others (a hole) shrinks. Smoothing groups
+follow the spline: the sides between two corners (knots where the tangent
+breaks) share a group, and Bevel levels get separate groups unless they are
+smoothed across. Caps are n-gons, or triangles where splines nest. With
+Generate Material IDs on, caps get IDs 1 and 2 and sides 3, as on Lathe;
+Bevel has no such switch
+and always gets them (**Unknown** whether MAX does the same).
+
+### Sweep
+
+Sweep (`0x1F88220F25EBC866`, super class `0x810`) moves a section shape
+along the shape below it. Reference 0 is a ParamBlock2 whose records are
+chunk `0x000E` (19 bytes, laid out like `0x100E`). Each built-in section is
+a shape object of its own at reference 2 + its index in the panel's list:
+Angle, Bar, Channel, Cylinder, Half Round, Pipe, Quarter Round, Tee, Tube,
+Wide Flange. The Cylinder section is a Circle whose legacy block holds the
+radius; its interpolation (steps, optimize, adaptive) is the legacy block
+at reference 2 of the Circle.
+
+| ID | Parameter |
+| ---: | --- |
+| 1 | Use custom section (0 = built-in) |
+| 3 | Built-in section index |
+| 5, 6 | Mirror on XZ, mirror on XY |
+| 7, 8 | X offset, Y offset |
+| 9 | Angle |
+| 21 | Pivot alignment (2 in every observed Sweep) |
+
+The IDs are **observed** on the 22 Sweeps of two production scenes (a
+cake stand and a wine rack), all of them a Cylinder with no offset,
+angle or mirror; IDs 5-9 are matched to the UI by their zero defaults
+only. A search of 10,120 production models found no other Sweep.
+
+BlenderMax builds a Sweep only in that case. The Circle is sampled with its
+own interpolation, its local X taken as the path's up axis and Y as the
+side axis, and swept along the path's splines like a renderable spline's
+radial section (same frames and miters). Open paths get an n-gon cap at
+each end, facing out along the path; caps are smoothing group 0 and the
+sides one group. Every face uses material ID 1 and no mapping channel is
+generated. A custom section, any other built-in, a non-zero offset, angle
+or mirror, or a missing section shape keeps the shape as a curve and
+reports the reason.
+
 ### Edit Normals local data
 
 The Edit Normals modifier has one parameter-block reference. Its per-node
@@ -1149,6 +1277,11 @@ faces.
   Unwrap without being evaluated.
 - Mirror; Edit Poly modeling operations other than vertex moves, deletions,
   material IDs and smoothing groups; XForm with a moved center.
+- Lathe, Extrude and Bevel mapping coordinates, shape material IDs, Bevel's
+  curved sides and keep-lines-from-crossing, and MAX's exact patch
+  tessellation; Sweep sections other than an unrotated built-in Cylinder;
+  other shape modifiers (Edit Spline, Cap Holes, mesh
+  modifiers that convert a shape).
 - Skin, Physique or Morpher on an XRef source object.
 - Exact renderer-material parity.
 - Procedural textures other than Checker, Bitmap U/V angles and
