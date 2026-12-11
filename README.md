@@ -177,6 +177,8 @@ Support is necessarily class- and version-specific.
   that changes topology sits below it.
 - Sliced Tube and Capsule primitives are built whole, without the slice;
   both are listed in the import report.
+- Sphere primitives are built whole and centered on their pivot; their
+  Hemisphere and Base To Pivot options are not read.
 - Text objects use the stored string, size, and font name; MAX's own glyph
   layout, kerning, and spline outlines are not reproduced.
 - Character Studio Biped objects are imported as helpers at a placeholder

@@ -90,6 +90,20 @@ Several built-in primitive IDs also fit in the low 16 bits and are interpreted
 contextually. A class ID alone does not imply that every historical parameter
 block layout for that class is supported.
 
+Primitives are built in the object space MAX uses before the object offset is
+applied. Box, Cylinder, Cone, Tube and Capsule stand on the pivot: their base
+is at `z = 0` and they extend to `z = height`, below the pivot for a negative
+height. A Cone keeps radius 1 at the pivot either way. Sphere, Torus and Plane
+are centered on the pivot, and GeoSphere is unless its Base To Pivot flag is
+set. Blender's add operators center Box, Cylinder and Cone, so their mesh is
+moved up by half the signed height; the objects are also added at the world
+origin rather than the 3D cursor.
+
+**Confirmed** on four models: a stand's pole runs from its foot to the head it
+carries, a chaise's crossbars span its legs, a wall lamp's back plate meets the
+lamp body, and blocks stand on the scene's floor plane instead of half below
+it.
+
 ## Editable Mesh
 
 An Editable Mesh payload contains a `0x08FE` mesh container.
@@ -1138,6 +1152,7 @@ faces.
   Physique above modifiers that change the vertex count, and Biped animation.
 - Edit Normals above modifiers that change the topology.
 - Tube and Capsule slices, and MAX's own Text glyph layout.
+- Sphere Hemisphere and Base To Pivot; spheres import whole and centered.
 - Smoothing groups outside the confirmed Editable Mesh `0x0912` and Editable
   Poly `0x011A` variants.
 - N-gon boundary and hidden-edge semantics in every Editable Poly version.
