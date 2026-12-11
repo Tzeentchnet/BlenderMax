@@ -57,6 +57,7 @@ from . import max_modifiers
 from . import max_normals
 from . import max_rig
 from . import max_scene_objects
+from . import max_splines
 from . import max_texmaps
 from . import max_xref
 from .max_scene_objects import (
@@ -2809,6 +2810,79 @@ def create_shape_object(context, node, source, uid):
     return [obj]
 
 
+def spline_generator(stack, base):
+    """Stack index of a Lathe, Extrude or Bevel applied directly to a shape, or None."""
+    uid = get_guid(base) if base is not None else None
+    if uid not in SHAPE_TYPES or uid == max_scene_objects.TEXT or get_super_id(base) != 0x40:
+        return None
+    for index in range(len(stack) - 1, -1, -1):
+        if stack[index] is not None:
+            return index if get_guid(stack[index]) in max_splines.GENERATORS else None
+    return None
+
+
+def spline_generator_mesh(base, modifier, mod_app):
+    """(vertices, faces, material IDs, smoothing groups) of a generated mesh.
+
+    Raises ValueError when the shape or the modifier cannot be read.
+    """
+    uid = get_guid(modifier)
+    refs = get_references(modifier)
+    curves = max_scene_objects.compact_splines(base)
+    if not curves:
+        curves = max_scene_objects.parametric_splines(base, get_guid(base))
+    if not curves:
+        raise ValueError("no supported saved spline geometry")
+    steps, optimize = max_splines.interpolation(base)
+    polylines = max_splines.sample_splines(curves, steps, optimize)
+    if uid == max_splines.LATHE:
+        # Reference 0 is the axis sub-object, 1 the parameters.
+        values = get_modifier_values(refs[1:])
+        settings = max_splines.lathe_settings(values) if values is not None else None
+        if settings is None:
+            raise ValueError("unsupported parameters")
+        if mod_app is None or mod_app.get_first(0x2510) is None or not refs or refs[0] is None:
+            raise ValueError("no saved axis")
+        axis = np.array(create_matrix(refs[0]), dtype=np.float64)
+        to_axis = np.linalg.inv(axis) @ get_context_matrix(mod_app)
+        result = max_splines.lathe_mesh(polylines, settings, to_axis)
+        name = "Lathe"
+    else:
+        values = get_modifier_values(refs)
+        decode = max_splines.extrude_settings if uid == max_splines.EXTRUDE else max_splines.bevel_settings
+        settings = decode(values) if values is not None else None
+        if settings is None:
+            raise ValueError("unsupported parameters")
+        result = max_splines.sweep_mesh(polylines, settings)
+        name = "Extrude" if uid == max_splines.EXTRUDE else "Bevel"
+        if settings['curved']:
+            note("Modifier", "Bevel curved sides imported as straight levels")
+    if settings['output'] != 1:
+        note("Modifier", "%s %s output imported as a mesh"
+             % (name, "patch" if settings['output'] == 0 else "NURBS"))
+    if settings['mapping']:
+        note("Modifier", "%s mapping coordinates not generated" % name)
+    if settings['shape_ids']:
+        note("Modifier", "%s shape material IDs not read; generated IDs used" % name)
+    return result
+
+
+def create_spline_mesh(context, settings, node, base, modifier, mod_app, mat):
+    """A mesh object for a shape below a Lathe, Extrude or Bevel; [] if refused."""
+    try:
+        vertices, faces, materials, smoothing = spline_generator_mesh(base, modifier, mod_app)
+    except (ValueError, TypeError, IndexError, np.linalg.LinAlgError) as exc:
+        note("Modifier", "%s not applied: %s" % (get_cls_name(modifier).strip("'"), exc))
+        return []
+    mesh = Mesh3d()
+    mesh.verts = vertices.astype(np.float32).ravel()
+    mesh.faces = faces
+    mesh.mats = materials
+    mesh.smoothing = smoothing
+    object_list.clear()
+    return create_shape(context, settings, node, mesh, mat)
+
+
 def _chunk_int(chunk):
     data = chunk.data if chunk is not None else None
     if isinstance(data, bytes) and len(data) == 4:
@@ -3427,8 +3501,12 @@ def rebuild_edit_poly_mesh(obj, state):
     replace_mesh(obj, new)
 
 
-def evaluate_stack(obj, stack, mod_apps, uv_enabled, node_name=None):
+def evaluate_stack(obj, stack, mod_apps, uv_enabled, node_name=None, generated=None):
     """Evaluate supported modifiers bottom-up; return the stack indices used.
+
+    ``generated`` is the index of a Lathe, Extrude or Bevel that already
+    built obj's mesh from a shape: evaluation continues above it, with the
+    stack's shape but neither MAX's vertex nor face order.
 
     Modifiers are reproduced only while the mesh still equals the stack's
     state at that point; after any modifier that is not evaluated,
@@ -3445,7 +3523,13 @@ def evaluate_stack(obj, stack, mod_apps, uv_enabled, node_name=None):
     live = False
     reordered = False  # vertex or face order no longer MAX's, whatever follows
     edited = False  # an Edit Mesh below may limit later modifiers to a selection
-    for index in range(len(stack) - 1, -1, -1):
+    first = len(stack) - 1
+    if generated is not None:
+        used.add(generated)
+        first = generated - 1
+        ordered = faces_ordered = False
+        reordered = True
+    for index in range(first, -1, -1):
         modifier = stack[index]
         uid = get_guid(modifier) if modifier is not None else None
         mod_app = mod_apps[index] if len(mod_apps) == len(stack) else None
@@ -3647,12 +3731,21 @@ def create_shell(context, settings, node, shell, mat, mtx):
         stack = refs[:-1]
         mod_apps = [child for child in shell.children if child.types == 0x2500]
         msh = refs[-1]
-        created, uid = create_mesh(context, settings, node, msh, mat, mtx)
+        # A Lathe, Extrude or Bevel on a shape makes the mesh the rest of
+        # the stack works on.
+        generator = spline_generator(stack, msh)
+        if generator is not None:
+            mod_app = mod_apps[generator] if len(mod_apps) == len(stack) else None
+            created = create_spline_mesh(context, settings, node, msh, stack[generator], mod_app, mat)
+            if not created:
+                generator = None
+        if generator is None:
+            created, uid = create_mesh(context, settings, node, msh, mat, mtx)
         # Modifiers are stored top of the stack first; evaluate_stack walks
         # them bottom-up and reports which ones it could reproduce.
         applied = None
         for obj in created:
-            used = evaluate_stack(obj, stack, mod_apps, 'UV' in settings[1], get_node_name(node))
+            used = evaluate_stack(obj, stack, mod_apps, 'UV' in settings[1], get_node_name(node), generator)
             applied = used if applied is None else applied & used
         applied = applied or set()
         modifiers = [

@@ -271,6 +271,15 @@ and `0x290D` (closed flag). 3ds Max 3 splits the same knots across `0x2908`
 point, in vector, out vector). Both layouts are **confirmed** on corpus
 scenes and become Blender Bezier curves.
 
+The BezierShape container that holds the splines also saves their
+interpolation: `0x1050` is the number of steps per segment (0-100, or
+`0xFFFFFFFF` when Adaptive is on) and `0x1060` the Optimize flag, which
+gives straight segments no steps. A spline's line-type knots draw the
+segment that starts at them straight, whatever their handles say. This is
+**observed** on production scenes (Optimize on, 6 or 10 steps, one Adaptive
+SplineShape in a dryer-stand scene) and used when a shape becomes a mesh (see
+[Lathe, Extrude and Bevel](#lathe-extrude-and-bevel)).
+
 Text objects do not save a laid-out shape. They store the string in `0x1010`
 (`uint16` byte count, then ANSI text), the font name in `0x1000` (`uint32`
 count, then text), the size as parameter 0 of the first parameter block, and
@@ -749,6 +758,43 @@ bake scenes and is read as NURMS. Defaults match the strength, relax,
 smoothness and soft-selection falloff readings. Render iterations are not
 located, so render levels follow the viewport.
 
+### Lathe, Extrude and Bevel
+
+These modifiers turn a shape into a mesh. Their settings are a legacy
+IParamBlock; Lathe's is reference 1, after its axis sub-object (a PRS
+controller acting in ModApp `0x2510` space, like a gizmo). The indices below
+are **observed** on 23 Lathe, 6 Extrude and 14 Bevel modifiers in
+production scenes (glassware, furniture, a dryer stand): flags that every
+scene leaves at the same value are matched to the UI default, the rest by
+their effect on the imported mesh.
+
+| Modifier | Class ID | Parameters (index: meaning) |
+|---|---|---|
+| Lathe | `0x00B0` | 0: degrees, 1: segments, 2: cap start, 3: cap end, 4: cap type, 5: weld core, 6: output (patch, mesh, NURBS), 7: generate mapping, 8: flip normals, 9: generate material IDs, 10: use shape IDs, 11: smooth |
+| Extrude | `0x00A0` | 0: amount, 1: segments, 2: cap start, 3: cap end, 4: cap type, 5: output, 6: generate mapping, 7: generate material IDs, 8: use shape IDs, 9: smooth |
+| Bevel | `0x7F9E00001017` | 0: cap start, 1: cap end, 2: cap type, 3: curved sides, 4: segments, 5: smooth across levels, 6: generate mapping, 7: keep lines from crossing, 8: separation, 9: start outline, 10/11: level 1 height/outline, 12: level 2 on, 13/14: level 2 height/outline, 15: level 3 on, 16/17: level 3 height/outline |
+
+Lathe revolves each spline about the Z axis of its axis matrix `A`: a point
+`p` goes to `inverse(A) * C * p` for the context matrix `C`, is rotated, and
+returns through `inverse(C) * A`. Patch output comes with few segments (4
+to 16 on glassware); it is tessellated like a patch at its default 5
+steps, six columns per segment. MAX winds a profile that lies on the axis
+space's -X side the other way round from the same profile on +X. Of eleven
+glass profiles that close on the axis, nine face outward under that
+rule combined with Flip Normals (five of them lie on -X and need the rule),
+and two face inward under every rule tried.
+Generated material IDs are 1 and 2 for the caps and 3 for the sides.
+
+Extrude and Bevel sweep the splines along their local Z. Bevel outlines
+are relative to the level below and grow the filled region of the shape, so
+a spline inside an odd number of others (a hole) shrinks. Smoothing groups
+follow the spline: the sides between two corners (knots where the tangent
+breaks) share a group, and Bevel levels get separate groups unless they are
+smoothed across. Caps are n-gons, or triangles where splines nest. With
+Generate Material IDs on, caps get IDs 1 and 2 and sides 3, as on Lathe;
+Bevel has no such switch
+and always gets them (**Unknown** whether MAX does the same).
+
 ### Edit Normals local data
 
 The Edit Normals modifier has one parameter-block reference. Its per-node
@@ -1149,6 +1195,10 @@ faces.
   Unwrap without being evaluated.
 - Mirror; Edit Poly modeling operations other than vertex moves, deletions,
   material IDs and smoothing groups; XForm with a moved center.
+- Lathe, Extrude and Bevel mapping coordinates, shape material IDs, Bevel's
+  curved sides and keep-lines-from-crossing, and MAX's exact patch
+  tessellation; other shape modifiers (Edit Spline, Cap Holes, Sweep, mesh
+  modifiers that convert a shape).
 - Skin, Physique or Morpher on an XRef source object.
 - Exact renderer-material parity.
 - Procedural textures other than Checker, Bitmap U/V angles and

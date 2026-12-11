@@ -19,13 +19,14 @@ from unittest.mock import patch
 
 import bpy
 import numpy as np
+from mathutils import Vector
 
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 if str(REPOSITORY_ROOT) not in sys.path:
     sys.path.insert(0, str(REPOSITORY_ROOT))
 
-from source import import_max, max_editpoly as ep, max_modifiers  # noqa: E402
+from source import import_max, max_editpoly as ep, max_modifiers, max_splines  # noqa: E402
 from source.import_max import Mesh3d, create_shape, evaluate_stack  # noqa: E402
 
 sys.path.insert(0, str(REPOSITORY_ROOT / "tests"))
@@ -375,6 +376,384 @@ class StackTests(unittest.TestCase):
 
         self.assertEqual(self._evaluate(obj, [normal]), {0})
         self.assertTrue(all(polygon.normal.z < -0.99 for polygon in obj.data.polygons))
+
+
+# Lathe, Extrude and Bevel on spline shapes -----------------------------------
+
+def knot(point, in_vec=None, out_vec=None, knot_type=1, line_type=0):
+    """A 52-byte BezierShape knot record (0x290A); handles default to the point."""
+    in_vec = point if in_vec is None else in_vec
+    out_vec = point if out_vec is None else out_vec
+    return struct.pack("<2If9fI", knot_type, line_type, 0.0, *point, *in_vec, *out_vec, 0)
+
+
+def spline_chunk(records, closed):
+    return Node(0x1010, [Node(0x2900, data=i32(len(records))), Node(0x2904, data=i32(0)),
+                         Node(0x290A, data=b"".join(records)), Node(0x290D, data=i32(int(closed)))])
+
+
+def shape_object(splines, steps=(6,), optimize=1, guid=0x0A):
+    """A SplineShape whose BezierShape holds ``splines`` and its interpolation."""
+    bezier = Node(0x1010, [*splines, Node(0x1050, data=steps), Node(0x1060, data=i32(optimize))])
+    return Node(guid, [Node(0x2000, data=i32(1)), bezier], super_id=0x40)
+
+
+def corner_polygon(points):
+    return [knot(point) for point in points]
+
+
+SQUARE = [(0.0, 0.0, 0.0), (2.0, 0.0, 0.0), (2.0, 2.0, 0.0), (0.0, 2.0, 0.0)]
+# Profile from the axis (x = 0) out and up: a cup without a rim, drawn in XZ
+# for an axis along Z and in XY for an axis along Y.
+CUP = [(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (1.0, 0.0, 2.0)]
+CUP_XY = [(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (1.0, 2.0, 0.0)]
+
+
+def build_mesh(result):
+    vertices, faces = result[:2]
+    mesh = bpy.data.meshes.new("generated")
+    mesh.from_pydata(vertices.tolist(), [], [list(face) for face in faces])
+    mesh.update()
+    return mesh
+
+
+def boundary_edges(mesh):
+    counts = {}
+    for polygon in mesh.polygons:
+        for key in polygon.edge_keys:
+            counts[key] = counts.get(key, 0) + 1
+    return sum(1 for count in counts.values() if count == 1)
+
+
+def signed_volume(mesh):
+    """Positive for a closed mesh whose faces point outward."""
+    total = 0.0
+    for polygon in mesh.polygons:
+        corners = [mesh.vertices[index].co for index in polygon.vertices]
+        for index in range(1, len(corners) - 1):
+            total += corners[0].dot(corners[index].cross(corners[index + 1])) / 6.0
+    return total
+
+
+def lathe_values(**overrides):
+    names = {'degrees': 0, 'segments': 1, 'cap_start': 2, 'cap_end': 3, 'weld': 5, 'output': 6,
+             'flip': 8, 'material_ids': 9, 'smooth': 11}
+    values = {0: 360.0, 1: 8, 2: 1, 3: 1, 4: 0, 5: 1, 6: 1, 7: 0, 8: 0, 9: 1, 10: 0, 11: 1}
+    for name, value in overrides.items():
+        values[names[name]] = value
+    return values
+
+
+# Lathe axis along object Y with its gizmo rotated -90 degrees about X, the
+# default for a Lathe added in the Front viewport, and the ModContext identity.
+AXIS_Y = np.array([[1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, -1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]])
+TO_AXIS_Z = np.eye(4)
+
+
+class SplineSamplingTests(unittest.TestCase):
+    def test_interpolation_reads_steps_optimize_and_adaptive(self):
+        line = spline_chunk(corner_polygon(SQUARE[:2]), False)
+        self.assertEqual(max_splines.interpolation(shape_object([line], (4,), 0)), (4, False))
+        self.assertEqual(max_splines.interpolation(shape_object([line], (0xFFFFFFFF,))), (None, True))
+        self.assertEqual(max_splines.interpolation(shape_object([line], i32(3))), (3, True))
+        with self.assertRaises(ValueError):
+            max_splines.interpolation(shape_object([line], (101,)))
+        # Shapes rebuilt from parameters have no BezierShape.
+        self.assertEqual(max_splines.interpolation(Node(0x1065, super_id=0x40)), (6, True))
+
+    def test_straight_segments_get_no_steps_when_optimized(self):
+        knots, closed = import_max.max_scene_objects.compact_splines(
+            shape_object([spline_chunk(corner_polygon(SQUARE), True)]))[0]
+        points, sharp = max_splines.sample_spline(knots, closed, 6, True)
+        self.assertEqual(len(points), 4)
+        self.assertTrue(sharp.all())
+        points, sharp = max_splines.sample_spline(knots, closed, 2, False)
+        self.assertEqual(len(points), 12)
+        self.assertEqual(int(sharp.sum()), 4)
+
+    def test_line_type_ignores_handles(self):
+        records = [knot((0, 0, 0), out_vec=(0, 5, 0), line_type=1), knot((3, 0, 0), in_vec=(3, 5, 0))]
+        knots, closed = import_max.max_scene_objects.compact_splines(
+            shape_object([spline_chunk(records, False)]))[0]
+        points, _ = max_splines.sample_spline(knots, closed, 2, False)
+        np.testing.assert_allclose(points[:, 0], [0, 1, 2, 3], atol=1e-6)
+        np.testing.assert_allclose(points[:, 1], 0, atol=1e-6)
+
+    def test_bezier_steps_open_and_closed(self):
+        k = 0.5522847498307936
+        circle = [knot((1, 0, 0), (1, -k, 0), (1, k, 0), knot_type=2), knot((0, 1, 0), (k, 1, 0), (-k, 1, 0), 2),
+                  knot((-1, 0, 0), (-1, k, 0), (-1, -k, 0), 2), knot((0, -1, 0), (-k, -1, 0), (k, -1, 0), 2)]
+        knots, _ = import_max.max_scene_objects.compact_splines(shape_object([spline_chunk(circle, True)]))[0]
+        points, sharp = max_splines.sample_spline(knots, True, 6, True)
+        self.assertEqual(len(points), 4 * 7)
+        self.assertFalse(sharp.any())
+        np.testing.assert_allclose(np.linalg.norm(points[:, :2], axis=1), 1.0, atol=1e-3)
+        points, _ = max_splines.sample_spline(knots, False, 6, True)
+        self.assertEqual(len(points), 3 * 7 + 1)
+
+    def test_adaptive_steps_follow_curvature(self):
+        k = 0.5522847498307936
+        records = [knot((1, 0, 0), out_vec=(1, k, 0), knot_type=3), knot((0, 1, 0), in_vec=(k, 1, 0), knot_type=3),
+                   knot((0, 3, 0))]
+        knots, _ = import_max.max_scene_objects.compact_splines(shape_object([spline_chunk(records, False)]))[0]
+        points, sharp = max_splines.sample_spline(knots, False, None, True)
+        # A quarter arc turns 90 degrees in 7.5 degree steps; the line gets none.
+        self.assertEqual(len(points), 12 + 1 + 1)
+        self.assertEqual(sharp.tolist().index(True), 12)
+
+    def test_repeated_knots_collapse(self):
+        knots, closed = import_max.max_scene_objects.compact_splines(
+            shape_object([spline_chunk(corner_polygon(SQUARE + [SQUARE[0]]), True)]))[0]
+        points, _ = max_splines.sample_spline(knots, closed, 0, True)
+        self.assertEqual(len(points), 4)
+
+    def test_smoothing_runs_break_at_corners(self):
+        sharp = np.array([True, False, True, False, False, True])
+        self.assertEqual(max_splines._smoothing_runs(sharp, True).tolist(), [1, 1, 2, 2, 2, 4])
+        self.assertEqual(max_splines._smoothing_runs(sharp, False).tolist(), [1, 1, 2, 2, 2])
+        self.assertEqual(max_splines._smoothing_runs(np.zeros(4, bool), True).tolist(), [1, 1, 1, 1])
+
+
+class LatheTests(unittest.TestCase):
+    def tearDown(self):
+        for mesh in list(bpy.data.meshes):
+            bpy.data.meshes.remove(mesh)
+
+    def _polylines(self, points, closed=False, steps=0):
+        knots, _ = import_max.max_scene_objects.compact_splines(
+            shape_object([spline_chunk(corner_polygon(points), closed)]))[0]
+        return max_splines.sample_splines([(knots, closed)], steps, True)
+
+    def test_settings_follow_the_paramblock(self):
+        settings = max_splines.lathe_settings(lathe_values(segments=12, flip=1, output=0))
+        self.assertEqual((settings['degrees'], settings['segments'], settings['output']), (360.0, 12, 0))
+        self.assertTrue(settings['flip'] and settings['weld'] and settings['smooth'])
+        self.assertIsNone(max_splines.lathe_settings(lathe_values(segments=2)))
+        self.assertIsNone(max_splines.lathe_settings(lathe_values(degrees=0.0)))
+        self.assertIsNone(max_splines.lathe_settings(lathe_values(output=3)))
+
+    def test_full_revolution_welds_the_core(self):
+        settings = max_splines.lathe_settings(lathe_values())
+        vertices, faces, materials, smoothing = max_splines.lathe_mesh(
+            self._polylines(CUP_XY), settings, np.linalg.inv(AXIS_Y))
+        # One welded core vertex plus two rings of eight.
+        self.assertEqual(len(vertices), 1 + 2 * 8)
+        self.assertEqual(sorted(map(len, faces)), [3] * 8 + [4] * 8)
+        self.assertEqual(set(materials), {max_splines.SIDE_ID})
+        # The axis runs along object Y: the cup's rim stays at y = 2.
+        np.testing.assert_allclose(sorted(set(np.round(vertices[:, 1], 6))), [0.0, 2.0])
+        np.testing.assert_allclose(np.hypot(vertices[1:, 0], vertices[1:, 2]), 1.0, atol=1e-6)
+        mesh = build_mesh((vertices, faces, materials, smoothing))
+        # Outward: the base faces -Y, the wall away from the axis.
+        for polygon in mesh.polygons:
+            if abs(polygon.normal.y) > 0.9:
+                self.assertLess(polygon.normal.y, 0.0)
+            else:
+                radial = Vector((polygon.center.x, 0.0, polygon.center.z))
+                self.assertGreater(polygon.normal.dot(radial), 0.0)
+
+    def test_without_weld_every_point_gets_a_ring(self):
+        settings = max_splines.lathe_settings(lathe_values(weld=0))
+        vertices, faces, _, _ = max_splines.lathe_mesh(self._polylines(CUP), settings, TO_AXIS_Z)
+        self.assertEqual(len(vertices), 3 * 8)
+        self.assertEqual(len(faces), 2 * 8)
+
+    def test_partial_revolution_caps_closed_profiles(self):
+        settings = max_splines.lathe_settings(lathe_values(degrees=180.0, segments=4))
+        square = [(1.0, 0.0, 0.0), (2.0, 0.0, 0.0), (2.0, 0.0, 1.0), (1.0, 0.0, 1.0)]
+        result = max_splines.lathe_mesh(self._polylines(square, closed=True), settings, TO_AXIS_Z)
+        vertices, faces, materials, smoothing = result
+        self.assertEqual(len(vertices), 4 * 5)
+        self.assertEqual(len(faces), 4 * 4 + 2)
+        self.assertEqual(materials.count(max_splines.CAP_START_ID), 1)
+        self.assertEqual(materials.count(max_splines.CAP_END_ID), 1)
+        mesh = build_mesh(result)
+        self.assertEqual(boundary_edges(mesh), 0)
+        self.assertGreater(signed_volume(mesh), 0.0)
+        # The square's four corners give four smoothing runs, 1 and 2 alternating.
+        self.assertEqual(sorted(set(smoothing)), [0, 1, 2])
+
+    def test_flip_and_negative_side_reverse_winding(self):
+        square = [(1.0, 0.0, 0.0), (2.0, 0.0, 0.0), (2.0, 0.0, 1.0), (1.0, 0.0, 1.0)]
+        mirrored = [(-x, y, z) for x, y, z in square]
+        volumes = []
+        for points, flip in ((square, 0), (square, 1), (mirrored, 0), (mirrored, 1)):
+            settings = max_splines.lathe_settings(lathe_values(flip=flip))
+            volumes.append(signed_volume(build_mesh(max_splines.lathe_mesh(
+                self._polylines(points, closed=True), settings, TO_AXIS_Z))))
+        self.assertGreater(volumes[0], 0.0)
+        self.assertLess(volumes[1], 0.0)
+        # 3ds Max winds a profile left of the axis inside out unless flipped.
+        self.assertLess(volumes[2], 0.0)
+        self.assertGreater(volumes[3], 0.0)
+
+    def test_patch_output_is_tessellated_around(self):
+        settings = max_splines.lathe_settings(lathe_values(output=0, segments=4))
+        vertices = max_splines.lathe_mesh(self._polylines(CUP), settings, TO_AXIS_Z)[0]
+        self.assertEqual(len(vertices), 1 + 2 * 4 * max_splines.PATCH_DIVISIONS)
+
+
+class SweepTests(unittest.TestCase):
+    def tearDown(self):
+        for mesh in list(bpy.data.meshes):
+            bpy.data.meshes.remove(mesh)
+
+    def _polylines(self, *polygons, closed=True):
+        curves = []
+        for points in polygons:
+            curves += import_max.max_scene_objects.compact_splines(
+                shape_object([spline_chunk(corner_polygon(points), closed)]))
+        return max_splines.sample_splines(curves, 6, True)
+
+    def test_extrude_settings(self):
+        settings = max_splines.extrude_settings({0: 3.0, 1: 3, 2: 1, 3: 0, 4: 0, 5: 1, 6: 0, 7: 1, 8: 0, 9: 1})
+        self.assertEqual([height for height, _ in settings['levels']], [0.0, 1.0, 2.0, 3.0])
+        self.assertTrue(settings['cap_start'])
+        self.assertFalse(settings['cap_end'])
+        self.assertIsNone(max_splines.extrude_settings({0: 0.0}))
+        self.assertIsNone(max_splines.extrude_settings({0: 1.0, 5: 4}))
+
+    def test_extruded_square_is_a_closed_outward_box(self):
+        for amount in (2.0, -2.0):
+            for points in (SQUARE, SQUARE[::-1]):
+                settings = max_splines.extrude_settings({0: amount})
+                result = max_splines.sweep_mesh(self._polylines(points), settings)
+                vertices, faces, materials, smoothing = result
+                self.assertEqual(len(vertices), 8)
+                self.assertEqual(len(faces), 6)
+                self.assertEqual(sorted(materials), [0, 1, 2, 2, 2, 2])
+                # Corners split the sides into alternating smoothing groups.
+                self.assertEqual(sorted(smoothing), [0, 0, 1, 1, 2, 2])
+                mesh = build_mesh(result)
+                self.assertEqual(boundary_edges(mesh), 0)
+                self.assertAlmostEqual(signed_volume(mesh), 8.0, places=5)
+                top = next(p for p, m in zip(mesh.polygons, materials) if m == max_splines.CAP_END_ID)
+                self.assertAlmostEqual(top.center.z, amount)
+                self.assertAlmostEqual(top.normal.z, math.copysign(1.0, amount))
+
+    def test_extrude_without_caps_or_smoothing(self):
+        settings = max_splines.extrude_settings({0: 1.0, 1: 2, 2: 0, 3: 0, 9: 0})
+        vertices, faces, _, smoothing = max_splines.sweep_mesh(self._polylines(SQUARE), settings)
+        self.assertEqual(len(vertices), 12)
+        self.assertEqual(len(faces), 8)
+        self.assertEqual(set(smoothing), {0})
+
+    def test_open_spline_extrudes_to_a_ribbon(self):
+        settings = max_splines.extrude_settings({0: 1.0})
+        vertices, faces, _, _ = max_splines.sweep_mesh(self._polylines(SQUARE[:3], closed=False), settings)
+        self.assertEqual((len(vertices), len(faces)), (6, 2))
+
+    def test_hole_caps_and_faces_inward(self):
+        outer = [(-2, -2, 0), (2, -2, 0), (2, 2, 0), (-2, 2, 0)]
+        inner = [(-1, -1, 0), (1, -1, 0), (1, 1, 0), (-1, 1, 0)]
+        settings = max_splines.extrude_settings({0: 1.0})
+        result = max_splines.sweep_mesh(self._polylines(outer, inner), settings)
+        mesh = build_mesh(result)
+        self.assertEqual(boundary_edges(mesh), 0)
+        self.assertAlmostEqual(signed_volume(mesh), 16.0 - 4.0, places=5)
+        caps = [p for p, m in zip(mesh.polygons, result[2]) if m != max_splines.SIDE_ID]
+        self.assertTrue(all(len(p.vertices) == 3 for p in caps))
+        self.assertAlmostEqual(sum(p.area for p in caps), 2 * 12.0, places=5)
+
+    def test_bevel_levels_and_outlines(self):
+        values = {0: 1, 1: 1, 2: 0, 3: 0, 4: 1, 5: 0, 6: 0, 7: 0, 8: 1.0,
+                  9: -0.1, 10: 0.1, 11: 0.1, 12: 1, 13: 1.0, 14: 0.0, 15: 1, 16: 0.1, 17: -0.1}
+        settings = max_splines.bevel_settings(values)
+        np.testing.assert_allclose(settings['levels'], [(0.0, -0.1), (0.1, 0.0), (1.1, 0.0), (1.2, -0.1)])
+        outer = [(-2, -2, 0), (2, -2, 0), (2, 2, 0), (-2, 2, 0)]
+        inner = [(-1, -1, 0), (1, -1, 0), (1, 1, 0), (-1, 1, 0)]
+        result = max_splines.sweep_mesh(self._polylines(outer, inner), settings)
+        vertices = result[0]
+        # Outlines grow the filled region: the outer square shrinks to 3.8
+        # at the base, the hole grows to 2.2.
+        base = vertices[np.isclose(vertices[:, 2], 0.0)]
+        self.assertAlmostEqual(base[:, 0].max(), 1.9)
+        self.assertAlmostEqual(np.abs(base[:, 0]).min(), 1.1)
+        middle = vertices[np.isclose(vertices[:, 2], 0.1)]
+        self.assertAlmostEqual(middle[:, 0].max(), 2.0)
+        mesh = build_mesh(result)
+        self.assertEqual(boundary_edges(mesh), 0)
+        self.assertGreater(signed_volume(mesh), 0.0)
+        # Without Smooth Across Levels each level gets its own groups.
+        side_groups = {g for g, m in zip(result[3], result[2]) if m == max_splines.SIDE_ID}
+        self.assertEqual(side_groups, {1, 2, 8, 16})
+        self.assertIsNone(max_splines.bevel_settings({**values, 10: 0.0, 13: 0.0, 16: 0.0}))
+
+
+class SplineStackTests(unittest.TestCase):
+    def setUp(self):
+        import_max.face_sources.clear()
+        import_max.material_slot_maps.clear()
+        import_max.live_modifiers.clear()
+        import_max.edit_mesh_outputs.clear()
+        import_max.object_list.clear()
+
+    def tearDown(self):
+        self.setUp()
+        for obj in list(bpy.data.objects):
+            bpy.data.objects.remove(obj)
+        for mesh in list(bpy.data.meshes):
+            bpy.data.meshes.remove(mesh)
+
+    def _shell(self, modifiers, base, context_matrix=None):
+        rows = (context_matrix if context_matrix is not None else np.eye(4))[:3, :].T.ravel()
+        mod_apps = [Node(0x2500, [Node(0x2510, data=tuple(float(v) for v in rows))]) for _ in modifiers]
+        shell = Node(0x2032, mod_apps, refs=[*modifiers, base])
+        node = Node(0x01, [Node(0x0962, data="Glass")])
+        settings = ("scene.max", {"UV", "MATERIAL", "SHAPE"}, False, None)
+        with ExitStack() as patches:
+            stub_chunks(patches)
+            patches.enter_context(patch.object(import_max, "adjust_material", return_value=None))
+            return import_max.create_shell(bpy.context, settings, node, shell, None, None)
+
+    def test_lathe_turns_a_line_into_a_mesh(self):
+        lathe = Node(0xB0, guid=max_splines.LATHE,
+                     refs=[Node(0x2005, matrix=AXIS_Y), legacy_block(lathe_values(segments=8))])
+        created = self._shell([lathe], shape_object([spline_chunk(corner_polygon(CUP_XY), False)], guid=0x1040))
+        self.assertEqual(len(created), 1)
+        obj = created[0]
+        self.assertEqual(obj.type, 'MESH')
+        self.assertEqual(obj.name, "Glass")
+        self.assertEqual((len(obj.data.vertices), len(obj.data.polygons)), (17, 16))
+        self.assertEqual(import_max.face_sources[obj.data.as_pointer()][0], 16)
+
+    def test_lathe_axis_is_read_in_modifier_context(self):
+        # The ModContext moves the shape +3 in X before the axis sees it, so
+        # the axis runs through object x = -3 and the profile sits 3 to 4 from it.
+        lathe = Node(0xB0, guid=max_splines.LATHE,
+                     refs=[Node(0x2005, matrix=AXIS_Y), legacy_block(lathe_values(segments=8))])
+        obj = self._shell([lathe], shape_object([spline_chunk(corner_polygon(CUP_XY), False)]),
+                          translation(3, 0, 0))[0]
+        xs = [vertex.co.x for vertex in obj.data.vertices]
+        self.assertEqual(len(xs), 3 * 8)
+        self.assertAlmostEqual(min(xs), -7.0, places=5)
+        self.assertAlmostEqual(max(xs), 1.0, places=5)
+
+    def test_modifiers_above_an_extrude_are_evaluated(self):
+        extrude = Node(0xA0, guid=max_splines.EXTRUDE, refs=[legacy_block({0: 2.0})])
+        xform = Node(0x22, guid=max_modifiers.XFORM, refs=[Node(0x18, matrix=translation(0, 0, 4))])
+        with patch.object(import_max, "note") as note:
+            obj = self._shell([xform, extrude], shape_object([spline_chunk(corner_polygon(SQUARE), True)]))[0]
+        note.assert_not_called()
+        zs = sorted({round(vertex.co.z, 5) for vertex in obj.data.vertices})
+        self.assertEqual(zs, [4.0, 6.0])
+
+    def test_edit_mesh_above_a_generated_mesh_is_not_applied(self):
+        extrude = Node(0xA0, guid=max_splines.EXTRUDE, refs=[legacy_block({0: 2.0})])
+        edit_mesh = Node(0x50, guid=import_max.EDIT_MESH_MODIFIER)
+        with ExitStack() as patches:
+            stub_chunks(patches)
+            stack = [edit_mesh, extrude]
+            obj = self._shell(stack, shape_object([spline_chunk(corner_polygon(SQUARE), True)]))[0]
+            used = evaluate_stack(obj, stack, [Node(0x2500), Node(0x2500)], True, "Glass", 1)
+        self.assertEqual(used, {1})
+
+    def test_unreadable_lathe_keeps_the_shape(self):
+        lathe = Node(0xB0, guid=max_splines.LATHE, refs=[Node(0x2005, matrix=AXIS_Y), legacy_block({1: 1})])
+        with patch.object(import_max, "note") as note:
+            created = self._shell([lathe], shape_object([spline_chunk(corner_polygon(CUP), False)]))
+        self.assertEqual([obj.type for obj in created], ['CURVE'])
+        self.assertIn("not applied: unsupported parameters", " ".join(str(call) for call in note.call_args_list))
 
 
 if __name__ == "__main__":
