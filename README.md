@@ -22,6 +22,9 @@ texture discovery, and researcher-facing format documentation.
   keep the string, size, and font name.
 - Layers as Blender collections, shared instance meshes for MAX instances,
   and the `max_group_head` flag on group-head dummies.
+- Hidden nodes and members of hidden groups imported hidden in the viewport
+  and the render (Alt+H shows them); hidden lights keep lighting the scene,
+  as in MAX.
 - XRef objects built from their source scene, found through the stored path
   or the Max 2010+ asset table like a texture, with one shared mesh per
   source object; XRef materials as the material of the source object they
