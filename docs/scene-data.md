@@ -795,6 +795,26 @@ Generate Material IDs on, caps get IDs 1 and 2 and sides 3, as on Lathe;
 Bevel has no such switch
 and always gets them (**Unknown** whether MAX does the same).
 
+#### Edit Spline below the generator
+
+Edit Spline (class `0x60`, super class `0x810`) saves its whole output shape
+in its local data: ModApp `0x2512` holds a `0x1000` container with a flag
+word (`0x1020`), a list of sub-object records (`0x1030`), and in `0x1040` a
+BezierShape laid out like an Editable Spline's (one `0x1010` container per
+spline with `0x2900` knot count, `0x290A` knot records and `0x290D` closed
+flag, then `0x1050` steps and `0x1060` optimize). This is **observed** on 42
+Edit Splines in a wine-rack scene, each turning a Rectangle base into a
+22-knot bottle profile under a Lathe.
+
+When only Edit Splines sit between a shape and a Lathe, Extrude or Bevel,
+BlenderMax builds the mesh from the shape saved by the Edit Spline directly
+below the generator, with that shape's own interpolation; it stands for
+every edit beneath it, so the Edit Splines count as applied. An Edit Spline
+without a saved shape keeps the curve and reports `Edit Spline saved no
+shape`. The sub-object records are not read, so a saved shape that is stale
+(the base changed after the edit and was not re-evaluated) would be used as
+saved.
+
 ### Edit Normals local data
 
 The Edit Normals modifier has one parameter-block reference. Its per-node
@@ -1197,8 +1217,8 @@ faces.
   material IDs and smoothing groups; XForm with a moved center.
 - Lathe, Extrude and Bevel mapping coordinates, shape material IDs, Bevel's
   curved sides and keep-lines-from-crossing, and MAX's exact patch
-  tessellation; other shape modifiers (Edit Spline, Cap Holes, Sweep, mesh
-  modifiers that convert a shape).
+  tessellation; other shape modifiers (Edit Spline without a Lathe, Extrude
+  or Bevel above it, Cap Holes, Sweep, mesh modifiers that convert a shape).
 - Skin, Physique or Morpher on an XRef source object.
 - Exact renderer-material parity.
 - Procedural textures other than Checker, Bitmap U/V angles and

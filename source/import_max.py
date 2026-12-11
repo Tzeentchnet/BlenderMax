@@ -121,6 +121,8 @@ PHYSIQUE_MODIFIER = 0x0000000000000100
 EDIT_NORMALS_MODIFIER = 0x35CA1CDE4AA52AE3
 UVW_MAP_MODIFIER = 0x00000000000F72B1
 EDIT_MESH_MODIFIER = 0x0000000000000050
+# Edit Spline keeps the edited BezierShape in its local data (ModApp 0x2512).
+EDIT_SPLINE = 0x0000000000000060
 # Edit Mesh mesh-delta chunks this decoder does not understand (vertex and
 # face creation, map-channel edits). Their presence disables evaluation.
 EDIT_MESH_UNSUPPORTED = {0x2770, 0x2771, 0x2772, 0x2775, 0x2776, 0x2781}
@@ -2811,29 +2813,55 @@ def create_shape_object(context, node, source, uid):
 
 
 def spline_generator(stack, base):
-    """Stack index of a Lathe, Extrude or Bevel applied directly to a shape, or None."""
+    """Stack index of a Lathe, Extrude or Bevel on a shape, or None.
+
+    The generator must be the lowest modifier other than Edit Spline, whose
+    saved shape (see ``edited_shape``) then replaces the base shape.
+    """
     uid = get_guid(base) if base is not None else None
     if uid not in SHAPE_TYPES or uid == max_scene_objects.TEXT or get_super_id(base) != 0x40:
         return None
     for index in range(len(stack) - 1, -1, -1):
         if stack[index] is not None:
-            return index if get_guid(stack[index]) in max_splines.GENERATORS else None
+            uid = get_guid(stack[index])
+            if uid == EDIT_SPLINE:
+                continue
+            return index if uid in max_splines.GENERATORS else None
     return None
 
 
-def spline_generator_mesh(base, modifier, mod_app):
+def edited_shape(stack, mod_apps, generator):
+    """The BezierShape an Edit Spline below ``generator`` saved, or None.
+
+    Edit Spline stores its whole output shape in its local data, so the one
+    directly below the generator stands for every edit beneath it. Returns
+    None when no Edit Spline sits below; raises ValueError when one does but
+    its shape was not saved.
+    """
+    below = next((index for index in range(generator + 1, len(stack)) if stack[index] is not None), None)
+    if below is None:
+        return None
+    local = mod_apps[below].get_first(0x2512) if len(mod_apps) == len(stack) else None
+    if local is None or not max_scene_objects.compact_splines(local):
+        raise ValueError("Edit Spline saved no shape")
+    return local
+
+
+def spline_generator_mesh(base, modifier, mod_app, shape=None):
     """(vertices, faces, material IDs, smoothing groups) of a generated mesh.
 
-    Raises ValueError when the shape or the modifier cannot be read.
+    ``shape`` is an Edit Spline's saved shape to use instead of the base
+    shape. Raises ValueError when the shape or the modifier cannot be read.
     """
     uid = get_guid(modifier)
     refs = get_references(modifier)
-    curves = max_scene_objects.compact_splines(base)
-    if not curves:
+    source = base if shape is None else shape
+    curves = max_scene_objects.compact_splines(source)
+    if not curves and shape is None:
         curves = max_scene_objects.parametric_splines(base, get_guid(base))
     if not curves:
         raise ValueError("no supported saved spline geometry")
-    steps, optimize = max_splines.interpolation(base)
+    steps, optimize = max_splines.interpolation(source)
     polylines = max_splines.sample_splines(curves, steps, optimize)
     if uid == max_splines.LATHE:
         # Reference 0 is the axis sub-object, 1 the parameters.
@@ -2867,10 +2895,15 @@ def spline_generator_mesh(base, modifier, mod_app):
     return result
 
 
-def create_spline_mesh(context, settings, node, base, modifier, mod_app, mat):
-    """A mesh object for a shape below a Lathe, Extrude or Bevel; [] if refused."""
+def create_spline_mesh(context, settings, node, base, modifier, mod_app, mat, edits=None):
+    """A mesh object for a shape below a Lathe, Extrude or Bevel; [] if refused.
+
+    ``edits`` is (stack, mod_apps, generator index), to find an Edit Spline's
+    saved shape below the generator.
+    """
     try:
-        vertices, faces, materials, smoothing = spline_generator_mesh(base, modifier, mod_app)
+        shape = edited_shape(*edits) if edits is not None else None
+        vertices, faces, materials, smoothing = spline_generator_mesh(base, modifier, mod_app, shape)
     except (ValueError, TypeError, IndexError, np.linalg.LinAlgError) as exc:
         note("Modifier", "%s not applied: %s" % (get_cls_name(modifier).strip("'"), exc))
         return []
@@ -3736,7 +3769,8 @@ def create_shell(context, settings, node, shell, mat, mtx):
         generator = spline_generator(stack, msh)
         if generator is not None:
             mod_app = mod_apps[generator] if len(mod_apps) == len(stack) else None
-            created = create_spline_mesh(context, settings, node, msh, stack[generator], mod_app, mat)
+            created = create_spline_mesh(context, settings, node, msh, stack[generator], mod_app, mat,
+                                         (stack, mod_apps, generator))
             if not created:
                 generator = None
         if generator is None:
@@ -3748,6 +3782,9 @@ def create_shell(context, settings, node, shell, mat, mtx):
             used = evaluate_stack(obj, stack, mod_apps, 'UV' in settings[1], get_node_name(node), generator)
             applied = used if applied is None else applied & used
         applied = applied or set()
+        if generator is not None:
+            # Edit Splines below the generator are in the shape it was built from.
+            applied |= set(range(generator + 1, len(stack)))
         modifiers = [
             ref for index, ref in enumerate(stack)
             if ref is not None and index not in applied

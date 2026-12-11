@@ -402,6 +402,12 @@ def corner_polygon(points):
     return [knot(point) for point in points]
 
 
+def edit_spline_data(splines, steps=(6,), optimize=1):
+    """Edit Spline local data (ModApp 0x2512) holding the edited BezierShape."""
+    bezier = Node(0x1040, [*splines, Node(0x1050, data=steps), Node(0x1060, data=i32(optimize))])
+    return Node(0x2512, [Node(0x1000, [Node(0x1020, data=i32(4)), bezier])])
+
+
 SQUARE = [(0.0, 0.0, 0.0), (2.0, 0.0, 0.0), (2.0, 2.0, 0.0), (0.0, 2.0, 0.0)]
 # Profile from the axis (x = 0) out and up: a cup without a rim, drawn in XZ
 # for an axis along Z and in XY for an axis along Y.
@@ -695,9 +701,11 @@ class SplineStackTests(unittest.TestCase):
         for mesh in list(bpy.data.meshes):
             bpy.data.meshes.remove(mesh)
 
-    def _shell(self, modifiers, base, context_matrix=None):
+    def _shell(self, modifiers, base, context_matrix=None, local=None):
         rows = (context_matrix if context_matrix is not None else np.eye(4))[:3, :].T.ravel()
-        mod_apps = [Node(0x2500, [Node(0x2510, data=tuple(float(v) for v in rows))]) for _ in modifiers]
+        local = local or {}
+        mod_apps = [Node(0x2500, [Node(0x2510, data=tuple(float(v) for v in rows)), *local.get(index, ())])
+                    for index in range(len(modifiers))]
         shell = Node(0x2032, mod_apps, refs=[*modifiers, base])
         node = Node(0x01, [Node(0x0962, data="Glass")])
         settings = ("scene.max", {"UV", "MATERIAL", "SHAPE"}, False, None)
@@ -747,6 +755,44 @@ class SplineStackTests(unittest.TestCase):
             obj = self._shell(stack, shape_object([spline_chunk(corner_polygon(SQUARE), True)]))[0]
             used = evaluate_stack(obj, stack, [Node(0x2500), Node(0x2500)], True, "Glass", 1)
         self.assertEqual(used, {1})
+
+    def test_lathe_over_edit_spline_uses_its_saved_shape(self):
+        # The base is a closed square; Edit Spline turned it into the cup
+        # profile, which only its local data holds.
+        lathe = Node(0xB0, guid=max_splines.LATHE,
+                     refs=[Node(0x2005, matrix=AXIS_Y), legacy_block(lathe_values(segments=8))])
+        edit_spline = Node(0x60, guid=import_max.EDIT_SPLINE)
+        profile = edit_spline_data([spline_chunk(corner_polygon(CUP_XY), False)])
+        with patch.object(import_max, "note") as note:
+            created = self._shell([lathe, edit_spline],
+                                  shape_object([spline_chunk(corner_polygon(SQUARE), True)], guid=0x1040),
+                                  local={1: [profile]})
+        note.assert_not_called()
+        self.assertEqual([obj.type for obj in created], ['MESH'])
+        self.assertEqual((len(created[0].data.vertices), len(created[0].data.polygons)), (17, 16))
+
+    def test_edit_spline_without_a_saved_shape_keeps_the_curve(self):
+        lathe = Node(0xB0, guid=max_splines.LATHE,
+                     refs=[Node(0x2005, matrix=AXIS_Y), legacy_block(lathe_values(segments=8))])
+        edit_spline = Node(0x60, guid=import_max.EDIT_SPLINE)
+        with patch.object(import_max, "note") as note:
+            created = self._shell([lathe, edit_spline],
+                                  shape_object([spline_chunk(corner_polygon(CUP_XY), False)]))
+        self.assertEqual([obj.type for obj in created], ['CURVE'])
+        self.assertIn("not applied: Edit Spline saved no shape",
+                      " ".join(str(call) for call in note.call_args_list))
+
+    def test_generator_may_sit_on_edit_splines_only(self):
+        shape = shape_object([spline_chunk(corner_polygon(CUP_XY), False)])
+        lathe = Node(0xB0, guid=max_splines.LATHE)
+        edit_spline = Node(0x60, guid=import_max.EDIT_SPLINE)
+        xform = Node(0x22, guid=max_modifiers.XFORM)
+        with ExitStack() as patches:
+            stub_chunks(patches)
+            self.assertEqual(import_max.spline_generator([lathe, edit_spline], shape), 0)
+            self.assertEqual(import_max.spline_generator([xform, lathe, edit_spline, edit_spline], shape), 1)
+            self.assertIsNone(import_max.spline_generator([lathe, xform, edit_spline], shape))
+            self.assertIsNone(import_max.spline_generator([edit_spline], shape))
 
     def test_unreadable_lathe_keeps_the_shape(self):
         lathe = Node(0xB0, guid=max_splines.LATHE, refs=[Node(0x2005, matrix=AXIS_Y), legacy_block({1: 1})])
