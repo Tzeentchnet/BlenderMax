@@ -253,6 +253,9 @@ The Python operator is `bpy.ops.import_scene.blender_max`.
   empties, and armature helpers.
 - **Layers as Collections** puts each object in a collection named after its
   MAX layer (on by default).
+- **Scale**, **Forward** and **Up** scale and reorient the whole scene. They
+  apply once, to the top of each hierarchy; children inherit them from their
+  parent.
 - **Apply Matrix** applies MAX object/pivot transforms.
 - **Transform Animation** enables supported PRS animation.
 - **Sampling**

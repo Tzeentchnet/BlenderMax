@@ -308,6 +308,15 @@ group head; such empties get the `max_group_head` property.
 Node names are not unique in MAX scenes. Parent, transform, and target
 lookups are keyed by the node itself, never by name.
 
+A node's transform controller is local to its parent node. BlenderMax parents
+each object to its parent node's object and places it on the parent's world
+matrix, so the import scale and axis conversion are applied to root nodes only
+and reach children through the parent. Each child keeps its local transform
+relative to the parent object, so the result does not depend on whether a
+child is stored before or after its parent. Children of Biped objects are
+the exception: they are placed from the Biped's and their own local matrix,
+not from the Biped's world matrix.
+
 ## XRef objects
 
 An XRef object stores no geometry, only a record that names the source scene

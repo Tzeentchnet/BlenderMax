@@ -1163,5 +1163,81 @@ class PlaceholderTests(unittest.TestCase):
         self.assertEqual(self.create(0x11, {'EMPTY'}), [])
         self.assertEqual(self.create(0x0D38D5D25BBBA049, {'PRIMITIVE'}), [])
 
+
+class HierarchyTests(unittest.TestCase):
+    """Node transforms are local to the parent node; the import matrix applies once."""
+
+    def setUp(self):
+        from mathutils import Matrix
+
+        self.local = {
+            "Group01": Matrix.Translation((10.0, 0.0, 0.0)) @ Matrix.Rotation(math.radians(90.0), 4, 'Z')
+            @ Matrix.Scale(2.0, 4),
+            "Door": Matrix.Translation((1.0, 0.0, 0.0)),
+            "Handle": Matrix.Translation((0.0, 1.0, 0.0)) @ Matrix.Scale(0.5, 4),
+        }
+        self.nodes = {name: Node(0x0001, [Node(0x0962, data=name)], super_id=0x1) for name in self.local}
+        self.parents = {"Group01": None, "Door": "Group01", "Handle": "Door"}
+
+    def tearDown(self):
+        for collection in (import_max.parent_dict, import_max.matrix_dict, import_max.target_dict,
+                           import_max.offset_dict):
+            collection.clear()
+        for obj in list(bpy.data.objects):
+            bpy.data.objects.remove(obj)
+        max_report.clear()
+
+    def make_scene(self, order, mscale):
+        def create_object(context, settings, node, transform):
+            name = get_node_name(node)
+            obj = bpy.data.objects.new(name, None)
+            context.collection.objects.link(obj)
+            parent = self.parents[name]
+            import_max.matrix_dict[node] = self.local[name]
+            import_max.parent_dict[node] = self.nodes[parent] if parent else None
+            return name, [obj]
+
+        def get_node_name(node):
+            return node.get_first(0x0962).data
+
+        root = Node(0x2000, [self.nodes[name] for name in order])
+        with ExitStack() as stack:
+            stub_chunk_access(stack)
+            stack.enter_context(patch.object(import_max, "create_object", side_effect=create_object))
+            stack.enter_context(patch.object(import_max, "get_node_name", side_effect=get_node_name))
+            stack.enter_context(patch.object(import_max, "SceneChunk", Node))
+            import_max.make_scene(bpy.context, ("scene.max", {'EMPTY'}, False, None), mscale, True, root,
+                                  {"enabled": False})
+        bpy.context.view_layer.update()
+        return {name: bpy.data.objects[name] for name in self.local}
+
+    def assert_world(self, objects, mscale):
+        group = mscale @ self.local["Group01"]
+        door = group @ self.local["Door"]
+        expected = {"Group01": group, "Door": door, "Handle": door @ self.local["Handle"]}
+        for name, matrix in expected.items():
+            for got, want in zip(objects[name].matrix_world, matrix):
+                for a, b in zip(got, want):
+                    self.assertAlmostEqual(a, b, places=5, msg=name)
+
+    def test_children_follow_parent_transforms(self):
+        from mathutils import Matrix
+
+        objects = self.make_scene(("Group01", "Door", "Handle"), Matrix.Identity(4))
+        self.assertIs(objects["Handle"].parent, objects["Door"])
+        self.assert_world(objects, Matrix.Identity(4))
+
+    def test_import_scale_and_axes_apply_once(self):
+        from mathutils import Matrix
+
+        mscale = Matrix.Rotation(math.radians(90.0), 4, 'X') @ Matrix.Scale(0.01, 4)
+        self.assert_world(self.make_scene(("Group01", "Door", "Handle"), mscale), mscale)
+
+    def test_children_stored_before_parents(self):
+        from mathutils import Matrix
+
+        mscale = Matrix.Scale(0.0254, 4)
+        self.assert_world(self.make_scene(("Handle", "Door", "Group01"), mscale), mscale)
+
 if __name__ == "__main__":
     unittest.main(argv=[sys.argv[0]], exit=False)
