@@ -2933,6 +2933,7 @@ def subdivide_editable_poly(created, source):
         return
     spec = (max_modifiers.NURMS, settings)
     for obj in dict.fromkeys(created):
+        max_modifiers.separate_faces(obj.data, settings)
         max_modifiers.smooth_result(obj.data, apply_smoothing_groups)
         edit_mesh_outputs.add(obj.data.as_pointer())
         for message in max_modifiers.add_live(obj, spec):
@@ -3313,6 +3314,7 @@ def apply_edit_mesh(obj, edit):
         new.polygons.foreach_set("material_index", material_index[np.asarray(face_poly)])
     apply_smoothing_groups(new, np.asarray(smoothing, dtype=np.uint32))
     new.update()
+    max_modifiers.copy_creases(mesh, new, corner_loops)
     face_sources[new.as_pointer()] = (len(edit["alive_faces"]), np.asarray(kept, dtype=np.int64))
     edit_mesh_outputs.add(new.as_pointer())
     replace_mesh(obj, new)
@@ -3462,6 +3464,7 @@ def rebuild_edit_poly_mesh(obj, state):
     if state.has_smoothing:
         apply_smoothing_groups(new, state.smoothing)
     new.update()
+    max_modifiers.copy_creases(mesh, new, corner_loops)
     face_sources[new.as_pointer()] = (state.face_count, np.arange(state.face_count))
     edit_mesh_outputs.add(new.as_pointer())
     replace_mesh(obj, new)
@@ -3568,6 +3571,7 @@ def get_live_modifier(obj, modifier, uid):
         settings = max_modifiers.turbosmooth_settings(params)
         if settings is None:
             return None
+        max_modifiers.separate_faces(obj.data, settings)
         if settings['smooth_result']:
             max_modifiers.smooth_result(obj.data, apply_smoothing_groups)
             edit_mesh_outputs.add(obj.data.as_pointer())

@@ -359,6 +359,88 @@ def apply_symmetry(mesh, frame, settings):
     return faces_ordered, vertices_ordered
 
 
+def _next_loops(mesh):
+    """For each face corner, the loop of the next corner of its face."""
+    starts = np.empty(len(mesh.polygons), dtype=np.int64)
+    totals = np.empty(len(mesh.polygons), dtype=np.int64)
+    mesh.polygons.foreach_get("loop_start", starts)
+    mesh.polygons.foreach_get("loop_total", totals)
+    following = np.arange(1, len(mesh.loops) + 1, dtype=np.int64)
+    following[starts + totals - 1] = starts
+    return following
+
+
+def _loop_edges(mesh):
+    edges = np.empty(len(mesh.loops), dtype=np.int64)
+    mesh.loops.foreach_get("edge_index", edges)
+    return edges
+
+
+def _set_creases(mesh, creases):
+    attribute = mesh.attributes.get("crease_edge")
+    if attribute is None:
+        attribute = mesh.attributes.new("crease_edge", 'FLOAT', 'EDGE')
+    attribute.data.foreach_set("value", creases)
+
+
+def separates(settings):
+    return bool(settings.get('separate_smoothing') or settings.get('separate_materials'))
+
+
+def separate_faces(mesh, settings):
+    """Separate by Smoothing Groups / Materials; returns the edges separated.
+
+    MAX smooths each side of an edge on its own when its faces share no
+    smoothing group, or have different materials. A full crease does the same.
+    It must run before Smooth Result replaces the smoothing groups.
+    """
+    if not separates(settings) or not len(mesh.polygons):
+        return 0
+    count = len(mesh.polygons)
+    totals = np.empty(count, dtype=np.int64)
+    mesh.polygons.foreach_get("loop_total", totals)
+    faces = np.repeat(np.arange(count), totals)
+    edges = _loop_edges(mesh)
+    order = np.argsort(edges, kind='stable')
+    faces, edges = faces[order], edges[order]
+    pairs = np.flatnonzero(edges[1:] == edges[:-1])
+    first, second = faces[pairs], faces[pairs + 1]
+    apart = np.zeros(len(pairs), dtype=bool)
+    if settings.get('separate_smoothing'):
+        groups = np.zeros(count, dtype=np.int32)
+        attribute = mesh.attributes.get("max_smoothing_group")
+        if attribute is not None:
+            attribute.data.foreach_get("value", groups)
+        apart |= (groups[first] & groups[second]) == 0
+    if settings.get('separate_materials'):
+        materials = np.empty(count, dtype=np.int32)
+        mesh.polygons.foreach_get("material_index", materials)
+        apart |= materials[first] != materials[second]
+    separated = np.unique(edges[pairs[apart]])
+    if len(separated):
+        creases = np.zeros(len(mesh.edges), dtype=np.float32)
+        existing = mesh.attributes.get("crease_edge")
+        if existing is not None:
+            existing.data.foreach_get("value", creases)
+        creases[separated] = 1.0
+        _set_creases(mesh, creases)
+    return len(separated)
+
+
+def copy_creases(mesh, new, corner_loops):
+    """Carry edge creases to a rebuilt mesh whose corners came from ``corner_loops``."""
+    attribute = mesh.attributes.get("crease_edge")
+    if attribute is None or not len(new.loops):
+        return
+    old = np.empty(len(mesh.edges), dtype=np.float32)
+    attribute.data.foreach_get("value", old)
+    # A side of a new face is an old side when both its corners were neighbours there.
+    kept = _next_loops(mesh)[corner_loops] == corner_loops[_next_loops(new)]
+    creases = np.zeros(len(new.edges), dtype=np.float32)
+    np.maximum.at(creases, _loop_edges(new)[kept], old[_loop_edges(mesh)[corner_loops[kept]]])
+    _set_creases(new, creases)
+
+
 # Live modifiers -----------------------------------------------------------
 
 def add_turbosmooth(obj, settings, label="TurboSmooth"):
@@ -369,11 +451,10 @@ def add_turbosmooth(obj, settings, label="TurboSmooth"):
     modifier = obj.modifiers.new(name="MAX " + label, type='SUBSURF')
     modifier.levels = min(levels, MAX_VIEWPORT_LEVELS)
     modifier.render_levels = min(render, MAX_RENDER_LEVELS)
+    modifier.use_creases = separates(settings)  # see separate_faces
     if levels > MAX_VIEWPORT_LEVELS or render > MAX_RENDER_LEVELS:
         notes.append("%s iterations capped at %d viewport / %d render"
                      % (label, MAX_VIEWPORT_LEVELS, MAX_RENDER_LEVELS))
-    if settings.get('separate_materials') or settings.get('separate_smoothing'):
-        notes.append("%s separation by material or smoothing group not reproduced" % label)
     return notes
 
 
