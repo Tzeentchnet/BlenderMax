@@ -118,8 +118,10 @@ offset  size  type       meaning
 
 Vertex indices, the smoothing mask, and the material ID are **confirmed**.
 BlenderMax currently reads the low and high halves of the last word as
-`uint16` face flags and material ID respectively. The detailed meanings of the
-low flag bits are not yet documented.
+`uint16` face flags and material ID respectively. Flag bits 1, 2 and 4 mark the
+first-second, second-third and third-first sides as visible (**observed**);
+TurboSmooth and MeshSmooth smooth the polygons left when the other sides are
+removed. The meanings of the other low bits are not yet documented.
 
 ### Mapping channels
 
@@ -700,7 +702,7 @@ Edit Mesh that deleted faces, and is skipped.
 
 These modifiers keep no ModApp payload; their settings are inline parameter
 values. Reference 0 is a legacy IParamBlock (`0x0008`) or a ParamBlock2
-(`0x0082`) whose `0x000A` / `0x100E` records hold the parameter ID
+(`0x0082`) whose `0x000A` / `0x000E` / `0x100E` records hold the parameter ID
 (`uint16`), its type (`uint32`), and end in the 4-byte value; newer files
 store Material, Normal, and Smooth in a ParamBlock2 with the legacy indices. Gizmo
 controllers act in the ModApp `0x2510` modifier-context space, so a point
@@ -715,8 +717,13 @@ controllers act in the ModApp `0x2510` modifier-context space, so a point
 | XForm | — | — | 0: gizmo PRS controller, 1: center Position controller |
 | Symmetry | ParamBlock2 | 0: axis (X, Y, Z), 1: slice, 2: weld seam, 3: weld threshold, 4: flip | 1: mirror gizmo PRS controller |
 | TurboSmooth | ParamBlock2 | 0: iterations, 1: use render iterations, 2: render iterations, 3: isoline display, 4: smooth result, 5: separate by materials, 6: separate by smoothing groups, 7: update mode | — |
-| MeshSmooth | ParamBlock2 | observed: 0: strength (0.5), 1: relax (0.0), 2: smoothness (1.0), 4: iterations, 9: subdivision method (2 on high-poly bake meshes, read as NURMS), 22: soft-selection falloff (20.0), 31-32: cage colors; others unmapped | — |
+| MeshSmooth | ParamBlock2 | observed: 0: strength (0.5), 1: relax (0.0), 2: smoothness (1.0), 3: operate on (0 triangles, 1 polygons), 4: iterations, 9: subdivision method (2 on high-poly bake meshes, read as NURMS), 22: soft-selection falloff (20.0), 31-32: cage colors; others unmapped | — |
 | Shell | ParamBlock2 | 0: inner amount, 1: outer amount, 3: segments; 2 and 4-20 are material, smoothing, and edge-mapping options | — |
+
+An Editable Poly keeps its own subdivision settings in the ParamBlock2 it
+references (**observed**): 23: Use NURMS Subdivision, 25: iterations, 27: render
+iterations, 29: use render iterations, 31: separate by smoothing groups, 32:
+separate by materials. The `0x08FE` container holds the control cage.
 
 Symmetry mirrors across the gizmo plane where the chosen axis is zero.
 Without flip the slice keeps the positive side; with flip, the negative side.

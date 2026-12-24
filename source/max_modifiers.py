@@ -5,9 +5,10 @@
 """Object-space modifiers reproduced from their saved parameters.
 
 XForm, Material, Normal, Smooth and Symmetry are baked into the mesh data;
-TurboSmooth, MeshSmooth and Shell become Blender Subdivision Surface and Solidify
-modifiers, which keep the base mesh editable. Decoders are pure so they can be
-tested without a scene; the ``apply_*`` functions take Blender meshes.
+TurboSmooth, MeshSmooth, an Editable Poly's own NURMS subdivision and Shell
+become Blender Subdivision Surface and Solidify modifiers, which keep the base
+mesh editable. Decoders are pure so they can be tested without a scene; the
+``apply_*`` functions take Blender meshes.
 """
 
 import math
@@ -28,6 +29,7 @@ MESHSMOOTH = 0x00007F9E00000032
 
 BAKED = {MATERIAL, SMOOTH, NORMAL, XFORM, SYMMETRY}
 LIVE = {TURBOSMOOTH, MESHSMOOTH, SHELL}
+NURMS = 'NURMS'  # an Editable Poly setting, not a modifier class
 
 # Subdivision levels above these are capped: each level quadruples the faces.
 MAX_VIEWPORT_LEVELS = 3
@@ -55,7 +57,7 @@ def paramblock2_values(block):
     values = {}
     for record in getattr(block, 'children', ()) or ():
         raw = record.data
-        if not isinstance(raw, bytes) or (record.types, len(raw)) not in {(0x000A, 15), (0x100E, 19)}:
+        if not isinstance(raw, bytes) or (record.types, len(raw)) not in {(0x000A, 15), (0x000E, 19), (0x100E, 19)}:
             continue
         index, kind = struct.unpack_from('<HI', raw)
         if kind in _FLOAT_TYPES:
@@ -134,6 +136,7 @@ MESHSMOOTH_NURMS = 2
 def meshsmooth_settings(params):
     """MeshSmooth ParamBlock2: iterations 4, smoothness 2, subdivision method 9.
 
+    Operate On 3 is 0 for triangles and 1 for polygons, the default.
     Observed on 49 Halo modifiers, not on synthetic scenes: 4 is never 0 (the
     render-iteration default) and is 2-3 on high-poly bake meshes. Render
     iterations are not mapped, so the render level follows the viewport.
@@ -147,6 +150,30 @@ def meshsmooth_settings(params):
         'render_iterations': iterations,
         'method': _int(params.get(9, struct.pack('<i', MESHSMOOTH_NURMS))),
         'smoothness': 1.0 if smoothness is None else smoothness,
+        'polygons': _int(params.get(3, b'\1\0\0\0')) != 0,
+    }
+
+
+def nurms_settings(values):
+    """Use NURMS Subdivision from an Editable Poly's ParamBlock2 values.
+
+    Use NURMS 23, iterations 25, render iterations 27 and their switch 29,
+    separate by smoothing groups 31 and by materials 32. Smooth Result (24)
+    is not saved in the files seen, so its default (on) is assumed. Returns
+    None when the mesh is not subdivided.
+    """
+    iterations, render = values.get(25, 1), values.get(27, 0)
+    if not values.get(23) or not 0 <= iterations <= 10 or not 0 <= render <= 10:
+        return None
+    if not values.get(29):
+        render = iterations
+    if not iterations and not render:
+        return None
+    return {
+        'iterations': iterations,
+        'render_iterations': render,
+        'separate_smoothing': bool(values.get(31)),
+        'separate_materials': bool(values.get(32)),
     }
 
 
@@ -360,8 +387,71 @@ def add_meshsmooth(obj, settings):
     return notes
 
 
+def add_nurms(obj, settings):
+    notes = add_turbosmooth(obj, settings, "NURMS")
+    # MAX stops after the given iterations instead of moving to the limit surface.
+    obj.modifiers[-1].use_limit_surface = False
+    return notes
+
+
+def merge_hidden_edges(mesh, hidden):
+    """Join the faces of ``mesh`` across hidden edges; returns the faces removed.
+
+    TurboSmooth and MeshSmooth subdivide an Editable Mesh's polygons, which
+    are its triangles without the edges hidden in the viewport. ``hidden``
+    holds the (first, second) vertices of each triangle side marked hidden;
+    an edge goes when both its faces mark it and share a material. A group
+    of triangles that is not one simple polygon is left alone.
+    """
+    hidden = {tuple(side) for side in np.asarray(hidden).reshape(-1, 2).tolist()}
+    if not hidden:
+        return 0
+    bm = bmesh.new()
+    try:
+        bm.from_mesh(mesh)
+        bm.faces.ensure_lookup_table()
+        neighbours = {}
+        for edge in bm.edges:
+            if len(edge.link_loops) != 2:
+                continue
+            one, two = edge.link_loops
+            if (one.face.material_index == two.face.material_index
+                    and (one.vert.index, one.link_loop_next.vert.index) in hidden
+                    and (two.vert.index, two.link_loop_next.vert.index) in hidden):
+                neighbours.setdefault(one.face.index, []).append(two.face.index)
+                neighbours.setdefault(two.face.index, []).append(one.face.index)
+        groups = []
+        seen = set()
+        for start in neighbours:
+            if start in seen:
+                continue
+            seen.add(start)
+            group = [start]
+            for face in group:
+                for other in neighbours[face]:
+                    if other not in seen:
+                        seen.add(other)
+                        group.append(other)
+            joints = sum(len(neighbours[face]) for face in group) // 2
+            corners = sum(len(bm.faces[face].verts) for face in group) - 2 * joints
+            vertices = {vertex for face in group for vertex in bm.faces[face].verts}
+            if joints == len(group) - 1 and len(vertices) == corners:
+                groups.append([bm.faces[face] for face in group])
+        removed = 0
+        for group in groups:
+            if bmesh.utils.face_join(group) is not None:
+                removed += len(group) - 1
+        if removed:
+            bm.to_mesh(mesh)
+    finally:
+        bm.free()
+    if removed:
+        mesh.update()
+    return removed
+
+
 def smooth_result(mesh, apply_smoothing_groups):
-    """TurboSmooth's Smooth Result: every face in smoothing group 1."""
+    """Smooth Result of TurboSmooth and NURMS: every face in smoothing group 1."""
     apply_smoothing_groups(mesh, np.ones(len(mesh.polygons), dtype=np.uint32))
     mesh.update()
 
@@ -381,6 +471,8 @@ def add_live(obj, spec):
         return add_turbosmooth(obj, settings)
     if kind == MESHSMOOTH:
         return add_meshsmooth(obj, settings)
+    if kind == NURMS:
+        return add_nurms(obj, settings)
     if kind == SHELL:
         return add_shell(obj, settings)
     return []

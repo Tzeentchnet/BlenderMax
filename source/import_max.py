@@ -179,6 +179,7 @@ xref_meshes = {}  # (source path, object name, offset) -> shared Blender mesh
 xref_stack = []  # source paths being built, to stop XRef cycles
 material_slot_maps = {}  # Blender object pointer -> MAX material ID to slot map
 live_modifiers = {}  # Blender mesh pointer -> Blender modifiers to add to each user
+hidden_edges = {}  # Blender mesh pointer -> Editable Mesh triangle sides hidden in MAX
 import_options = {"use_layers": True}
 parent_dict = {}  # MAX node -> parent node
 matrix_dict = {}  # MAX node -> local transform matrix
@@ -1253,6 +1254,17 @@ def get_mesh_polys(data):
         records["material"].astype(np.int32),
         records["smoothing"].astype(np.uint32),
     )
+
+
+def get_hidden_edges(data):
+    """(N, 2) vertex indices of the Editable Mesh triangle sides not marked visible."""
+    count, offset = get_long(data, 0)
+    dtype = np.dtype({"names": ("vertices", "flags"), "formats": (("<u4", 3), "<u2"),
+                      "offsets": (0, 16), "itemsize": 20})
+    available = (len(data) - offset) // dtype.itemsize
+    records = np.frombuffer(data, dtype=dtype, count=min(count, available), offset=offset)
+    sides = records["vertices"][:, ((0, 1), (1, 2), (2, 0))]
+    return sides[(records["flags"][:, None] & np.array((1, 2, 4))) == 0].astype(np.int64)
 
 
 def get_face_chunks(chunk):
@@ -2907,6 +2919,27 @@ def read_poly_map_channels(polychunk):
     return maps
 
 
+def subdivide_editable_poly(created, source):
+    """Reproduce Use NURMS Subdivision, saved in the Editable Poly itself.
+
+    It becomes the first Blender modifier, so the modifiers above it that are
+    baked into the mesh act on the control cage.
+    """
+    if get_guid(source) != EDIT_POLY:
+        return
+    block = next((ref for ref in get_references(source) if ref is not None and get_guid(ref) == 0x82), None)
+    settings = max_modifiers.nurms_settings(max_modifiers.paramblock2_values(block))
+    if settings is None:
+        return
+    spec = (max_modifiers.NURMS, settings)
+    for obj in dict.fromkeys(created):
+        max_modifiers.smooth_result(obj.data, apply_smoothing_groups)
+        edit_mesh_outputs.add(obj.data.as_pointer())
+        for message in max_modifiers.add_live(obj, spec):
+            note("Object", message)
+        live_modifiers.setdefault(obj.data.as_pointer(), []).append(spec)
+
+
 def create_editable_poly(context, settings, node, msh, mat):
     polychunk = msh.get_first(0x08FE)
     created = []
@@ -2937,6 +2970,7 @@ def create_editable_poly(context, settings, node, msh, mat):
             created += create_shape(context, settings, node, mesh, mat)
         elif (mesh.tris is not None) and 'UV' not in settings[1]:
             created += create_shape(context, settings, node, mesh, mat)
+        subdivide_editable_poly(created, msh)
     return created
 
 
@@ -2954,6 +2988,7 @@ def create_editable_mesh(context, settings, node, msh, mat):
             )
             editmesh.maps = read_mesh_map_channels(meshchunk, len(editmesh.faces))
             created += create_shape(context, settings, node, editmesh, mat)
+            hidden_edges[created[-1].data.as_pointer()] = get_hidden_edges(faceid_chunk.data)
     return created
 
 
@@ -3394,13 +3429,18 @@ def apply_edit_poly(obj, mod_app, node_name, ordered=True, faces_ordered=None):
 def replace_mesh(obj, new):
     """Give obj the rebuilt mesh ``new``, under the old mesh's name.
 
-    The old mesh is removed unless another object still uses it.
+    The old mesh is removed unless another object still uses it. Its live
+    modifiers go with obj to the new mesh.
     """
     mesh = obj.data
     name = mesh.name
     obj.data = new
+    if mesh.as_pointer() in live_modifiers:
+        live_modifiers[new.as_pointer()] = list(live_modifiers[mesh.as_pointer()])
     if mesh.users == 0:
         face_sources.pop(mesh.as_pointer(), None)
+        live_modifiers.pop(mesh.as_pointer(), None)
+        hidden_edges.pop(mesh.as_pointer(), None)
         bpy.data.meshes.remove(mesh)
         new.name = name
 
@@ -3501,6 +3541,8 @@ def evaluate_stack(obj, stack, mod_apps, uv_enabled, node_name=None):
         elif uid in max_modifiers.LIVE and shaped and obj.type == 'MESH':
             spec = get_live_modifier(obj, modifier, uid)
             if spec is not None:
+                if uid != max_modifiers.SHELL and spec[1].get('polygons', True) and ordered:
+                    merge_hidden_edges(obj.data)
                 for message in max_modifiers.add_live(obj, spec):
                     note("Modifier", message)
                 live_modifiers.setdefault(obj.data.as_pointer(), []).append(spec)
@@ -3509,6 +3551,14 @@ def evaluate_stack(obj, stack, mod_apps, uv_enabled, node_name=None):
                 continue
         shaped = ordered = faces_ordered = False
     return used
+
+
+def merge_hidden_edges(mesh):
+    """Turn an Editable Mesh's triangles into the polygons MAX smooths."""
+    hidden = hidden_edges.pop(mesh.as_pointer(), None)
+    if hidden is not None and max_modifiers.merge_hidden_edges(mesh, hidden):
+        face_sources[mesh.as_pointer()] = (len(mesh.polygons), np.arange(len(mesh.polygons)))
+        edit_mesh_outputs.add(mesh.as_pointer())
 
 
 def get_live_modifier(obj, modifier, uid):
@@ -4604,6 +4654,7 @@ def load(operator, context, files=None, directory="", filepath="", scale_objects
     edit_mesh_outputs.clear()
     material_slot_maps.clear()
     live_modifiers.clear()
+    hidden_edges.clear()
     xref_scenes.clear()
     xref_meshes.clear()
     xref_stack.clear()
@@ -4685,6 +4736,7 @@ def load(operator, context, files=None, directory="", filepath="", scale_objects
         edit_mesh_outputs.clear()
         material_slot_maps.clear()
         live_modifiers.clear()
+        hidden_edges.clear()
         xref_scenes.clear()
         xref_meshes.clear()
         xref_stack.clear()
