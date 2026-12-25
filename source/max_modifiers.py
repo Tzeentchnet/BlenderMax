@@ -136,18 +136,21 @@ MESHSMOOTH_NURMS = 2
 def meshsmooth_settings(params):
     """MeshSmooth ParamBlock2: iterations 4, smoothness 2, subdivision method 9.
 
-    Operate On 3 is 0 for triangles and 1 for polygons, the default.
-    Observed on 49 Halo modifiers, not on synthetic scenes: 4 is never 0 (the
-    render-iteration default) and is 2-3 on high-poly bake meshes. Render
-    iterations are not mapped, so the render level follows the viewport.
+    Operate On 3 is 0 for triangles and 1 for polygons, the default. Render
+    iterations 14 count when their switch 13 is on. Observed on 543
+    Archmodels and 49 Halo modifiers, not on synthetic scenes. Smooth Result
+    and the separation switches differ from their defaults in none of them,
+    so the defaults (on, off) are assumed.
     """
     iterations = _int(params.get(4, struct.pack('<i', 1)))
-    if iterations is None or not 0 <= iterations <= 10:
+    render = _int(params.get(14, b'\0\0\0\0')) if _int(params.get(13, b'\0\0\0\0')) else iterations
+    if iterations is None or render is None or not 0 <= iterations <= 10 or not 0 <= render <= 10:
         return None
     smoothness = _float(params.get(2, struct.pack('<f', 1.0)))
     return {
         'iterations': iterations,
-        'render_iterations': iterations,
+        'render_iterations': render,
+        'smooth_result': True,
         'method': _int(params.get(9, struct.pack('<i', MESHSMOOTH_NURMS))),
         'smoothness': 1.0 if smoothness is None else smoothness,
         'polygons': _int(params.get(3, b'\1\0\0\0')) != 0,
@@ -549,7 +552,7 @@ def set_sharp(mesh, edges):
 
 
 def smooth_result(mesh, apply_smoothing_groups, separated=()):
-    """Smooth Result of TurboSmooth and NURMS: every face in smoothing group 1.
+    """Smooth Result of TurboSmooth, MeshSmooth and NURMS: every face in group 1.
 
     The ``separated`` edges stay sharp: MAX smooths each side of them on its
     own, so a flat pane keeps flat shading.

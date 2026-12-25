@@ -144,13 +144,13 @@ Support is necessarily class- and version-specific.
 - Sub-object selections are not decoded: Material, Normal, and Smooth
   modifiers change every face, and are skipped above an Edit Mesh. XForm with
   a moved gizmo center, MeshSmooth's Classic and Quad Output methods
-  (subdivided as Catmull-Clark), its smoothness below 1, separation and render
-  iterations, Shell segments and edge options, and Mirror modifiers are not
+  (subdivided as Catmull-Clark), its smoothness below 1 and separation,
+  Shell segments and edge options, and Mirror modifiers are not
   reproduced.
   TurboSmooth, MeshSmooth and NURMS are capped at 3 viewport and 5 render
   levels. TurboSmooth and NURMS separation by smoothing group or material
-  becomes edge creases and sharp edges; under a single material the material IDs are not kept,
-  so they separate nothing.
+  becomes edge creases and sharp edges; under a single material the material
+  IDs are not kept, so they separate nothing.
 - Edit Mesh vertex/face creation and map edits, Edit Mesh on primitive or
   Editable Poly bases, and face selections that limit a UVW Map above an
   Edit Mesh are not reproduced.

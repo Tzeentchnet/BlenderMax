@@ -165,6 +165,13 @@ class DecoderTests(unittest.TestCase):
         self.assertEqual(max_modifiers.meshsmooth_settings(raw_params({}))['iterations'], 1)
         self.assertIsNone(max_modifiers.meshsmooth_settings(raw_params({4: -1})))
 
+    def test_meshsmooth_render_iterations_need_their_switch(self):
+        settings = max_modifiers.meshsmooth_settings(raw_params({4: 0, 13: 1, 14: 2}))
+        self.assertEqual((settings['iterations'], settings['render_iterations']), (0, 2))
+        settings = max_modifiers.meshsmooth_settings(raw_params({4: 2, 13: 0, 14: 1}))
+        self.assertEqual(settings['render_iterations'], 2)
+        self.assertIsNone(max_modifiers.meshsmooth_settings(raw_params({4: 1, 13: 1, 14: 99})))
+
     def test_nurms_needs_the_switch_and_an_iteration(self):
         self.assertIsNone(max_modifiers.nurms_settings({23: 0, 25: 2}))
         self.assertIsNone(max_modifiers.nurms_settings({25: 2}))
@@ -628,6 +635,24 @@ class SeparationTests(CubeImportCase):
         # Render iterations of their own still smooth the result.
         obj = self._import(self._poly_cube({}), [self._turbo(_0=0, _1=1, _2=2)])
         self.assertEqual(self._sharp(obj.data), 0)
+
+    def _mesh_smooth(self, **values):
+        params = {4: 1, 9: 2, **{int(key[1:]): value for key, value in values.items()}}
+        return Node(0x24, guid=max_modifiers.MESHSMOOTH, refs=[pb2_block(params)])
+
+    def test_meshsmooth_smooths_its_result(self):
+        # Without it the faces outside every smoothing group keep their facets.
+        obj = self._import(self._poly_cube({}, groups=(0,) * 6), [self._mesh_smooth()])
+        self.assertEqual(self._sharp(obj.data), 0)
+        self.assertTrue(all(polygon.use_smooth for polygon in obj.data.polygons))
+        self.assertEqual({item.value for item in obj.data.attributes["max_smoothing_group"].data}, {1})
+
+    def test_meshsmooth_without_iterations_keeps_the_groups(self):
+        obj = self._import(self._poly_cube({}), [self._mesh_smooth(_4=0)])
+        self.assertEqual(self._sharp(obj.data), 12)
+        obj = self._import(self._poly_cube({}), [self._mesh_smooth(_4=0, _13=1, _14=2)])
+        self.assertEqual(self._sharp(obj.data), 0)
+        self.assertEqual([(m.levels, m.render_levels) for m in obj.modifiers], [(0, 2)])
 
     def test_only_the_modifier_that_separates_uses_the_creases(self):
         obj = self._import(self._poly_cube({23: 1, 25: 1, 31: 1}), [self._turbo()])

@@ -717,7 +717,7 @@ controllers act in the ModApp `0x2510` modifier-context space, so a point
 | XForm | — | — | 0: gizmo PRS controller, 1: center Position controller |
 | Symmetry | ParamBlock2 | 0: axis (X, Y, Z), 1: slice, 2: weld seam, 3: weld threshold, 4: flip | 1: mirror gizmo PRS controller |
 | TurboSmooth | ParamBlock2 | 0: iterations, 1: use render iterations, 2: render iterations, 3: isoline display, 4: smooth result, 5: separate by materials, 6: separate by smoothing groups, 7: update mode | — |
-| MeshSmooth | ParamBlock2 | observed: 0: strength (0.5), 1: relax (0.0), 2: smoothness (1.0), 3: operate on (0 triangles, 1 polygons), 4: iterations, 9: subdivision method (2 on high-poly bake meshes, read as NURMS), 22: soft-selection falloff (20.0), 31-32: cage colors; others unmapped | — |
+| MeshSmooth | ParamBlock2 | observed: 0: strength (0.5), 1: relax (0.0), 2: smoothness (1.0), 3: operate on (0 triangles, 1 polygons), 4: iterations, 9: subdivision method (2 on high-poly bake meshes, read as NURMS), 13: use render iterations, 14: render iterations, 22: soft-selection falloff (20.0), 31-32: cage colors; others unmapped | — |
 | Shell | ParamBlock2 | 0: inner amount, 1: outer amount, 3: segments; 2 and 4-20 are material, smoothing, and edge-mapping options | — |
 
 An Editable Poly keeps its own subdivision settings in the ParamBlock2 it
@@ -748,13 +748,16 @@ vertices in one observed modifier); the cause is **Unknown**. In every observed 
 center is not applied. Mirror (`0x511BBE75EF92AA7C`, PRS gizmo, parameters
 not inline) is not yet decoded.
 
-The MeshSmooth mapping is **observed** on 49 modifiers in 8 Halo scenes, not
-confirmed with synthetic files. Parameter 4 is 1-3 and never 0 (the
-render-iteration default) and is 2-3 on meshes in high-poly bake scenes, so it
+The MeshSmooth mapping is **observed** on 49 modifiers in 8 Halo scenes and 543
+in 510 Archmodels scenes, not confirmed with synthetic files. Parameter 4 is
+1-3 on the Halo modifiers and 2-3 on meshes in high-poly bake scenes, so it
 is read as iterations. Parameter 9 takes 0, 1 and 2; 2 dominates in those
 bake scenes and is read as NURMS. Defaults match the strength, relax,
-smoothness and soft-selection falloff readings. Render iterations are not
-located, so render levels follow the viewport.
+smoothness and soft-selection falloff readings. Parameter 14 is 0 or a small
+count and differs from parameter 4 where 13 is 1; both Archmodels modifiers
+with 0 iterations have 13 on and 1-2 in 14, so these are read as the render
+iterations and their switch. Smooth Result and the separation switches are not
+told apart from other parameters that keep their defaults in every file.
 
 ### Edit Normals local data
 

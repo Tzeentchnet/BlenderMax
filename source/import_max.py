@@ -3567,8 +3567,10 @@ def merge_hidden_edges(mesh):
 def get_live_modifier(obj, modifier, uid):
     """(class ID, settings) of a TurboSmooth, MeshSmooth or Shell, or None."""
     params = get_primitive_parameters(modifier, get_references, get_reference)
-    if uid == max_modifiers.TURBOSMOOTH:
-        settings = max_modifiers.turbosmooth_settings(params)
+    if uid in (max_modifiers.TURBOSMOOTH, max_modifiers.MESHSMOOTH):
+        decode = (max_modifiers.turbosmooth_settings if uid == max_modifiers.TURBOSMOOTH
+                  else max_modifiers.meshsmooth_settings)
+        settings = decode(params)
         if settings is None:
             return None
         separated = max_modifiers.separate_faces(obj.data, settings)
@@ -3576,10 +3578,6 @@ def get_live_modifier(obj, modifier, uid):
         if settings['smooth_result'] and (settings['iterations'] or settings['render_iterations']):
             max_modifiers.smooth_result(obj.data, apply_smoothing_groups, separated)
             edit_mesh_outputs.add(obj.data.as_pointer())
-    elif uid == max_modifiers.MESHSMOOTH:
-        settings = max_modifiers.meshsmooth_settings(params)
-        if settings is None:
-            return None
     else:
         settings = max_modifiers.shell_settings(params)
         if settings is None or face_sources.get(obj.data.as_pointer()) is None:
