@@ -417,7 +417,7 @@ def poly_record(corners, group):
 class CubeImportCase(unittest.TestCase):
     """Imports a cube, optionally below a modifier stack."""
 
-    CUBE = [(0, 2, 3, 1), (4, 5, 7, 6), (0, 1, 5, 4), (2, 6, 7, 3), (0, 4, 6, 2), (1, 3, 7, 5)]
+    CUBE = ((0, 2, 3, 1), (4, 5, 7, 6), (0, 1, 5, 4), (2, 6, 7, 3), (0, 4, 6, 2), (1, 3, 7, 5))
 
     def setUp(self):
         import_max.face_sources.clear()
