@@ -2933,8 +2933,8 @@ def subdivide_editable_poly(created, source):
         return
     spec = (max_modifiers.NURMS, settings)
     for obj in dict.fromkeys(created):
-        max_modifiers.separate_faces(obj.data, settings)
-        max_modifiers.smooth_result(obj.data, apply_smoothing_groups)
+        separated = max_modifiers.separate_faces(obj.data, settings)
+        max_modifiers.smooth_result(obj.data, apply_smoothing_groups, separated)
         edit_mesh_outputs.add(obj.data.as_pointer())
         for message in max_modifiers.add_live(obj, spec):
             note("Object", message)
@@ -3571,9 +3571,10 @@ def get_live_modifier(obj, modifier, uid):
         settings = max_modifiers.turbosmooth_settings(params)
         if settings is None:
             return None
-        max_modifiers.separate_faces(obj.data, settings)
-        if settings['smooth_result']:
-            max_modifiers.smooth_result(obj.data, apply_smoothing_groups)
+        separated = max_modifiers.separate_faces(obj.data, settings)
+        # Without iterations there is no result to smooth.
+        if settings['smooth_result'] and (settings['iterations'] or settings['render_iterations']):
+            max_modifiers.smooth_result(obj.data, apply_smoothing_groups, separated)
             edit_mesh_outputs.add(obj.data.as_pointer())
     elif uid == max_modifiers.MESHSMOOTH:
         settings = max_modifiers.meshsmooth_settings(params)

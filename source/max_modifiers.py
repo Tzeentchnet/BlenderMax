@@ -395,7 +395,7 @@ def separate_faces(mesh, settings):
     It must run before Smooth Result replaces the smoothing groups.
     """
     if not separates(settings) or not len(mesh.polygons):
-        return 0
+        return np.empty(0, dtype=np.int64)
     count = len(mesh.polygons)
     totals = np.empty(count, dtype=np.int64)
     mesh.polygons.foreach_get("loop_total", totals)
@@ -424,11 +424,14 @@ def separate_faces(mesh, settings):
             existing.data.foreach_get("value", creases)
         creases[separated] = 1.0
         _set_creases(mesh, creases)
-    return len(separated)
+    return separated
 
 
 def copy_creases(mesh, new, corner_loops):
-    """Carry edge creases to a rebuilt mesh whose corners came from ``corner_loops``."""
+    """Carry edge creases to a rebuilt mesh whose corners came from ``corner_loops``.
+
+    Edges both fully creased and sharp, as separate_faces leaves them, stay sharp.
+    """
     attribute = mesh.attributes.get("crease_edge")
     if attribute is None or not len(new.loops):
         return
@@ -436,9 +439,13 @@ def copy_creases(mesh, new, corner_loops):
     attribute.data.foreach_get("value", old)
     # A side of a new face is an old side when both its corners were neighbours there.
     kept = _next_loops(mesh)[corner_loops] == corner_loops[_next_loops(new)]
+    sources, targets = _loop_edges(mesh)[corner_loops[kept]], _loop_edges(new)[kept]
     creases = np.zeros(len(new.edges), dtype=np.float32)
-    np.maximum.at(creases, _loop_edges(new)[kept], old[_loop_edges(mesh)[corner_loops[kept]]])
+    np.maximum.at(creases, targets, old[sources])
     _set_creases(new, creases)
+    sharp = np.empty(len(mesh.edges), dtype=bool)
+    mesh.edges.foreach_get("use_edge_sharp", sharp)
+    set_sharp(new, targets[sharp[sources] & (old[sources] == 1.0)])
 
 
 # Live modifiers -----------------------------------------------------------
@@ -531,9 +538,24 @@ def merge_hidden_edges(mesh, hidden):
     return removed
 
 
-def smooth_result(mesh, apply_smoothing_groups):
-    """Smooth Result of TurboSmooth and NURMS: every face in smoothing group 1."""
+def set_sharp(mesh, edges):
+    """Mark ``edges`` (indices) sharp in addition to those that already are."""
+    if not len(edges):
+        return
+    sharp = np.empty(len(mesh.edges), dtype=bool)
+    mesh.edges.foreach_get("use_edge_sharp", sharp)
+    sharp[edges] = True
+    mesh.edges.foreach_set("use_edge_sharp", sharp)
+
+
+def smooth_result(mesh, apply_smoothing_groups, separated=()):
+    """Smooth Result of TurboSmooth and NURMS: every face in smoothing group 1.
+
+    The ``separated`` edges stay sharp: MAX smooths each side of them on its
+    own, so a flat pane keeps flat shading.
+    """
     apply_smoothing_groups(mesh, np.ones(len(mesh.polygons), dtype=np.uint32))
+    set_sharp(mesh, separated)
     mesh.update()
 
 

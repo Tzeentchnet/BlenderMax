@@ -149,7 +149,7 @@ Support is necessarily class- and version-specific.
   reproduced.
   TurboSmooth, MeshSmooth and NURMS are capped at 3 viewport and 5 render
   levels. TurboSmooth and NURMS separation by smoothing group or material
-  becomes edge creases; under a single material the material IDs are not kept,
+  becomes edge creases and sharp edges; under a single material the material IDs are not kept,
   so they separate nothing.
 - Edit Mesh vertex/face creation and map edits, Edit Mesh on primitive or
   Editable Poly bases, and face selections that limit a UVW Map above an

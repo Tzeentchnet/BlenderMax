@@ -601,7 +601,33 @@ class SeparationTests(CubeImportCase):
     def test_turbosmooth_reads_the_groups_before_smooth_result(self):
         obj = self._import(self._poly_cube({}), [self._turbo(_6=1)])
         self.assertEqual(self._creased(obj.data), 12)
-        self.assertFalse(any(edge.use_edge_sharp for edge in obj.data.edges))
+        self.assertEqual({item.value for item in obj.data.attributes["max_smoothing_group"].data}, {1})
+
+    def _sharp(self, mesh):
+        return sum(edge.use_edge_sharp for edge in mesh.edges)
+
+    def test_separated_faces_are_shaded_apart(self):
+        # Flat panes would otherwise shade like lenses.
+        nurms = self._import(self._poly_cube({23: 1, 25: 1, 31: 1}))
+        turbo = self._import(self._poly_cube({}), [self._turbo(_6=1)])
+        for obj in (nurms, turbo):
+            self.assertEqual(self._sharp(obj.data), 12)
+            evaluated = obj.evaluated_get(bpy.context.evaluated_depsgraph_get()).to_mesh()
+            for polygon in evaluated.polygons:
+                for loop in polygon.loop_indices:
+                    self.assertGreater(evaluated.corner_normals[loop].vector.dot(polygon.normal), 0.999)
+
+    def test_smooth_result_still_shades_everything_else_as_one(self):
+        obj = self._import(self._poly_cube({23: 1, 25: 1, 31: 1}, groups=(2, 4, 1, 1, 9, 17)))
+        self.assertEqual(self._sharp(obj.data), 8)
+        self.assertEqual(self._sharp(self._import(self._poly_cube({23: 1, 25: 1})).data), 0)
+
+    def test_turbosmooth_without_iterations_keeps_the_groups(self):
+        obj = self._import(self._poly_cube({}), [self._turbo(_0=0)])
+        self.assertEqual(self._sharp(obj.data), 12)
+        # Render iterations of their own still smooth the result.
+        obj = self._import(self._poly_cube({}), [self._turbo(_0=0, _1=1, _2=2)])
+        self.assertEqual(self._sharp(obj.data), 0)
 
     def test_only_the_modifier_that_separates_uses_the_creases(self):
         obj = self._import(self._poly_cube({23: 1, 25: 1, 31: 1}), [self._turbo()])
@@ -614,7 +640,7 @@ class SeparationTests(CubeImportCase):
         mesh.from_pydata(points, [], self.CUBE)
         mesh.polygons[0].material_index = 1
         settings = {'separate_smoothing': False, 'separate_materials': True}
-        self.assertEqual(max_modifiers.separate_faces(mesh, settings), 4)
+        self.assertEqual(len(max_modifiers.separate_faces(mesh, settings)), 4)
         self.assertEqual(self._creased(mesh), 4)
 
     def test_instances_keep_the_separation(self):
@@ -632,6 +658,7 @@ class SeparationTests(CubeImportCase):
         # Three of the four edges around the face in group 2 still have two faces;
         # the fourth lost its neighbour but keeps its place.
         self.assertEqual(self._creased(obj.data), 4)
+        self.assertEqual(self._sharp(obj.data), 4)
 
     def test_joined_triangles_keep_the_separation(self):
         points = [(x, y, z) for x in (0.0, 1.0) for y in (0.0, 1.0) for z in (0.0, 1.0)]
@@ -643,6 +670,7 @@ class SeparationTests(CubeImportCase):
         obj = self._import(source, [self._turbo(_6=1)])
         self.assertEqual(len(obj.data.polygons), 6)
         self.assertEqual(self._creased(obj.data), 12)
+        self.assertEqual(self._sharp(obj.data), 12)
 
 
 if __name__ == "__main__":
