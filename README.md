@@ -160,9 +160,9 @@ Support is necessarily class- and version-specific. The main gaps:
 
 - Character Studio Biped animation is not decoded; Biped parts are helpers at a
   fixed pose.
-- IK, constraints, and procedural controllers are not evaluated. A node whose
-  whole transform is controlled by IK or a Link Constraint lands on its
-  parent's origin.
+- IK, constraints, and procedural controllers are not evaluated. IK joints keep
+  the pose and keys saved for them; movement that comes only from the IK goal is
+  lost.
 - Only the modifiers listed above are applied. Others, such as Bend, FFD, or
   Displace, are left out together with the geometry-dependent modifiers above
   them.

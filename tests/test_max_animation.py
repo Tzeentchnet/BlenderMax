@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 import bpy
 import numpy as np
-from mathutils import Euler, Matrix
+from mathutils import Euler, Matrix, Vector
 
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
@@ -98,6 +98,19 @@ class AnimationTests(unittest.TestCase):
             self.assertEqual(import_max.get_bezier_floats(xyz, 1.0), [1.5, 1.0, 1.0])
             xyz.references = [unsaved, wired]
             self.assertEqual(import_max.get_bezier_floats(xyz), [0.0, 2.5, 0.0])
+
+    def test_linear_controllers_have_a_static_value(self):
+        position = Chunk(0x2002, chunks={0x2503: Chunk(0x2503, data=(1.0, -2.0, 3.0))})
+        # A half turn about Z, as 3ds Max saves it.
+        rotation = Chunk(0x2003, chunks={0x2504: Chunk(0x2504, data=(-0.0, -0.0, -1.0, 0.0))})
+        prs = Chunk(0x2005, references=[position, rotation, None])
+        with patch.object(import_max, "get_references", lambda c: c.references if c is not None else []), \
+                patch.object(import_max, "get_guid", lambda c: c.guid):
+            self.assertEqual(tuple(import_max.get_position(position)), (1.0, -2.0, 3.0))
+            matrix = import_max.create_matrix(prs)
+        self.assertEqual(tuple(matrix.translation), (1.0, -2.0, 3.0))
+        for got, want in zip(matrix.to_3x3() @ Vector((1.0, 2.0, 0.0)), (-1.0, -2.0, 0.0)):
+            self.assertAlmostEqual(got, want, places=6)
 
     def test_extracts_numpy_accelerated_prs_tracks(self):
         position = Chunk(

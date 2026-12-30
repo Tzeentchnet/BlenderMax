@@ -114,6 +114,12 @@ MATRIX_ROT = 0x3A90416731381913  # Rotation Wire
 MATRIX_SCL = 0xFEEE238B118F7C01  # Scale XYZ
 BIPED_OBJ = 0x0000000000009125  # Biped Object
 BIPED_ANIM = 0x78C6B2A6B147369  # Biped SubAnim
+IK_CONTROL = 0x717F99A40E6F5815  # IK joint
+IK_CHAIN_CONTROL = 0x008A4FD978724378  # IK chain goal
+SPLINE_IK_CHAIN = 0x692D0DD721C71167  # Spline IK chain goal
+LINK_CONSTRAINT = 0xAABE8601873FE764  # Link Constraint
+LINEAR_POSITION = 0x2002
+LINEAR_ROTATION = 0x2003
 BIPED_CONTROLS = {0x9154, 0x9156}  # BipSlave and Vertical/Horizontal/Turn (Biped root)
 EDIT_MESH = 0x00000000E44F10B3  # Editable Mesh
 EDIT_POLY = 0x192F60981BF8338D  # Editable Poly
@@ -238,6 +244,7 @@ import_options = {"use_layers": True}
 parent_dict = {}  # MAX node -> parent node
 matrix_dict = {}  # MAX node -> local transform matrix
 target_dict = {}  # MAX node -> Look At target node
+ik_nodes = []  # names of imported IK joints, which keep their saved pose
 
 
 def get_valid_name(name):
@@ -853,6 +860,10 @@ class SceneChunk(ContainerChunk):
         self.children = reader.get_chunks(self.superid, data, self.level + 1, SceneChunk, ByteArrayChunk)
 
 
+class DamagedChunk(ValueError):
+    """A chunk header that does not lead to another chunk."""
+
+
 class ChunkReader(object):
     """The chunk reader class for decoding the byte arrays."""
     def __init__(self, name=None):
@@ -874,19 +885,34 @@ class ChunkReader(object):
                 chunk.set_meta_data(data)
                 return [chunk]
         while offset < len(data):
-            offset, chunk = self.get_next_chunk(superid, data, offset, level,
-                                                len(chunks), conReader, primReader)
+            try:
+                offset, chunk = self.get_next_chunk(superid, data, offset, level,
+                                                    len(chunks), conReader, primReader)
+            except DamagedChunk as exc:
+                # The next chunk cannot be located; keep those before it.
+                note("File", "damaged data in %s: %s; the remaining %d of its %d bytes are skipped"
+                     % ("stream '%s'" % self.name if level == 0 else "a nested chunk", exc,
+                        len(data) - offset, len(data)), node="")
+                break
             chunks.append(chunk)
         return chunks
 
     def get_next_chunk(self, superid, data, offset, level, number, conReader, primReader):
         header = 6
+        if len(data) - offset < header:
+            raise DamagedChunk("the last chunk header is cut off")
         typ, siz = struct.unpack("<Hi", data[offset:offset + header])
         chunksize = siz & UNKNOWN_SIZE
         if (siz == 0):
+            if len(data) - offset < header + 8:
+                raise DamagedChunk("the last chunk header is cut off")
             siz, = struct.unpack("<q", data[offset + header:offset + header + 8])
             header += 8
             chunksize = siz & MAXFILE_SIZE
+        # The size counts the header. Zero-filled data would otherwise be read
+        # as an endless run of empty chunks at the same offset.
+        if chunksize < header:
+            raise DamagedChunk("a chunk of type 0x%04X has the size %d" % (typ, chunksize))
         if (siz < 0):
             chunk = conReader(superid, typ, level, number, chunksize, data, primReader)
         else:
@@ -2557,7 +2583,7 @@ def get_position(pos):
             position = mathutils.Vector(get_bezier_floats(pos))
         elif (uid == 0x2008):  # Bezier Position
             position = mathutils.Vector(pos.get_first(0x2503).data)
-        elif (uid == 0x442312):  # TCB Position
+        elif (uid in (0x442312, LINEAR_POSITION)):  # TCB Position, Linear Position
             position = mathutils.Vector(pos.get_first(0x2503).data)
         elif (uid == 0x4B4B1002):  # Position List
             refs = get_references(pos)
@@ -2577,7 +2603,7 @@ def get_rotation(pos):
                 note("Controller", "unknown Euler axis order %d; using XYZ" % order)
             if len(rot) >= 3:
                 rotation = euler_quaternion(rot[:3], order)
-        elif (uid == 0x442313):  # TCB Rotation
+        elif (uid in (0x442313, LINEAR_ROTATION)):  # TCB Rotation, Linear Rotation
             rot = pos.get_first(0x2504).data
             rotation = max_quaternion(rot)
         elif (uid == MATRIX_ROT):  # Rotation Wire
@@ -2630,6 +2656,53 @@ def get_scale_matrix(pos):
             if refs:
                 return get_scale_matrix(refs[0])
     return max_scale_matrix(values)
+
+
+def unwrap_transform(prs):
+    """(controller with a node's saved transform, link target nodes).
+
+    An IK joint or goal keeps its pose in the PRS controller at reference 1,
+    in the space of the parent node. A Link Constraint has its own at
+    reference 0, in the space of the link target, which takes the place of
+    the parent; the targets are referenced by its ParamBlock2 (reference 2).
+    Any other controller is returned as it is. The list of targets is empty
+    without a Link Constraint.
+    """
+    targets = []
+    seen = set()
+    while prs is not None and id(prs) not in seen:
+        seen.add(id(prs))
+        uid = get_guid(prs)
+        if uid in {IK_CONTROL, IK_CHAIN_CONTROL, SPLINE_IK_CHAIN}:
+            slot = 1
+        elif uid == LINK_CONSTRAINT:
+            slot = 0
+        else:
+            break
+        refs = get_references(prs)
+        if uid == LINK_CONSTRAINT and not targets and len(refs) > 2:
+            targets = [ref for ref in get_references(refs[2]) if ref is not None and get_super_id(ref) == 0x1]
+        prs = refs[slot] if len(refs) > slot else None
+    return prs, targets
+
+
+def link_parent(node, parent, targets):
+    """The node to place ``node`` under: its link target, else its parent."""
+    if not targets:
+        return parent
+    # MAX refuses a link to one of the node's own descendants; a damaged file may not.
+    ancestor = targets[0]
+    seen = set()
+    while ancestor is not None and id(ancestor) not in seen:
+        if ancestor is node:
+            note("Controller", "Link Constraint to a node below it ignored: '%s'" % get_node_name(targets[0]))
+            return parent
+        seen.add(id(ancestor))
+        linked = unwrap_transform(get_matrix_mesh_material(ancestor)[0])[1]
+        ancestor = linked[0] if linked else get_node_parent(ancestor)
+    first = "the first of its %d link targets," % len(targets) if len(targets) > 1 else "its link target"
+    note("Controller", "Link Constraint: placed under %s '%s'" % (first, get_node_name(targets[0])))
+    return targets[0]
 
 
 def create_matrix(prc):
@@ -5616,9 +5689,10 @@ def create_object(context, settings, node, transform):
     parent = get_node_parent(node)
     nodename = get_node_name(node)
     max_report.set_node(nodename)
-    prs, msh, mat, lyr = get_matrix_mesh_material(node)
+    controller, msh, mat, lyr = get_matrix_mesh_material(node)
+    prs, link_targets = unwrap_transform(controller)
     # Kept first, so children stay in place even if this object fails.
-    parent_dict[node] = parent
+    parent_dict[node] = link_parent(node, parent, link_targets)
     matrix_dict[node] = create_matrix(prs)
     p_mtx = object_offset(node) if transform else None
     # Instances reference the same object; with the same material and object
@@ -5640,6 +5714,8 @@ def create_object(context, settings, node, transform):
         refs = get_references(prs)
         if refs and refs[0] is not None:
             target_dict[node] = refs[0]
+    if created and get_guid(controller) in {IK_CONTROL, IK_CHAIN_CONTROL, SPLINE_IK_CHAIN}:
+        ik_nodes.append(nodename)
     return nodename, created
 
 
@@ -5650,7 +5726,7 @@ def import_animations(context, settings, imported_nodes, animation_options):
     action_builder = ActionBuilder("%s|MAX" % Path(settings[0]).stem)
     unsupported = set()
     for node, nodename, objects in imported_nodes:
-        prs = get_matrix_mesh_material(node)[0]
+        prs = unwrap_transform(get_matrix_mesh_material(node)[0])[0]
         uid = get_guid(prs)
         if uid in BIPED_CONTROLS | {0x3011}:
             unsupported.add(get_cls_name(prs))
@@ -5755,6 +5831,9 @@ def make_scene(context, settings, mscale, transform, parent, animation_options):
                 note("Error", "import failed: %s" % exc, node=get_node_name(chunk))
 
     max_report.set_node(None)
+    if ik_nodes:
+        note("Controller", "IK is not evaluated; %d node(s) keep their saved pose and keys: %s"
+             % (len(ik_nodes), ", ".join(ik_nodes)), node="")
     if import_options.get("use_layers", True):
         assign_layers(context, imported_nodes)
     mark_group_heads(imported_nodes)
@@ -5867,6 +5946,8 @@ def finalize_cameras(objects, mscale):
 def read_scene(context, maxfile, settings, mscale, transform, animation_options):
     global SCENE_LIST, META_DATA
     SCENE_LIST = read_chunks(maxfile, 'Scene', SceneChunk)
+    if not SCENE_LIST or not getattr(SCENE_LIST[0], 'children', None):
+        raise ValueError("the Scene stream holds no readable data: %s" % settings[0])
     META_DATA = read_meta_data(maxfile, settings[0])
     make_scene(context, settings, mscale, transform, SCENE_LIST[0], animation_options)
     # For debug: Print directory
@@ -5917,7 +5998,7 @@ def reset_file_state():
     Several of these tables use id() of a chunk, which Python reuses once the
     file is released, so they must not outlive it.
     """
-    for table in (parent_dict, matrix_dict, target_dict, face_sources, camera_sources, offset_dict,
+    for table in (parent_dict, matrix_dict, target_dict, ik_nodes, face_sources, camera_sources, offset_dict,
                   instance_meshes, edit_mesh_outputs, material_slot_maps, live_modifiers, hidden_edges, mesh_selections, unordered_meshes,
                   decoded_materials, xref_scenes, xref_meshes, xref_stack):
         table.clear()

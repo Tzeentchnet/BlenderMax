@@ -11,8 +11,9 @@ last column says. **Partly** means you get something usable that differs from
 ## The biggest gaps
 
 - **Biped animation** is not decoded. Biped parts are helpers without movement.
-- **IK and constraints** are not evaluated. A node whose whole transform is
-  controlled by IK or a Link Constraint lands on its parent's origin, and
+- **IK and most constraints** are not evaluated. IK joints keep their saved pose
+  and keys. A node with a position, path, orientation or look-at constraint can
+  end up in the wrong place, and
   [the report does not say so](#losses-the-report-does-not-mention).
 - **Most modifiers outside the list below** (Bend, FFD, Taper, Noise, Displace,
   Flex, Projection and so on) are not applied, and neither are the
@@ -33,7 +34,7 @@ last column says. **Partly** means you get something usable that differs from
 | Scenes from before 3ds Max 3 up to 2019 | Yes | Most test scenes come from 3ds Max 3 to 2011 |
 | Scenes from releases after 2019 | Untested | Nothing blocks them, but no such scene was available |
 | Scenes saved with compression | Yes | Recognized by the gzip header 3ds Max writes. Another header would not be recognized |
-| Damaged scenes | Partly | Damaged Editable Poly faces and a cut-off directory are survived. A file without a readable header or `Scene` stream is refused |
+| Damaged scenes | Partly | Damaged Editable Poly faces, a cut-off directory and zero-filled parts are survived: the rest of the damaged chunk or stream is skipped, and the report names the loss. A file without a readable header or `Scene` stream is refused |
 | `.3ds`, `.fbx`, `.chr`, `.mat` | No | |
 | Writing `.max` files | No | BlenderMax only imports |
 
@@ -172,11 +173,12 @@ Only the movement of nodes and Morpher weights are imported.
 | Position XYZ, Euler XYZ, Scale XYZ | Yes | With Bezier Float curves. Another kind of float controller (such as Noise or TCB Float) gives only its current value |
 | Weighted handles | Partly | On Bezier Float keys, not on Bezier Position and Scale keys |
 | TCB rotation over more than one turn | Partly | Takes the shortest way |
-| Linear Position and Linear Rotation | Partly | The movement is read, the node's resting place is not, so the node is displaced |
+| Linear Position and Linear Rotation | Yes | |
 | Position, Rotation and Scale lists | Partly | Only the first controller of the list, whatever its weight. An animated Scale List is not read |
 | Look At controller | Partly | A Track To constraint on cameras and lights. Other objects keep their position, but not their rotation. Roll is ignored |
 | Position, Path, Orientation, LookAt and other constraints, Spring, Noise, scripts and expressions | No | The value counts as zero, or as no rotation |
-| IK, Spline IK, Link Constraint | No | The node loses its whole transform |
+| IK, Spline IK | Partly | Joints keep their saved pose and their own keys. IK is not solved, so movement that comes only from the goal is lost, and a joint can be off where the goal has moved since. Goals are not imported |
+| Link Constraint | Partly | The node becomes a child of its link target, so it follows it. Its place in the 3ds Max hierarchy is not kept, and only the first of several link targets is used |
 | Biped | No | A Physique mesh is posed as it was when Physique was applied |
 | Visibility, materials, modifiers and other animated values | No | |
 | Motion Mixer, motion flow, animation layers | No | |
@@ -197,8 +199,7 @@ out. These losses are silent, so check for them if a scene looks wrong:
 
 | You see | Because |
 |---|---|
-| Bones or parts collapsed onto their parent's origin | Their transform is an IK, Spline IK or Link Constraint controller |
-| An object at its parent's origin, or without rotation | Its position or rotation is a constraint, Spring, script, or Linear controller |
+| An object at its parent's origin, or without rotation | Its position or rotation is a constraint, Spring or script |
 | An object that ignores a constraint | The constraint is not the first entry of its controller list |
 | A mesh with a Look At controller that points the wrong way | The rotation is applied to cameras and lights only |
 | A helper or space warp that is missing | Only Dummy, Point, bones and markers are imported |

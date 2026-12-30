@@ -236,9 +236,11 @@ confirmed for node transform/object/material/layer slots.
 Researchers extending the decoder should preserve these invariants:
 
 1. Bounds-check every count against the bytes remaining.
-2. Reject a chunk whose declared size cannot advance the input offset. The
-   current reader does not do this yet: a chunk header made of zero bytes keeps
-   it at the same offset, so a damaged stream can hang it.
+2. Reject a chunk whose declared size cannot advance the input offset. The size
+   counts the header, so a smaller one is damage; zero-filled data would
+   otherwise read as an endless run of empty chunks. BlenderMax ends the sequence
+   there, keeps the chunks before it and reports the loss. None of 1,221 intact
+   scenes contains such a chunk.
 3. Keep unknown payloads as bytes.
 4. Resolve class IDs before assigning class-specific meaning to a Scene chunk.
 5. Detect reference cycles while traversing object graphs.

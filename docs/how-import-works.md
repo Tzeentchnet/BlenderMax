@@ -83,6 +83,10 @@ chunks. `ChunkReader` turns the stream into that tree, unpacking it first when
 it is gzip-compressed. A few chunk types are decoded right away as text, integers
 or floats; everything else stays as bytes until a decoder asks for it.
 
+A chunk whose size cannot be right, as in a zero-filled part of a damaged file,
+ends the sequence it is in. The chunks before it are kept, and the report says
+how many bytes were skipped.
+
 ### 4. Identify the classes
 
 In the `Scene` stream a chunk's type is only an index into this file's own class
@@ -107,7 +111,9 @@ references that matter here:
 
 For each node, `create_object()`:
 
-1. remembers its parent and its local transform;
+1. remembers its parent and its local transform. An IK joint uses the pose saved
+   in its IK controller, and a node with a Link Constraint gets its link target
+   as its parent;
 2. reads the object offset (the difference between the pivot and the geometry);
 3. reuses an existing Blender mesh when another node has the same object,
    material and offset, which is how MAX instances stay linked;
@@ -288,7 +294,8 @@ These are useful in scripts, or to find imported data again:
 
 | Problem | What happens |
 |---|---|
-| Not an OLE file, or no `Scene` stream | That file fails; other selected files are still imported |
+| Not an OLE file, or no readable `Scene` stream | That file fails; other selected files are still imported |
+| Damaged or zero-filled data in a stream | The rest of the damaged chunk or stream is skipped and the loss is reported; everything else is imported |
 | One node raises an error | The node is left out and reported; the rest is imported |
 | A modifier raises an error | The object keeps the mesh the modifiers below it made |
 | Damaged Editable Poly face list | The faces before the damage are kept, and the loss is reported |

@@ -475,6 +475,64 @@ def poly_faces(*faces):
     return data
 
 
+class DamagedStreamTests(unittest.TestCase):
+    """A chunk that leads nowhere ends its sequence; the chunks before it are kept."""
+
+    def setUp(self):
+        max_report.clear()
+
+    tearDown = setUp
+
+    @staticmethod
+    def chunk(types, payload, container=False):
+        size = len(payload) + 6
+        return struct.pack("<HI", types, size | (0x80000000 if container else 0)) + payload
+
+    def read(self, data):
+        chunks = import_max.ChunkReader("Test").get_chunks(
+            None, data, 1, import_max.ContainerChunk, import_max.ByteArrayChunk)
+        return [chunk.types for chunk in chunks], chunks
+
+    def notes(self):
+        return [text for _file, _node, category, text in max_report.entries() if category == "File"]
+
+    def test_zero_filled_tail_ends_the_stream(self):
+        types, _ = self.read(self.chunk(0x10, b"abcd") + self.chunk(0x20, b"") + bytes(4096))
+        self.assertEqual(types, [0x10, 0x20])
+        self.assertEqual(len(self.notes()), 1)
+        self.assertIn("a chunk of type 0x0000 has the size 0", self.notes()[0])
+        self.assertIn("the remaining 4096 of its 4112 bytes", self.notes()[0])
+
+    def test_damage_inside_a_container_keeps_the_chunks_after_it(self):
+        damaged = self.chunk(0x30, self.chunk(0x31, b"ok") + bytes(64), container=True)
+        types, chunks = self.read(damaged + self.chunk(0x40, b"next"))
+        self.assertEqual(types, [0x30, 0x40])
+        self.assertEqual([child.types for child in chunks[0].children], [0x31])
+        self.assertEqual(len(self.notes()), 1)
+
+    def test_sizes_smaller_than_the_header_are_damage(self):
+        for header in (struct.pack("<Hi", 1, 5), struct.pack("<HI", 1, 0x80000000),
+                       struct.pack("<Hiq", 1, 0, 13)):
+            with self.subTest(header=header.hex()):
+                max_report.clear()
+                self.assertEqual(self.read(self.chunk(0x10, b"") + header + bytes(32))[0], [0x10])
+                self.assertEqual(len(self.notes()), 1)
+
+    def test_cut_off_header_is_damage(self):
+        for tail in (b"\x01", b"\x01\x00\x20\x00\x00", bytes(6), bytes(13)):
+            with self.subTest(length=len(tail)):
+                max_report.clear()
+                self.assertEqual(self.read(self.chunk(0x10, b"") + tail)[0], [0x10])
+                self.assertIn("cut off", self.notes()[0])
+
+    def test_valid_empty_and_64_bit_chunks_are_read(self):
+        wide = struct.pack("<Hiq", 0x50, 0, 14 + 3) + b"xyz"
+        types, chunks = self.read(self.chunk(0x10, b"") + wide + self.chunk(0x60, b"", container=True))
+        self.assertEqual(types, [0x10, 0x50, 0x60])
+        self.assertEqual(chunks[1].data, b"xyz")
+        self.assertEqual(self.notes(), [])
+
+
 class EditablePolyVertexTests(unittest.TestCase):
     QUAD = ((0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (1.0, 1.0, 0.0), (0.0, 1.0, 0.0))
 

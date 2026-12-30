@@ -2030,6 +2030,153 @@ class HierarchyTests(unittest.TestCase):
         self.assert_world(objects, mscale)
 
 
+class TransformWrapperTests(unittest.TestCase):
+    """IK and Link Constraint controllers hold the node's saved transform inside."""
+
+    def setUp(self):
+        import_max.reset_file_state()
+        max_report.clear()
+        self.nodes = []
+        self.root = Node(0x2000)
+
+    def tearDown(self):
+        import_max.reset_file_state()
+        max_report.clear()
+        for obj in list(bpy.data.objects):
+            bpy.data.objects.remove(obj)
+
+    @staticmethod
+    def prs(x, y=0.0, z=0.0):
+        position = Node(0x01, [Node(0x2503, data=(x, y, z))], guid=0x2008)
+        return Node(0x02, guid=0x2005, refs=[position, None, None])
+
+    @staticmethod
+    def ik(prs, guid=None):
+        return Node(0x03, guid=guid or import_max.IK_CONTROL, refs=[Node(0x04), prs, None, None])
+
+    @staticmethod
+    def link(prs, *targets):
+        return Node(0x05, guid=import_max.LINK_CONSTRAINT, refs=[prs, None, Node(0x06, refs=targets)])
+
+    def node(self, name, controller, parent=None, helper=True):
+        index = self.nodes.index(parent) if parent is not None else 0xFFFFFFFF
+        dummy = Node(0x07, guid=import_max.DUMMY, super_id=0x50) if helper else None
+        node = Node(0x0001, [Node(0x0960, data=u32(index) + u32(0)), Node(0x0962, data=name)],
+                    super_id=0x1, refs=[controller, dummy, None, None])
+        self.nodes.append(node)
+        self.root.children.append(node)
+        return node
+
+    def make_scene(self, mscale=None):
+        from mathutils import Matrix
+
+        with ExitStack() as stack:
+            stub_chunk_access(stack)
+            stack.enter_context(patch.object(import_max, "SceneChunk", Node))
+            stack.enter_context(patch.object(import_max, "SCENE_LIST", [self.root], create=True))
+            import_max.make_scene(bpy.context, ("scene.max", {'EMPTY'}, False, None), mscale or Matrix(), True,
+                                  self.root, {"enabled": False})
+        bpy.context.view_layer.update()
+
+    def assert_at(self, name, expected):
+        for got, want in zip(bpy.data.objects[name].matrix_world.translation, expected, strict=True):
+            self.assertAlmostEqual(got, want, places=5, msg=name)
+
+    def report(self):
+        return [(node, text) for _file, node, category, text in max_report.entries() if category == "Controller"]
+
+    def test_ik_joints_keep_their_saved_pose(self):
+        hip = self.node("Hip", self.ik(self.prs(1.0)))
+        knee = self.node("Knee", self.ik(self.prs(2.0)), hip)
+        self.node("Foot", self.prs(3.0), knee)
+        self.make_scene()
+        self.assert_at("Hip", (1.0, 0.0, 0.0))
+        self.assert_at("Knee", (3.0, 0.0, 0.0))
+        self.assert_at("Foot", (6.0, 0.0, 0.0))
+        self.assertEqual(self.report(), [
+            ("", "IK is not evaluated; 2 node(s) keep their saved pose and keys: Hip, Knee")])
+
+    def test_children_of_a_goal_without_an_object_keep_their_place(self):
+        for guid in (import_max.IK_CHAIN_CONTROL, import_max.SPLINE_IK_CHAIN):
+            with self.subTest(guid=hex(guid)):
+                self.setUp()
+                goal = self.node("Goal", self.ik(self.prs(0.0, 5.0), guid), helper=False)
+                self.node("Heel", self.prs(1.0), goal)
+                with patch.object(import_max, "create_mesh", side_effect=self.only_helpers(import_max.create_mesh)):
+                    self.make_scene()
+                self.assert_at("Heel", (1.0, 5.0, 0.0))
+                self.assertEqual(self.report(), [])
+                self.tearDown()
+
+    @staticmethod
+    def only_helpers(create_mesh):
+        def create(context, settings, node, msh, *args):
+            return create_mesh(context, settings, node, msh, *args) if msh is not None else ([], 0)
+        return create
+
+    def test_linked_node_sits_in_the_space_of_its_target(self):
+        from mathutils import Matrix
+
+        base = self.node("Base", self.prs(100.0))
+        # Stored before its target, as in real files.
+        ring = self.node("Ring", None, base)
+        target = self.node("Actor", self.prs(0.0, 10.0))
+        ring.refs[0] = self.link(self.prs(0.0, 0.0, 2.0), target)
+        self.node("Mesh", self.prs(1.0), ring)
+        self.make_scene(Matrix.Scale(0.5, 4))
+        self.assert_at("Ring", (0.0, 5.0, 1.0))
+        self.assert_at("Mesh", (0.5, 5.0, 1.0))
+        self.assertIs(bpy.data.objects["Ring"].parent, bpy.data.objects["Actor"])
+        self.assertEqual(self.report(), [("Ring", "Link Constraint: placed under its link target 'Actor'")])
+        # It follows the target, not the parent.
+        bpy.data.objects["Actor"].location.z += 4.0
+        bpy.context.view_layer.update()
+        self.assert_at("Ring", (0.0, 5.0, 5.0))
+
+    def test_link_inside_an_ik_goal(self):
+        target = self.node("Foot", self.prs(0.0, 0.0, 7.0))
+        self.node("Goal", self.ik(self.link(self.prs(1.0), target), import_max.IK_CHAIN_CONTROL))
+        self.make_scene()
+        self.assert_at("Goal", (1.0, 0.0, 7.0))
+
+    def test_later_link_targets_are_reported(self):
+        first = self.node("First", self.prs(1.0))
+        second = self.node("Second", self.prs(2.0))
+        self.node("Box", self.link(self.prs(0.0, 1.0), first, second))
+        self.make_scene()
+        self.assert_at("Box", (1.0, 1.0, 0.0))
+        self.assertEqual(self.report(), [
+            ("Box", "Link Constraint: placed under the first of its 2 link targets, 'First'")])
+
+    def test_link_without_a_target_stays_under_the_parent(self):
+        base = self.node("Base", self.prs(3.0))
+        self.node("Box", self.link(self.prs(1.0)), base)
+        self.make_scene()
+        self.assert_at("Box", (4.0, 0.0, 0.0))
+
+    def test_link_to_an_own_descendant_is_ignored(self):
+        box = self.node("Box", None)
+        lid = self.node("Lid", self.prs(1.0), box)
+        box.refs[0] = self.link(self.prs(5.0), lid)
+        self.make_scene()
+        self.assert_at("Box", (5.0, 0.0, 0.0))
+        self.assert_at("Lid", (6.0, 0.0, 0.0))
+        self.assertEqual(self.report(), [("Box", "Link Constraint to a node below it ignored: 'Lid'")])
+
+    def test_links_to_each_other_do_not_form_a_loop(self):
+        first = self.node("First", None)
+        second = self.node("Second", self.link(self.prs(1.0), first))
+        first.refs[0] = self.link(self.prs(2.0), second)
+        self.make_scene()
+        self.assertIsNone(bpy.data.objects["First"].parent)
+        self.assertIsNone(bpy.data.objects["Second"].parent)
+
+    def test_wrapper_without_a_controller_is_an_identity(self):
+        self.node("Bone", self.ik(None))
+        self.make_scene()
+        self.assert_at("Bone", (0.0, 0.0, 0.0))
+
+
 class SharedMaterialTests(unittest.TestCase):
     """Blender materials are shared only when name and content agree."""
 
@@ -2095,6 +2242,11 @@ class LoadTests(unittest.TestCase):
         self.assertEqual((result, seen), ({'FINISHED'}, ["a.max", "bad.max", "b.max"]))
         self.assertTrue(any("1 of 3 MAX files failed: broken" in text for _, text in reports))
         self.assertEqual(import_max.parent_dict, {})
+
+    def test_scene_stream_without_chunks_is_an_error(self):
+        with patch.object(import_max, "read_chunks", return_value=[]), \
+                self.assertRaisesRegex(ValueError, "no readable data"):
+            import_max.read_scene(bpy.context, None, ("zero.max",), None, True, {})
 
     def test_only_failures_cancel_the_import(self):
         result, reports = self.load(("bad.max",), ValueError("broken"))

@@ -133,8 +133,10 @@ The current static decoder recognizes:
 |---|---:|---|
 | Position | `0x2008` | Bezier Position; value in `0x2503` |
 | Position | `0x442312` | TCB Position; value in `0x2503` |
+| Position | `0x2002` | Linear Position; value in `0x2503` |
 | Rotation | `0x2012` | Euler XYZ |
 | Rotation | `0x442313` | TCB Rotation; quaternion in `0x2504` |
+| Rotation | `0x2003` | Linear Rotation; quaternion in `0x2504` |
 | Scale | `0x2010` | Bezier Scale |
 | Scale | `0x442315` | TCB Scale/Zoom |
 | Scale | `0x2004` | Linear Scale |
@@ -156,34 +158,52 @@ evaluated at the current tick reproduce these cached values exactly, including
 two scenes saved with the time slider at the end of the animation. Animation
 samples are therefore rebased from the curve value at the current tick.
 
+### IK and Link Constraint
+
+These whole-transform controllers wrap an ordinary PRS controller. BlenderMax
+does not solve IK or evaluate the link, but it reads that controller:
+
+| Class ID | Controller | PRS controller | Its space |
+|---:|---|---|---|
+| `0x717F99A40E6F5815` | IKControl (a joint) | Reference 1 | Parent node |
+| `0x008A4FD978724378` | IKChainControl (a goal) | Reference 1 | Parent node |
+| `0x692D0DD721C71167` | SplineIKChain (a goal) | Reference 1 | Parent node |
+| `0xAABE8601873FE764` | Link Constraint | Reference 0 | Link target |
+
+They can be nested: one goal holds a Link Constraint in place of the PRS
+controller.
+
+**IK joints: confirmed.** An IKChainControl references its last joint at 2 and
+its first joint at 4, which gives an independent check, because a solved chain
+puts its last joint on the goal. In 45 scenes, 245 of the 326 chains with both
+joints do so with the saved poses: 183 within 0.1% of the length of the chain
+and 62 within 5%. In 75 of the other 81, the goal, the joints or their parents
+are animated, constrained or in a controller list, so the saved pose and the goal
+can differ; 6 are unexplained. Where joints have keys, the last joint follows the
+goal over time in 21 of 31 chains, and the curves equal the cached value at the
+current tick for all 135 tracks compared. Where only the goal has keys, the joints
+stand still.
+
+**Link Constraint: observed** on 32 constraints in 3 scenes, all with one target.
+Reference 2 is a ParamBlock2 that references the target nodes; its parameter 2
+looks like the list of start times. The PRS controller is relative to the target,
+not to the parent. In one scene the constraint drives an IK goal: read relative to
+the target, the goal sits exactly on the last joint of the solved chain, and
+relative to the parent it is half a chain length away. BlenderMax makes the node a
+child of its target. What the transform is relative to with several targets, or
+with a link to the world, is **unknown**; the first target is used, and without
+one the node stays under its parent.
+
 ### Controllers that are not decoded
 
 These classes were found on nodes in local scenes. BlenderMax does not evaluate
-them, except for the keys of the two Linear ones, and the import report does not
-mention them. The class names come from the
+them, and the import report does not mention them. The class names come from the
 files' own class tables; the reference layouts are **observed** and have not been
-checked with controlled files.
-
-Whole-transform controllers. The node gets an identity transform, so it lands on
-its parent's origin:
-
-| Class ID | Controller | Observed references |
-|---:|---|---|
-| `0x717F99A40E6F5815` | IKControl | 0: ParamBlock2, 1: PRS controller |
-| `0x008A4FD978724378` | IKChainControl | |
-| `0x692D0DD721C71167` | SplineIKChain | |
-| `0xAABE8601873FE764` | Link Constraint | 0: PRS controller, 2: ParamBlock2 |
-
-The PRS controllers inside IKControl and Link Constraint are ordinary ones that
-BlenderMax can read. Whether they hold the node's evaluated pose is
-**unverified**.
-
-Component controllers. The position counts as zero and the rotation as none:
+checked with controlled files. The position counts as zero and the rotation as
+none:
 
 | Class ID | Controller | Observed layout |
 |---:|---|---|
-| `0x2002` | Linear Position | Static value in `0x2503`. Its keys (`0x2513`) are read, the static value is not |
-| `0x2003` | Linear Rotation | Static quaternion in `0x2504`. Its keys (`0x2514`) are read, the static value is not |
 | `0x2011` | Path Constraint | |
 | `0x2019` | Position Constraint | Reference 0: ParamBlock2; `0x1001` to `0x1003` hold 12 bytes each |
 | `0x2020` | Orientation Constraint | Reference 0: ParamBlock2; `0x1001` to `0x1003` hold 16 bytes each |
@@ -392,11 +412,11 @@ Structure observed so far (format versions 2, 5, 6, 9 and 10):
 
 ## Research priorities
 
-1. Find where IK, Spline IK and Link Constraint nodes keep their evaluated
-   transform, starting with the PRS controller in their references.
-2. Establish active-controller selection rules for list controllers.
-3. Decode the position, orientation, path and look-at constraints and their
+1. Establish active-controller selection rules for list controllers.
+2. Decode the position, orientation, path and look-at constraints and their
    target references.
+3. Solve IK chains whose movement comes only from the goal, and establish how a
+   Link Constraint with several targets is stored.
 4. Decode and validate weighted handle lengths on vector Bezier keys.
 5. Preserve TCB rotation relative angle-axis and multi-revolution segments.
 6. Characterize Biped subanimation framing with controlled synthetic files.
