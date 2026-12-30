@@ -4,8 +4,8 @@
 
 
 __author__ = "BlenderMax contributors; Sebastian Sille; Jens M. Plonka; Philippe Lagadec"
-__version__ = "2.4.0"
-__date__ = "29 Dec 2026"
+__version__ = "2.4.1"
+__date__ = "30 Dec 2026"
 
 
 _needs_reload = "bpy" in locals()
