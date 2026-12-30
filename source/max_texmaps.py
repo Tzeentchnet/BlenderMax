@@ -431,15 +431,16 @@ def add_bump(shader, image, amount):
     return texture
 
 
-# Height of the nodes of a number input, relative to the Principled BSDF.
-NUMBER_ROWS = {"Alpha": 250, "Roughness": -250, "Specular IOR Level": -500}
+# Height of the nodes of a mapped input, relative to the Principled BSDF.
+INPUT_ROWS = {"Alpha": 250, "Metallic": 0, "Roughness": -250, "Specular IOR Level": -500,
+              "Emission Color": -1650, "Emission Strength": -1950}
 
 
-def add_number_image(shader, name, image):
-    """An image node for the number input ``name``, to link with ``link_number``."""
+def add_input_image(shader, name, image):
+    """An image node for the input ``name``, to link with ``link_number`` or ``link_color``."""
     bsdf = shader.node_principled_bsdf
     node = _node(shader.material.node_tree.nodes, "MAX %s Map" % name, 'ShaderNodeTexImage',
-                 (bsdf.location.x - 600, bsdf.location.y + NUMBER_ROWS[name]))
+                 (bsdf.location.x - 600, bsdf.location.y + INPUT_ROWS[name]))
     node.image = image
     return node
 
@@ -454,13 +455,29 @@ def link_number(shader, name, image_node, alpha=False, factor=1.0, offset=0.0):
     socket = image_node.outputs['Alpha' if alpha else 'Color']
     if (factor, offset) != (1.0, 0.0):
         scale = _node(tree.nodes, "MAX " + name, 'ShaderNodeMath',
-                      (bsdf.location.x - 250, bsdf.location.y + NUMBER_ROWS[name]))
+                      (bsdf.location.x - 250, bsdf.location.y + INPUT_ROWS[name]))
         scale.operation = 'MULTIPLY_ADD'
-        scale.use_clamp = True
+        scale.use_clamp = name != "Emission Strength"  # the only number that may exceed 1
         scale.inputs[1].default_value = factor
         scale.inputs[2].default_value = offset
         tree.links.new(socket, scale.inputs[0])
         socket = scale.outputs[0]
+    tree.links.new(socket, bsdf.inputs[name])
+
+
+def link_color(shader, name, image_node, amount=1.0, color=(0.0, 0.0, 0.0)):
+    """Drive the color input ``name`` with the image, mixed with ``color`` by ``amount``."""
+    tree = shader.material.node_tree
+    bsdf = shader.node_principled_bsdf
+    socket = image_node.outputs['Color']
+    if amount < 1.0:
+        mix = _node(tree.nodes, "MAX " + name, 'ShaderNodeMix',
+                    (bsdf.location.x - 250, bsdf.location.y + INPUT_ROWS[name]))
+        mix.data_type = 'RGBA'
+        mix.inputs[0].default_value = amount
+        mix.inputs[6].default_value = (*color, 1.0)
+        tree.links.new(socket, mix.inputs[7])
+        socket = mix.outputs[2]
     tree.links.new(socket, bsdf.inputs[name])
 
 

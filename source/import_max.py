@@ -1650,6 +1650,7 @@ class MapSlots(NamedTuple):
     """Texmaps slots of a Standard material; None for a map the shader does not have."""
 
     diffuse: int = 1
+    metal: int | None = None
     level: int | None = 3
     gloss: int = 4
     self_illum: int | None = 5
@@ -1663,7 +1664,7 @@ SHADER_SLOTS = {
     SHADER_OREN_NAYAR_BLINN: MapSlots(level=4, gloss=3, bump=10),
     SHADER_TRANSLUCENT: MapSlots(level=4, gloss=3, bump=10),
     SHADER_ANISOTROPIC: MapSlots(level=4, gloss=5, self_illum=8, opacity=9, bump=11),
-    SHADER_STRAUSS: MapSlots(diffuse=0, level=None, gloss=1, self_illum=None, opacity=3, bump=5),
+    SHADER_STRAUSS: MapSlots(diffuse=0, metal=2, level=None, gloss=1, self_illum=None, opacity=3, bump=5),
 }
 # Before the shaders, the slots followed the ID_ constants of the SDK.
 LEGACY_SLOTS = MapSlots(level=4, gloss=3)
@@ -1717,21 +1718,71 @@ def set_self_illumination(material, use_color, amount, color):
 def set_standard_self_illumination(material, texmaps, slots, shader, parameter):
     """Self-illumination of a Standard material with a ParamBlock2 shader."""
     ids = SELF_ILLUM_IDS.get(get_guid(shader))
-    if ids is None or skip_self_illumination_map(texmaps, slots.self_illum):
+    if ids is None:
         return
     values = max_texmaps.paramblock2_params(parameter)
     use_color, amount, color = (values.get(index) for index in ids)
+    if set_self_illumination_map(material, texmaps, slots.self_illum, use_color, amount, color):
+        return
     if use_color is not None and (color if use_color else amount) is None:
         note("Material", "animated self-illumination is not imported")
     set_self_illumination(material, use_color, amount, color)
 
 
-def skip_self_illumination_map(texmaps, slot):
-    """True, with a note, when a map replaces the self-illumination values."""
-    if get_texmap_slot(texmaps, slot) is None:
+def set_self_illumination_map(material, texmaps, slot, use_color, amount, color):
+    """Self-illumination of a Standard material with a map; False when there is none.
+
+    The map replaces the color or, with "use color" off, the amount of the
+    diffuse color, by the amount of its slot.
+    """
+    texmap = get_texmap_slot(texmaps, slot)
+    mix = min(get_texmap_amount(texmaps, slot), 1.0) if texmap is not None else 0.0
+    if mix <= 0.0:
         return False
-    note("Material", "self-illumination map is not imported; the material does not glow")
+    info = texmap_info(texmap)
+    path = texmap_path(info)
+    if path is None:
+        note("Material", "self-illumination map is not imported; the material does not glow")
+        return True
+    amount = amount or 0.0
+    if use_color:
+        key = 'emitmap'
+        material.set(key, path)
+        material.set('emissive', color)
+        material.set('emission_strength', 1.0)
+    else:
+        key = 'glowmap'
+        if not set_number_map(material, key, path, info.mono):
+            set_self_illumination(material, use_color, amount + (1.0 - amount) * mix, color)
+            return True
+        material.set('emissive', material.get('diffuse', (0.8, 0.8, 0.8)))
+        material.set('emission_strength', amount)
+        material.set('emission_from_base', True)
+    material.set(key + '_amount', mix)
+    set_placement(material, key, info)
     return True
+
+
+def get_map_image(texmap):
+    """(path, number channel) of a renderer material's map; the path is None if it is not read."""
+    info = texmap_info(texmap)
+    return texmap_path(info) or get_legacy_bitmap_path(texmap), info and info.mono
+
+
+def set_emission_maps(material, weight_map, color_map):
+    """Let maps replace the weight and the color of an emission that is set already.
+
+    A map is None or what ``get_map_image`` returns. One that is not read
+    leaves the material dark, as its value would be the wrong one.
+    """
+    if any(found is not None and found[0] is None for found in (weight_map, color_map)):
+        note("Material", "emission map is not imported; the material does not glow")
+        material.set('emission_strength', 0.0)
+        return
+    if weight_map is not None and set_number_map(material, 'glowmap', *weight_map):
+        material.set('glowmap_scale', material.get('emission_strength'))
+    if color_map is not None:
+        material.set('emitmap', color_map[0])
 
 
 def get_standard_material(refs):
@@ -1763,6 +1814,24 @@ def get_standard_material(refs):
     return material
 
 
+def set_metalness_map(material, found):
+    """Let a map, given as for ``set_emission_maps``, replace the metalness."""
+    if found is None:
+        return
+    if found[0] is None:
+        note("Material", "metalness map is not imported; the value is used")
+    elif not set_number_map(material, 'metalmap', *found):
+        material.set('metallic', 1.0)
+
+
+def get_arnold_path(chunk):
+    """The file of the image shader on an Arnold socket, or None for another shader."""
+    try:
+        return get_texmap(chunk)
+    except (AttributeError, IndexError, TypeError):
+        return None
+
+
 def get_standard_surface(arnold):
     material = None
     try:
@@ -1770,7 +1839,7 @@ def get_standard_surface(arnold):
             shader = arnold[1]
             material = Material()
             shadertree = get_references(shader)
-            emission_map = False
+            maps = {}
             for shade in shadertree:
                 socket_name = next(
                     (sk.data.decode("UTF-16", "ignore") for sk in shade.children if sk.types == 1), None)
@@ -1789,8 +1858,10 @@ def get_standard_surface(arnold):
                 elif socket_name == "emission":  # the weight, 0 by default
                     material.set("emission_strength", next(
                         (get_parameter(sk, 2) for sk in shade.children if sk.types == 3), 0.0))
-                elif socket_name in {"emission.shader", "emission_color.shader"}:
-                    emission_map = emission_map or any(ref is not None for ref in get_references(shade))
+                elif socket_name in {"emission.shader", "emission_color.shader", "metalness.shader"}:
+                    linked = next((ref for ref in get_references(shade) if ref is not None), None)
+                    if linked is not None:
+                        maps[socket_name] = (get_arnold_path(linked), None)
                 elif socket_name == "specular_roughness":
                     socket_value = next(
                         (get_parameter(sk, 2) for sk in shade.children if sk.types == 3), 0.2)
@@ -1841,9 +1912,12 @@ def get_standard_surface(arnold):
                         normalmap = get_texmap(mtldata[0])
                         if normalmap:
                             material.set('normalmap', normalmap)
-            if emission_map and material.get("emission_strength"):
-                note("Material", "emission map is not imported; the material does not glow")
-                material.set("emission_strength", 0.0)
+            set_metalness_map(material, maps.get("metalness.shader"))
+            weight_map, color_map = maps.get("emission.shader"), maps.get("emission_color.shader")
+            if weight_map is not None:
+                material.set("emission_strength", 1.0)
+            if material.get("emission_strength"):
+                set_emission_maps(material, weight_map, color_map)
     except Exception as exc:
         note("Material", "StandardSurface could not be read: %s" % exc)
     return material
@@ -1853,28 +1927,34 @@ def get_standard_surface(arnold):
 # and the map slots of the weight and the color.
 PHYS_EMISSION, PHYS_EMIT_COLOR, PHYS_EMIT_LUMINANCE, PHYS_EMIT_KELVIN = 50, 51, 52, 54
 PHYS_EMISSION_MAPS = (16, 17)
+# The switch of map n is parameter 150 + n, for the maps 0-20.
+PHYS_MAP_ON = 150
 # The default luminance, which is also the luminance 3ds Max gives to 100%
 # self-illumination (the "Physical Scale" of its exposure controls).
 PHYS_UNIT_LUMINANCE = 1500.0
 
 
+def get_physical_map(values, textures, slot):
+    """``get_map_image`` of a map slot, or None when it is empty or switched off."""
+    texmap = textures.get(slot)
+    return get_map_image(texmap) if texmap is not None and values.get(PHYS_MAP_ON + slot, 1) else None
+
+
 def set_physical_emission(material, block, textures):
     """Emission of a Physical Material; its weight is 0 and its color white by default."""
     values = max_texmaps.paramblock2_params(block)
-    weight_map, color_map = (textures.get(index) for index in PHYS_EMISSION_MAPS)
+    weight_map, color_map = (get_physical_map(values, textures, slot) for slot in PHYS_EMISSION_MAPS)
     weight = values.get(PHYS_EMISSION, 0.0) if weight_map is None else 1.0
     strength = weight * values.get(PHYS_EMIT_LUMINANCE, PHYS_UNIT_LUMINANCE) / PHYS_UNIT_LUMINANCE
     color = values.get(PHYS_EMIT_COLOR, (1.0, 1.0, 1.0))
     if strength <= 0.0 or (color_map is None and not any(color)):
-        return
-    if weight_map is not None or color_map is not None:
-        note("Material", "emission map is not imported; the material does not glow")
         return
     kelvin = values.get(PHYS_EMIT_KELVIN, 6500.0)
     if abs(kelvin - 6500.0) > 1.0:
         note("Material", "emission color temperature of %d K is not applied" % kelvin)
     material.set('emissive', color)
     material.set('emission_strength', strength)
+    set_emission_maps(material, weight_map, color_map)
 
 
 # Physical Material: reflectivity, roughness and its "inverted" switch,
@@ -1890,10 +1970,9 @@ def set_physical_surface(material, block, textures):
     if values.get(PHYS_ROUGHNESS_INV):
         roughness = 1.0 - roughness
         material.set('shinmap_inverted', True)
-    if textures.get(PHYS_METALNESS_MAP) is not None:
-        note("Material", "metalness map is not imported")
     material.set('shinines', 1.0 - roughness)
     material.set('metallic', values.get(PHYS_METALNESS, 0.0))
+    set_metalness_map(material, get_physical_map(values, textures, PHYS_METALNESS_MAP))
     # Full reflectivity is the plain Fresnel reflection, 0.5 in Blender.
     material.set('glossines', 0.5 * values.get(PHYS_REFLECTIVITY, 1.0))
     # Transparency refracts, so it is no opacity; that comes from the cutout map.
@@ -1976,13 +2055,13 @@ def get_raytrace_material(rays):
 
 def set_vray_self_illumination(material, vray):
     """Self-illumination of a VRayMtl: 0x51 color, 0x53 multiplier; reference 24 is its map."""
-    if vray.get(24) is not None:
-        note("Material", "self-illumination map is not imported; the material does not glow")
-        return
     values = max_texmaps.paramblock2_params(vray.get(1))
-    set_self_illumination(material, True, None, values.get(0x51))
+    color_map = vray.get(24)
+    set_self_illumination(material, True, None, values.get(0x51) if color_map is None else (1.0, 1.0, 1.0))
     if material.get('emission_strength') is not None:
         material.set('emission_strength', values.get(0x53, 1.0))
+    if color_map is not None:
+        set_emission_maps(material, None, get_map_image(color_map))
 
 
 def get_vray_material(vray):
@@ -2292,6 +2371,7 @@ def get_texmap_amount(texmaps, slot):
 # Maps that replace a number: the MapSlots field, the Material keys of the map and
 # of the number, the number's default, and its name in notes.
 NUMBER_MAPS = (
+    ('metal', 'metalmap', 'metallic', 0.0, "metalness"),
     ('level', 'levelmap', 'glossines', 0.0, "specular level"),
     ('gloss', 'shinmap', 'shinines', DEFAULT_GLOSSINESS, "glossiness"),
     ('opacity', 'transmap', 'opacity', 1.0, "opacity"),
@@ -2309,7 +2389,7 @@ def set_number_map(material, key, path, mono):
 
 
 def set_number_maps(material, texmaps, slots):
-    """Keep the maps of the specular level, the glossiness and the opacity.
+    """Keep the maps of the metalness, the specular level, the glossiness and the opacity.
 
     A map replaces the value by the amount of its slot, all of it at 100%. Call
     it when the values are set.
@@ -2381,7 +2461,7 @@ def get_legacy_standard_material(refs):
     opacity = values.get(6)
     if opacity is not None:
         material.set('opacity', min(max(opacity, 0.0), 1.0))
-    if not skip_self_illumination_map(texmaps, LEGACY_SLOTS.self_illum):
+    if not set_self_illumination_map(material, texmaps, LEGACY_SLOTS.self_illum, False, values.get(5), None):
         set_self_illumination(material, False, values.get(5), None)
     ior = values.get(10)
     if ior is not None and ior > 0.0:
@@ -2529,7 +2609,8 @@ def remember_slot_map(obj, slot_map):
     return slot_map
 
 
-MATERIAL_MAPS = ("bitmap", "shinmap", "glossmap", "levelmap", "transmap", "normalmap", "bumpmap")
+MATERIAL_MAPS = ("bitmap", "metalmap", "shinmap", "glossmap", "levelmap", "transmap", "normalmap", "bumpmap",
+                 "emitmap", "glowmap")
 
 
 def material_content(resolver, obj, material):
@@ -2566,6 +2647,25 @@ def append_material(resolver, obj, matname, material):
         build_material(resolver, obj, shared, material)
     else:
         obj.data.materials.append(shared)
+
+
+def fill_maps(material, maps):
+    """Fill the maps a wrapped material leaves empty with those of its wrapper."""
+    glowmap, transmap = (PureWindowsPath(path or "").name.casefold()
+                         for path in (material.get('glowmap'), maps.get('transmap')))
+    if 'emitmap' in maps or (glowmap and glowmap == transmap):
+        # The wrapped material may have the opacity image in its self-illumination
+        # slot. The wrapper labels its images, so it knows better which one glows.
+        for key in ('glowmap', 'emitmap', 'emissive', 'emission_strength', 'emission_from_base'):
+            material.set(key, None)
+    for key, path in maps.items():
+        if material.get(key) is None:
+            material.set(key, path)
+            if key == 'glossmap' and not material.get('glossines'):
+                # Without a highlight the wrapper's gloss map would not show.
+                material.set('glossines', None)
+            elif key == 'emitmap':
+                material.set('emission_strength', 1.0)
 
 
 def adjust_material(resolver, obj, mat, name=None, fallback_maps=None, depth=0):
@@ -2650,12 +2750,8 @@ def adjust_material(resolver, obj, mat, name=None, fallback_maps=None, depth=0):
                                    name=name or get_material_label(mat), fallback_maps=maps or fallback_maps,
                                    depth=depth + 1)
         if isinstance(material, Material):
-            for key, path in (fallback_maps or {}).items():
-                if material.get(key) is None:
-                    material.set(key, path)
-                    if key == 'glossmap' and not material.get('glossines'):
-                        # Without a highlight the wrapper's gloss map would not show.
-                        material.set('glossines', None)
+            if fallback_maps:
+                fill_maps(material, fallback_maps)
             if name is not None:
                 mtl_name = name
         if (obj is not None) and isinstance(material, Material):
@@ -2673,6 +2769,14 @@ def adjust_material(resolver, obj, mat, name=None, fallback_maps=None, depth=0):
             append_material(resolver, obj, matname, material)
 
 
+def load_color_image(resolver, path):
+    """The image of a map that shows its colors, whatever its alpha holds; None if it is missing."""
+    image = resolver.load(str(path))
+    if image is not None and image.depth in {32, 16}:
+        image.alpha_mode = 'CHANNEL_PACKED'
+    return image
+
+
 def link_number_map(resolver, shader, material, key, name, value, placed):
     """Drive the number input ``name`` with map ``key``, mixed with ``value`` by its amount."""
     path = material.get(key)
@@ -2683,19 +2787,22 @@ def link_number_map(resolver, shader, material, key, name, value, placed):
     if alpha is None and key == 'transmap' and same_file:
         alpha = True  # the colors of the base color image are hardly its opacity
     same_place = material.get(key + '_placement') == material.get('bitmap_placement')
-    if alpha and same_file and same_place and any(kept == 'bitmap' for kept, _ in placed):
+    # The brightness of a glow is light, so it is read as a color, like the base color.
+    glow = key == 'glowmap' and not alpha
+    if (alpha or glow) and same_file and same_place and any(kept == 'bitmap' for kept, _ in placed):
         image_node = shader.base_color_texture.node_image
     else:
-        image = resolver.load(str(path), data=not alpha)
+        image = load_color_image(resolver, path) if glow else resolver.load(str(path), data=not alpha)
         if image is None:
             return
         if alpha is None:
             # The channel is not known: an opacity image with an alpha most likely means that.
             alpha = key == 'transmap' and image.channels == 4 and image.depth not in {8, 24}
-        image_node = max_texmaps.add_number_image(shader, name, image)
+        image_node = max_texmaps.add_input_image(shader, name, image)
         placed.append((key, image_node))
-    factor = material.get(key + '_amount', 1.0)
-    offset = value * (1.0 - factor)
+    amount = material.get(key + '_amount', 1.0)
+    factor = amount * material.get(key + '_scale', 1.0)
+    offset = value * (1.0 - amount)
     if material.get(key + '_inverted'):
         factor, offset = -factor, 1.0 - offset
     max_texmaps.link_number(shader, name, image_node, alpha, factor, offset)
@@ -2716,8 +2823,13 @@ def build_material(resolver, obj, objMaterial, material):
     shader.alpha = objMaterial.diffuse_color[3] = opacity
     shader.metallic = objMaterial.metallic = material.get('metallic', 0.0)
     shader.transmission = material.get('transmission', 0.0)
-    shader.emission_color = material.get('emissive', (0.0, 0.0, 0.0))
-    shader.emission_strength = material.get('emission_strength', 0.0)
+    emissive = material.get('emissive', (0.0, 0.0, 0.0))
+    emission_strength = material.get('emission_strength', 0.0)
+    # What a map leaves of the values, which is all there is when its image is missing.
+    color_rest, strength_rest = (1.0 - material.get(key + '_amount', 1.0) if material.get(key) is not None else 1.0
+                                 for key in ('emitmap', 'glowmap'))
+    shader.emission_color = tuple(color_rest * value for value in emissive)
+    shader.emission_strength = strength_rest * emission_strength
     shader.ior = material.get('refraction', 1.45)
     texname = material.get('bitmap', None)
     glossmap = material.get('glossmap', None)
@@ -2726,15 +2838,14 @@ def build_material(resolver, obj, objMaterial, material):
     has_base_image = False
     placed = []  # (Material key, image node) of each loaded map
     if (texname is not None):
-        image = resolver.load(str(texname))
+        image = load_color_image(resolver, texname)
         if (image is not None):
-            if image.depth in {32, 16}:
-                image.alpha_mode = 'CHANNEL_PACKED'
             shader.base_color_texture.image = image
             has_base_image = True
             placed.append(('bitmap', shader.base_color_texture.node_image))
     elif material.get('checker', None) is not None:
         max_texmaps.add_checker(shader, material.get('checker'))
+    link_number_map(resolver, shader, material, 'metalmap', "Metallic", material.get('metallic', 0.0), placed)
     link_number_map(resolver, shader, material, 'shinmap', "Roughness", material.get('shinines', 0.6), placed)
     if (glossmap is not None):
         image = resolver.load(str(glossmap), data=True)
@@ -2760,7 +2871,15 @@ def build_material(resolver, obj, objMaterial, material):
     tint = material.get('tint', None)
     if has_base_image and tint is not None and tint != max_texmaps.IDENTITY_TINT:
         max_texmaps.add_tint(shader, tint)
-    if material.get('emission_from_base'):
+    link_number_map(resolver, shader, material, 'glowmap', "Emission Strength", emission_strength, placed)
+    emitmap = material.get('emitmap')
+    if emitmap is not None:
+        image = load_color_image(resolver, emitmap)
+        if image is not None:
+            image_node = max_texmaps.add_input_image(shader, "Emission Color", image)
+            max_texmaps.link_color(shader, "Emission Color", image_node, material.get('emitmap_amount', 1.0), emissive)
+            placed.append(('emitmap', image_node))
+    elif material.get('emission_from_base'):
         inputs = shader.node_principled_bsdf.inputs
         if inputs['Base Color'].is_linked:
             objMaterial.node_tree.links.new(inputs['Base Color'].links[0].from_socket, inputs['Emission Color'])
@@ -2769,7 +2888,8 @@ def build_material(resolver, obj, objMaterial, material):
 
 
 # Phoenix texture labels and the Material keys their paths fill.
-PHOENIX_MAPS = {"diffuse": "bitmap", "normal": "normalmap", "gloss": "glossmap", "opacity": "transmap"}
+PHOENIX_MAPS = {"diffuse": "bitmap", "normal": "normalmap", "gloss": "glossmap", "opacity": "transmap",
+                "emissive": "emitmap"}
 IMAGE_SUFFIXES = (".tga", ".dds", ".bmp", ".png", ".jpg", ".jpeg", ".tif", ".tiff", ".psd")
 
 

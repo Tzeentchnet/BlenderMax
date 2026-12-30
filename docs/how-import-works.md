@@ -194,17 +194,18 @@ of values, and `build_material()` sets up a Principled BSDF from them:
 | Specular level and its map, or reflectivity | Specular |
 | Specular color, and its map (renderer materials) or the gloss map of a Phoenix material | Specular Tint |
 | Opacity, and its map | Alpha |
-| Metalness | Metallic |
+| Metalness, and its map | Metallic |
 | Transparency of a Physical material | Transmission |
 | Index of refraction | IOR |
-| Self-illumination color, or amount of the diffuse color and its map | Emission Color and Emission Strength |
+| Self-illumination color and its map, or amount of the diffuse color and its map | Emission Color and Emission Strength |
 | Normal map, or bump map | Normal, through a Normal Map or Bump node |
 
 A Multi/Sub-Object material becomes one slot per sub-material. Material names get
 the name of their base-color image added, and equal materials are shared between
 the objects of one import. Materials already in the `.blend` file are never
 changed. A Phoenix material that brings a gloss map to a standard material
-without a highlight gets the default Specular, or the map would not show.
+without a highlight gets the default Specular, or the map would not show. Its
+emissive image replaces the self-illumination of that material.
 
 `TextureResolver` in [`source/max_materials.py`](../source/max_materials.py)
 looks for each image in this order and takes the first match:

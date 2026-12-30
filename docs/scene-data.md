@@ -1401,7 +1401,9 @@ NUL-ended text). A label string (`diffuse`, `Normal`, `Gloss`, `Opacity`,
 `Emissive`, ...) precedes each path; parameter IDs shift between versions.
 Diffuse, normal, gloss and opacity paths fill the maps the delegate leaves
 empty; across 508 corpus materials the delegate lacks 118 of 389 normal
-maps and all 338 gloss maps.
+maps and all 338 gloss maps. An emissive path replaces the delegate's
+self-illumination: of 517 materials 139 have one, and 117 delegates have an
+opacity image in the self-illumination slot.
 
 ### 3ds Max 3 Standard material
 
@@ -1453,6 +1455,7 @@ Shaders" in Autodesk's MAXScript help, counted from 0:
 | Specular color | 2 | 2 | 2 | |
 | Specular level | 3 | 4 | 4 | |
 | Glossiness | 4 | 3 | 5 | 1 |
+| Metalness | | | | 2 |
 | Self-illumination | 5 | 5 | 8 | |
 | Opacity | 6 | 6 | 9 | 3 |
 | Bump | 8 | 10 | 11 | 5 |
@@ -1504,18 +1507,29 @@ ignored: 521 of 51,714 materials have one. The parameter IDs depend on the shade
 Parameter 8 is the diffuse level in Oren-Nayar-Blinn, the anisotropy in
 Anisotropic and a gray color in Translucent, so reading Blinn's IDs there gives
 a wrong glow. The older layout has only an amount, in
-[parameter 5](#3ds-max-3-standard-material). An enabled map in the
-[self-illumination slot](#map-slots-of-each-shader) replaces the values.
+[parameter 5](#3ds-max-3-standard-material).
+
+A map in the [self-illumination slot](#map-slots-of-each-shader) replaces the
+color or, with the switch off, the amount. **Confirmed** by the sample `Illum()`
+function of the SDK's `BaseShader`: with the switch off it reads one number from
+the channel, and with it on it adds the channel's color. Of 65 such maps in use, 62
+have the switch off, all output the RGB intensity and all have an amount of 100%.
 
 The other materials:
 
 | Material | Parameters | Status |
 |---|---|---|
-| Physical | 50 weight, 51 color (fRGBA), 52 luminance in cd/m², 54 temperature in K; maps in references 16 (weight) and 17 (color) | **Confirmed** on 162 materials: the defaults 0, white, 1500 and 6500 are those of the documented properties. Parameter 31 is the transparency color |
+| Physical | 50 weight, 51 color (fRGBA), 52 luminance in cd/m², 54 temperature in K; maps in references 16 (weight) and 17 (color), switched by 166 and 167 | **Confirmed** on 162 materials: the defaults 0, white, 1500 and 6500 are those of the documented properties. Parameter 31 is the transparency color |
 | Raytrace | Legacy block: 7 color, 8 amount, 9 use color (value chunk `0x0104`) | **Observed**; the defaults agree, but all 64 samples are black |
-| VRayMtl | First ParamBlock2: `0x51` color, `0x52` GI, `0x53` multiplier; map in reference 24 | **Observed**; the types and the order match the material's settings, but all 62 samples are black |
+| VRayMtl | First ParamBlock2: `0x51` color, `0x52` GI, `0x53` multiplier; map in reference 24 | **Observed**; the types and the order match the material's settings, but all 62 samples are black. The map is **unverified**; no sample has one |
 | Arnold Standard Surface | Sockets `emission` and `emission_color` | **Unverified**; no sample |
 | CoronaMtl | Child 8 of the first block: color. The level is **unknown** | **Unverified**; no sample |
+
+Parameters 150 to 170 of a Physical material switch its maps in references 0 to 20
+on. **Observed** on 177 materials: they are 0 or 1, and the 21 maps in the
+references are the 21 generic maps in the order of the documented properties.
+**Unverified**: that a map replaces its value and does not multiply it. No sample
+has a metalness or emission map.
 
 BlenderMax divides the Physical luminance by 1500, the default Physical Scale of
 3ds Max's exposure controls, which is the luminance of 100% self-illumination.

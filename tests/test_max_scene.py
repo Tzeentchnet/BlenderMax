@@ -1748,6 +1748,29 @@ class ScriptedMaterialTests(unittest.TestCase):
             level_input = next(node for node in nodes if node.type == 'BSDF_PRINCIPLED').inputs['Specular IOR Level']
             self.assertEqual(level_input.default_value, expected)
 
+    def test_wrapper_knows_which_image_glows(self):
+        def fill(maps, **own):
+            material = import_max.Material()
+            own = {'emissive': (0.5, 0.5, 0.5), 'emission_strength': 0.0, 'emission_from_base': True, **own}
+            for key, value in own.items():
+                material.set(key, value)
+            import_max.fill_maps(material, maps)
+            return [material.get(key) for key in ('glowmap', 'emitmap', 'emission_strength', 'emission_from_base')]
+
+        wrapper, _, pblock = self.phoenix()
+        pblock.children += [string_parameter(30, "Emissive"), string_parameter(31, "\\unsc\\wall\\wall_em.tga")]
+        with ExitStack() as stack:
+            stub_chunk_access(stack)
+            self.assertEqual(import_max.get_phoenix_maps(wrapper)["emitmap"], "\\unsc\\wall\\wall_em.tga")
+        glow = {'emitmap': "wall_em.tga"}
+        opacity = {'transmap': "\\unsc\\wall\\wall_op.tga"}
+        self.assertEqual(fill(glow), [None, "wall_em.tga", 1.0, None])
+        self.assertEqual(fill({**glow, **opacity}, glowmap="C:\\art\\Wall_op.tga"), [None, "wall_em.tga", 1.0, None])
+        # The inner material may show its opacity image as self-illumination.
+        self.assertEqual(fill(opacity, glowmap="C:\\art\\Wall_op.tga"), [None, None, None, None])
+        for maps in (opacity, {}, {'bitmap': "wall_df.tga"}):
+            self.assertEqual(fill(maps, glowmap="C:\\art\\wall_glow.tga"), ["C:\\art\\wall_glow.tga", None, 0.0, True])
+
     def test_unknown_wrapper_without_material_reference_is_skipped(self):
         wrapper = Node(0x000D, guid=0x1234, super_id=0xC00, refs=[Node(0x0001, super_id=0x82)])
         with ExitStack() as stack:
@@ -2041,26 +2064,22 @@ class SurfaceTests(unittest.TestCase):
             return self.standard(shader, (1, 2, self.GRAY), *parameters, texmaps=texmaps, opacity=opacity)
 
     def test_every_shader_orders_its_maps(self):
-        blinn = dict(bitmap=1, levelmap=3, shinmap=4, transmap=6, bumpmap=8)
-        rough = dict(bitmap=1, levelmap=4, shinmap=3, transmap=6, bumpmap=10)
-        for shader, order, self_illum in (
-            (import_max.SHADER_BLINN, blinn, 5), (import_max.SHADER_PHONG, blinn, 5), (import_max.SHADER_METAL, blinn, 5),
-            (import_max.SHADER_OREN_NAYAR_BLINN, rough, 5), (import_max.SHADER_TRANSLUCENT, rough, 5),
-            (import_max.SHADER_ANISOTROPIC, dict(bitmap=1, levelmap=4, shinmap=5, transmap=9, bumpmap=11), 8),
-            (import_max.SHADER_STRAUSS, dict(bitmap=0, levelmap=None, shinmap=1, transmap=3, bumpmap=5), None),
-            (None, dict(bitmap=1, levelmap=4, shinmap=3, transmap=6, bumpmap=8), 5),
+        blinn = dict(bitmap=1, metalmap=None, levelmap=3, shinmap=4, glowmap=5, transmap=6, bumpmap=8)
+        rough = dict(blinn, levelmap=4, shinmap=3, bumpmap=10)
+        for shader, order in (
+            (import_max.SHADER_BLINN, blinn), (import_max.SHADER_PHONG, blinn), (import_max.SHADER_METAL, blinn),
+            (import_max.SHADER_OREN_NAYAR_BLINN, rough), (import_max.SHADER_TRANSLUCENT, rough),
+            (import_max.SHADER_ANISOTROPIC, dict(bitmap=1, metalmap=None, levelmap=4, shinmap=5, glowmap=8, transmap=9,
+                                                 bumpmap=11)),
+            (import_max.SHADER_STRAUSS, dict(bitmap=0, metalmap=2, levelmap=None, shinmap=1, glowmap=None, transmap=3,
+                                             bumpmap=5)),
+            (None, dict(blinn, levelmap=4, shinmap=3)),
         ):
-            max_report.clear()
             material = self.with_maps(shader, {slot: "%d.tga" % slot for slot in range(12)})
             for key, slot in order.items():
                 self.assertEqual(material.get(key), None if slot is None else "%d.tga" % slot, (shader, key))
             self.assertIsNone(material.get('glossmap'))
-            glow = [note for note in self.notes() if note.startswith("self-illumination map")]
-            self.assertEqual(len(glow), 0 if self_illum is None else 1, shader)
-            if self_illum is not None:
-                max_report.clear()
-                self.with_maps(shader, {self_illum: "glow.tga"})
-                self.assertIn("self-illumination map is not imported; the material does not glow", self.notes())
+            self.assertIsNone(material.get('emitmap'))
 
     def test_highlight_maps(self):
         values = ((9, 6, 0.25), (10, 6, 0.5))
@@ -2129,6 +2148,19 @@ class SurfaceTests(unittest.TestCase):
         self.assertIsNone(strauss.get('specular'))
         self.assertEqual(strauss.get('opacity'), 0.75)
 
+    def test_strauss_metalness_map(self):
+        def metalness(path="metal.tga", **settings):
+            material = self.with_maps(import_max.SHADER_STRAUSS, {2: path}, (0, 2, self.GRAY), (2, 6, 0.25), **settings)
+            return [material.get(key) for key in ('metalmap', 'metalmap_alpha', 'metalmap_amount', 'metallic')]
+
+        self.assertEqual(metalness(), ["metal.tga", False, 1.0, 0.25])
+        self.assertEqual(metalness(mono="ALPHA", amounts={2: 0.5}), ["metal.tga", True, 0.5, 0.25])
+        self.assertEqual(metalness(mono="OPAQUE", amounts={2: 0.5}), [None, None, None, 0.625])
+        self.assertEqual(metalness(enabled=0), [None, None, None, 0.25])
+        self.assertEqual([note for note in self.notes() if "metalness" in note], [])
+        self.assertEqual(metalness(None), [None, None, None, 0.25])
+        self.assertIn("metalness map is not imported; the value is used", self.notes())
+
     def physical(self, maps=None, **values):
         values = {"reflectivity": 1.0, "roughness": 0.0, "inverted": 0, "metalness": 0.0, "transparency": 0.0, **values}
         block = pblock2((2, 23, (0.25, 0.5, 0.75, 1.0)), (3, 0, values["reflectivity"]), (4, 0, values["roughness"]),
@@ -2157,7 +2189,24 @@ class SurfaceTests(unittest.TestCase):
         self.assertEqual(self.notes(), [])
         self.assertIsNone(self.physical(roughness=0.25).get('shinmap_inverted'))
         self.assertTrue(self.physical(maps={5: Node(0x0008)}, inverted=1).get('shinmap_inverted'))
-        self.assertEqual(self.notes(), ["metalness map is not imported"])
+        self.assertEqual(self.notes(), ["metalness map is not imported; the value is used"])
+
+    def test_physical_metalness_map(self):
+        def metalness(found, switch=1):
+            material = import_max.Material()
+            with ExitStack() as stack:
+                stub_chunk_access(stack)
+                stack.enter_context(patch.object(import_max, "get_map_image", return_value=found))
+                import_max.set_physical_surface(material, pblock2((6, 0, 0.25), (155, 4, switch)), {5: Node(0x0007)})
+            return [material.get(key) for key in ('metalmap', 'metalmap_alpha', 'metallic')]
+
+        self.assertEqual(metalness(("metal.tga", "BRIGHTNESS")), ["metal.tga", False, 0.25])
+        self.assertEqual(metalness(("metal.tga", "ALPHA")), ["metal.tga", True, 0.25])
+        self.assertEqual(metalness(("metal.tga", "OPAQUE")), [None, None, 1.0])
+        self.assertEqual(metalness((None, None), switch=0), [None, None, 0.25])
+        self.assertEqual(self.notes(), [])
+        self.assertEqual(metalness((None, None)), [None, None, 0.25])
+        self.assertEqual(self.notes(), ["metalness map is not imported; the value is used"])
 
     def raytrace(self, level, glossiness):
         # The antialiasing block holds a quality, a switch, a threshold and another switch in 1-4.
@@ -2282,7 +2331,7 @@ class SurfaceTests(unittest.TestCase):
         self.assertEqual(inputs['Alpha'].links[0].from_socket.name, "Alpha")
         for depth, socket in ((32, "Alpha"), (24, "Color")):
             stand_in = SimpleNamespace(channels=4, depth=depth)
-            with patch.object(import_max.max_texmaps, "add_number_image") as add, \
+            with patch.object(import_max.max_texmaps, "add_input_image") as add, \
                     patch.object(import_max.max_texmaps, "link_number") as link_number:
                 import_max.link_number_map(SimpleNamespace(load=lambda path, data: stand_in), None,
                                            SimpleNamespace(get={'transmap': "leaf.tga"}.get), 'transmap', "Alpha", 1.0, [])
@@ -2365,12 +2414,55 @@ class EmissionTests(unittest.TestCase):
         self.assertEqual(self.emission(animated), (None, None, False))
         self.assertEqual(self.notes(), ["animated self-illumination is not imported"])
 
-    def physical(self, weight, color, luminance=1500.0, kelvin=6500.0, maps=None):
-        material = import_max.Material()
+    def mapped(self, use_color, amount, color, path="glow.tga", mono="BRIGHTNESS", mix=1.0):
+        """[amount map, color map, share of the map, color, strength, shines in the diffuse color]"""
+        slot = Node(0x0007)
+        info = import_max.max_texmaps.TexmapInfo(mono=mono)
+        with patch.object(import_max, "texmap_info", side_effect=lambda texmap: info if texmap is slot else None), \
+                patch.object(import_max, "texmap_path", side_effect=lambda found: path if found is info else None), \
+                patch.object(import_max, "get_texmap_amount", return_value=mix):
+            material = self.blinn(use_color, amount, color, mask=1 << 5, maps={11: slot})
+        glow, emit = material.get('glowmap'), material.get('emitmap')
+        return [glow, emit, material.get(('glowmap' if glow else 'emitmap') + '_amount'), *self.emission(material)]
+
+    def test_map_replaces_the_amount_or_the_color(self):
+        self.assertEqual(self.mapped(0, 0.0, self.BLUE), ["glow.tga", None, 1.0, self.GRAY, 0.0, True])
+        self.assertEqual(self.mapped(0, 0.25, self.BLUE, mix=0.5), ["glow.tga", None, 0.5, self.GRAY, 0.25, True])
+        self.assertEqual(self.mapped(1, 0.0, self.BLUE), [None, "glow.tga", 1.0, self.BLUE, 1.0, False])
+        # Black is the default color, and a map replaces it.
+        black = (0.0, 0.0, 0.0)
+        self.assertEqual(self.mapped(1, 0.5, black, mix=0.5), [None, "glow.tga", 0.5, black, 1.0, False])
+        # Without an alpha source the alpha is 1 everywhere, so no image is needed.
+        self.assertEqual(self.mapped(0, 0.0, self.BLUE, mono="OPAQUE"), [None, None, None, self.GRAY, 1.0, True])
+        self.assertEqual(self.mapped(0, 0.5, self.BLUE, mono="OPAQUE", mix=0.5), [None, None, None, self.GRAY, 0.75, True])
+        # A map with an amount of 0 leaves the values.
+        self.assertEqual(self.mapped(0, 0.5, self.BLUE, mix=0.0), [None, None, None, self.GRAY, 0.5, True])
+        self.assertEqual(self.notes(), [])
+        self.assertEqual(self.mapped(0, 0.5, self.BLUE, path=None), [None, None, None, None, None, False])
+        self.assertEqual(self.notes(), ["self-illumination map is not imported; the material does not glow"])
+
+    def test_older_layout_has_no_color(self):
+        slot = Node(0x0007)
+        texmaps = Node(0x0005, [Node(import_max.TEXMAP_ENABLED, data=u32(1 << 5))], guid=import_max.LEGACY_TEXMAPS,
+                       keyed={11: slot})
+        info = import_max.max_texmaps.TexmapInfo()
+        with ExitStack() as stack:
+            stub_chunk_access(stack)
+            stack.enter_context(patch.object(import_max, "texmap_info", side_effect=lambda texmap: texmap and info))
+            stack.enter_context(patch.object(import_max, "texmap_path", side_effect=lambda found: found and "glow.tga"))
+            material = import_max.get_legacy_standard_material([legacy_block({5: 0.5}), texmaps])
+        self.assertEqual([material.get(key) for key in ('glowmap', 'glowmap_alpha', 'emission_strength')],
+                         ["glow.tga", None, 0.5])
+        self.assertTrue(material.get('emission_from_base'))
+
+    def physical(self, weight, color, luminance=1500.0, kelvin=6500.0, maps=None, switches=()):
+        """The emission; ``maps`` gives {slot: what get_map_image finds}."""
+        material = self.last = import_max.Material()
         # 31 is the transparency color, white by default.
         block = pblock2((31, 23, (1.0, 1.0, 1.0, 1.0)), (50, 0, weight), (51, 23, (*color, 1.0)),
-                        (52, 0, luminance), (54, 0, kelvin))
-        import_max.set_physical_emission(material, block, maps or {})
+                        (52, 0, luminance), (54, 0, kelvin), *switches)
+        with patch.object(import_max, "get_map_image", side_effect=lambda found: found):
+            import_max.set_physical_emission(material, block, maps or {})
         return self.emission(material)
 
     def test_physical_material(self):
@@ -2380,10 +2472,30 @@ class EmissionTests(unittest.TestCase):
         self.assertEqual(self.physical(0.5, self.BLUE, luminance=3000.0), (self.BLUE, 1.0, False))
         self.assertEqual(self.notes(), [])
         self.assertEqual(self.physical(1.0, self.BLUE, kelvin=10000.0)[1], 1.0)
-        self.assertEqual(self.physical(0.0, self.BLUE, maps={16: "map"}), (None, None, False))
-        self.assertEqual(self.physical(0.0, self.BLUE, maps={17: "map"}), (None, None, False))
+        self.assertEqual(self.physical(0.0, self.BLUE, maps={16: (None, None)}), (self.BLUE, 0.0, False))
         self.assertEqual(self.notes(), ["emission color temperature of 10000 K is not applied",
                                         "emission map is not imported; the material does not glow"])
+
+    def test_physical_maps(self):
+        def maps():
+            return [self.last.get(key) for key in ('glowmap', 'glowmap_scale', 'glowmap_alpha', 'emitmap')]
+
+        weight, color = ("weight.tga", "ALPHA"), ("color.tga", "BRIGHTNESS")
+        # A map replaces the weight, but not the luminance.
+        self.assertEqual(self.physical(0.0, self.BLUE, luminance=3000.0, maps={16: weight}), (self.BLUE, 2.0, False))
+        self.assertEqual(maps(), ["weight.tga", 2.0, True, None])
+        self.assertEqual(self.physical(0.5, (0.0, 0.0, 0.0), maps={17: color})[1], 0.5)
+        self.assertEqual(maps(), [None, None, None, "color.tga"])
+        self.physical(0.0, self.BLUE, maps={16: weight, 17: color})
+        self.assertEqual(maps(), ["weight.tga", 1.0, True, "color.tga"])
+        self.assertEqual(self.physical(0.0, self.BLUE, maps={16: ("weight.tga", "OPAQUE")}), (self.BLUE, 1.0, False))
+        self.assertEqual(maps(), [None, None, None, None])
+        # The weight is 0, or a map is switched off (150 + its slot).
+        self.assertEqual(self.physical(0.0, self.BLUE, maps={17: color}), (None, None, False))
+        self.assertEqual(self.physical(0.0, self.BLUE, maps={16: weight}, switches=((166, 4, 0),)), (None, None, False))
+        self.assertEqual(self.physical(1.0, self.BLUE, maps={17: color}, switches=((167, 4, 0),)), (self.BLUE, 1.0, False))
+        self.assertEqual(maps(), [None, None, None, None])
+        self.assertEqual(self.notes(), [])
 
     def raytrace(self, use_color, amount, color):
         def entry(index, kind, data):
@@ -2403,14 +2515,20 @@ class EmissionTests(unittest.TestCase):
 
     def test_vray_material(self):
         def vray(color, multiplier, **maps):
-            material = import_max.Material()
+            material = self.last = import_max.Material()
             block = pblock2((0x33, 2, (1.0, 1.0, 1.0)), (0x51, 2, color), (0x52, 4, 1), (0x53, 0, multiplier))
-            import_max.set_vray_self_illumination(material, {1: block, **({24: "map"} if maps else {})})
+            with patch.object(import_max, "get_map_image", side_effect=lambda path: (path or None, None)):
+                import_max.set_vray_self_illumination(material, {1: block, **({24: maps["map"]} if maps else {})})
             return self.emission(material)
 
         self.assertEqual(vray((0.0, 0.0, 0.0), 1.0), (None, None, False))
         self.assertEqual(vray(self.BLUE, 2.5), (self.BLUE, 2.5, False))
-        self.assertEqual(vray(self.BLUE, 2.5, map=True), (None, None, False))
+        # A map replaces the color, which is black by default, but not the multiplier.
+        self.assertEqual(vray((0.0, 0.0, 0.0), 2.5, map="glow.tga")[1:], (2.5, False))
+        self.assertEqual(self.last.get('emitmap'), "glow.tga")
+        self.assertEqual(self.notes(), [])
+        self.assertEqual(vray(self.BLUE, 2.5, map="")[1:], (0.0, False))
+        self.assertEqual(self.notes(), ["emission map is not imported; the material does not glow"])
 
     def arnold(self, **sockets):
         tree = []
@@ -2421,13 +2539,30 @@ class EmissionTests(unittest.TestCase):
                                       Node(3, data=bytes(6) + data)], refs=[value] if linked else []))
         with ExitStack() as stack:
             stub_chunk_access(stack)
-            return self.emission(import_max.get_standard_surface([None, Node(0x0002, refs=tree)]))
+            stack.enter_context(patch.object(import_max, "get_texmap", side_effect=lambda chunk: chunk.keyed["file"]))
+            self.last = import_max.get_standard_surface([None, Node(0x0002, refs=tree)])
+            return self.emission(self.last)
 
     def test_arnold_weight_is_the_strength(self):
         white = (1.0, 1.0, 1.0)
         self.assertEqual(self.arnold(emission=(0.0,), emission_color=white), (white, 0.0, False))
         self.assertEqual(self.arnold(emission=(2.0,), emission_color=self.BLUE), (self.BLUE, 2.0, False))
-        self.assertEqual(self.arnold(emission=(2.0,), emission_color__shader=Node(0x0009))[1], 0.0)
+        image = Node(0x0009, keyed={"file": "map.tga"})
+        other = Node(0x0009, keyed={"file": None})
+        self.assertEqual(self.arnold(emission=(2.0,), emission_color__shader=other)[1], 0.0)
+        self.assertEqual(self.notes(), ["emission map is not imported; the material does not glow"])
+        max_report.clear()
+        # A shader replaces the value of its socket.
+        self.assertEqual(self.arnold(emission=(2.0,), emission_color__shader=image)[1], 2.0)
+        self.assertEqual([self.last.get(key) for key in ('emitmap', 'glowmap')], ["map.tga", None])
+        self.assertEqual(self.arnold(emission=(0.0,), emission__shader=image, emission_color=self.BLUE)[1], 1.0)
+        self.assertEqual([self.last.get(key) for key in ('emitmap', 'glowmap')], [None, "map.tga"])
+        self.arnold(emission=(0.0,), emission_color__shader=other, metalness=(0.5,), metalness__shader=image)
+        self.assertEqual([self.last.get(key) for key in ('metalmap', 'metallic')], ["map.tga", 0.5])
+        self.assertEqual(self.notes(), [])
+        self.arnold(metalness=(0.5,), metalness__shader=other)
+        self.assertEqual([self.last.get(key) for key in ('metalmap', 'metallic')], [None, 0.5])
+        self.assertEqual(self.notes(), ["metalness map is not imported; the value is used"])
 
     def build(self, resolver=None, **values):
         material = import_max.Material()
@@ -2460,6 +2595,65 @@ class EmissionTests(unittest.TestCase):
             self.assertEqual(inputs['Emission Strength'].default_value, 0.75)
         # A self-illumination color of its own does not take the map.
         self.assertFalse(self.build(resolver, **sign)['Emission Color'].is_linked)
+
+    def test_map_nodes(self):
+        images = {name: bpy.data.images.new(name, 4, 4, alpha=True) for name in ("sign.tga", "glow.tga")}
+        for image in images.values():
+            self.addCleanup(bpy.data.images.remove, image)
+        loads = []
+
+        def load(texture, data=False):
+            loads.append((texture, data))
+            return images.get(texture)
+
+        def build(**values):
+            loads.clear()
+            return self.build(SimpleNamespace(load=load), diffuse=self.GRAY, bitmap="sign.tga", **values)
+
+        amount = dict(emissive=self.GRAY, emission_from_base=True, emission_strength=0.5)
+        # The brightness of the map times the base color. It is light, so it is read as a color.
+        inputs = build(glowmap="glow.tga", glowmap_alpha=False, **amount)
+        link = inputs['Emission Strength'].links[0]
+        self.assertEqual((link.from_node.image, link.from_socket.name), (images["glow.tga"], "Color"))
+        self.assertEqual(inputs['Emission Color'].links[0].from_node, inputs['Base Color'].links[0].from_node)
+        self.assertEqual(loads, [("sign.tga", False), ("glow.tga", False)])
+        # Colors must not vanish where an unused alpha is 0.
+        self.assertEqual(images["glow.tga"].alpha_mode, 'CHANNEL_PACKED')
+        for alpha, socket in ((True, "Alpha"), (False, "Color")):
+            inputs = build(glowmap="sign.tga", glowmap_alpha=alpha, **amount)
+            link = inputs['Emission Strength'].links[0]
+            self.assertEqual((link.from_node, link.from_socket.name), (inputs['Base Color'].links[0].from_node, socket))
+            self.assertEqual(loads, [("sign.tga", False)])
+        # 0.5 * 0.75 + 0.25 * map
+        numbers = build(glowmap="glow.tga", glowmap_amount=0.25, **amount)['Emission Strength'].links[0].from_node
+        self.assertEqual([number.default_value for number in numbers.inputs][1:], [0.25, 0.375])
+        # A Physical material multiplies the map by a luminance, which may exceed 1.
+        numbers = build(glowmap="glow.tga", glowmap_scale=4.0, emissive=self.BLUE,
+                        emission_strength=4.0)['Emission Strength'].links[0].from_node
+        self.assertEqual([number.default_value for number in numbers.inputs][1:], [4.0, 0.0])
+        self.assertFalse(numbers.use_clamp)
+        # A color map, whole or mixed with the color.
+        inputs = build(emitmap="glow.tga", emissive=self.BLUE, emission_strength=2.0)
+        self.assertEqual(inputs['Emission Color'].links[0].from_node.image, images["glow.tga"])
+        self.assertEqual(inputs['Emission Strength'].default_value, 2.0)
+        inputs = build(emitmap="glow.tga", emitmap_amount=0.25, emissive=self.BLUE, emission_strength=1.0)
+        mix = inputs['Emission Color'].links[0].from_node
+        self.assertEqual((mix.type, mix.inputs[0].default_value), ('MIX', 0.25))
+        self.assertEqual(tuple(mix.inputs[6].default_value), (*self.BLUE, 1.0))
+        self.assertEqual(mix.inputs[7].links[0].from_node.image, images["glow.tga"])
+        # A missing image is black, so only the part of the value that the map leaves shines.
+        for rest in (0.0, 0.25):
+            inputs = build(glowmap="missing.tga", glowmap_amount=1.0 - rest, **amount)
+            self.assertFalse(inputs['Emission Strength'].is_linked)
+            self.assertEqual(inputs['Emission Strength'].default_value, 0.5 * rest)
+            inputs = build(emitmap="missing.tga", emitmap_amount=1.0 - rest, emissive=self.BLUE, emission_strength=1.0)
+            self.assertFalse(inputs['Emission Color'].is_linked)
+            self.assertEqual(tuple(inputs['Emission Color'].default_value), (*(rest * value for value in self.BLUE), 1.0))
+        # Metalness is a number like the roughness; a missing image leaves its value.
+        inputs = build(metalmap="glow.tga", metalmap_alpha=False, metallic=0.25)
+        self.assertEqual(inputs['Metallic'].links[0].from_socket.name, "Color")
+        self.assertEqual(loads, [("sign.tga", False), ("glow.tga", True)])
+        self.assertEqual(build(metalmap="missing.tga", metallic=0.25)['Metallic'].default_value, 0.25)
 
 
 class HierarchyTests(unittest.TestCase):

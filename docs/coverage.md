@@ -129,13 +129,13 @@ vertices, edges or faces.
 
 | Material | Status | Details |
 |---|---|---|
-| Standard | Partly | Colors, specular level, glossiness, opacity and IOR, and the maps listed below; metalness for the Strauss shader. The rest of the shader's behavior, soften, and the wire and two-sided options are ignored |
-| Physical | Partly | Base color, reflectivity, roughness, metalness, transparency and emission, and the images for base color, reflectivity, roughness, cutout and normal. Not the base weight, IOR, transparency color, coating, sheen, subsurface scattering or anisotropy |
-| Arnold Standard Surface, V-Ray, Corona (standard, Physical, Skin, Hair) | Partly | Main colors and values, and the images for base color, roughness, specular, opacity and normal. No sample was available for Arnold and Corona |
+| Standard | Partly | Colors, specular level, glossiness, opacity and IOR, and the maps listed below; metalness and its map for the Strauss shader. The rest of the shader's behavior, soften, and the wire and two-sided options are ignored |
+| Physical | Partly | Base color, reflectivity, roughness, metalness, transparency and emission, and the images for base color, reflectivity, roughness, metalness, emission, cutout and normal. Not the base weight, IOR, transparency color, coating, sheen, subsurface scattering or anisotropy |
+| Arnold Standard Surface, V-Ray, Corona (standard, Physical, Skin, Hair) | Partly | Main colors and values, and the images for base color, roughness, specular, opacity and normal; emission and metalness images for Arnold, and the self-illumination image for V-Ray. No sample was available for Arnold and Corona |
 | Raytrace, Arch & Design | Partly | Colors and values without images. The transparency of Raytrace is not read |
 | Multi/Sub-Object | Yes | Sparse IDs included |
 | V-Ray 2-Sided, Shellac, Corona Layered | Partly | Each inner material becomes a slot of its own. They are not mixed |
-| Scripted materials (such as Halo's `BM!` and `!Phoenix Material`) | Partly | The standard material inside them |
+| Scripted materials (such as Halo's `BM!` and `!Phoenix Material`) | Partly | The standard material inside them. The diffuse, normal, gloss, opacity and emissive images of `!Phoenix Material` fill in what is missing there |
 | Shell Material, Blend, Composite, Advanced Lighting Override, mental ray, DirectX Shader and others | No | The object gets no material. Inside a Multi/Sub-Object the slot holds a `BlenderMax Missing Material` |
 
 Highlights, roughness and metalness have these limits:
@@ -146,11 +146,13 @@ Highlights, roughness and metalness have these limits:
 - An animated specular level or glossiness of a Standard material is not
   imported. The material gets the default, a level of 0 or a glossiness of 0.1,
   and the report says so.
-- A map of the specular level, the glossiness or the opacity replaces the value by
-  its amount. The alpha of the image is used where the Bitmap is set to it. A map
-  other than a Bitmap is left out, and the report says so.
-- A metalness map of a Physical material is not imported, which the report also
-  says. The metalness value is used.
+- A map of the metalness, the specular level, the glossiness or the opacity
+  replaces the value by its amount. The alpha of the image is used where the
+  Bitmap is set to it. A map other than a Bitmap is left out, and the report says
+  so.
+- A metalness map of a Physical or Arnold material replaces the value. No local
+  scene has one, so this is not checked against a file. Metalness maps of V-Ray
+  and Corona are not read, without a note.
 - When a Physical material has its roughness switched to glossiness, the value and
   its map are converted.
 - V-Ray, Corona and Corona Skin maps in the glossiness slot are inverted into a
@@ -167,30 +169,41 @@ Highlights, roughness and metalness have these limits:
   its image is missing, the material is opaque and not invisible.
 - The Multi-Layer shader gets the default glossiness and Blender's default
   Specular of 0.5, without a note, and its maps are read in Blinn's order, which
-  is not its own. Strauss has no specular level and gets 0.5 too. The map of its
-  metalness is not read.
+  is not its own. Strauss has no specular level and gets 0.5 too.
 
 Self-illumination becomes emission:
 
 | Material | Status | Details |
 |---|---|---|
-| Standard | Yes | A self-illumination color, or an amount of the diffuse color and its map. Not for the Multi-Layer shader. Strauss has none |
+| Standard | Yes | A self-illumination color, or an amount of the diffuse color and its map; and the map of either. Not for the Multi-Layer shader. Strauss has none |
 | Raytrace | Partly | Luminosity color or amount, without a note for a map. Every local sample has it off, so this is not checked against a glowing material |
-| Physical | Partly | Weight, color and luminance, where 1500 cd/m² is a strength of 1. The color temperature is reported, but not applied |
-| V-Ray | Partly | Color and multiplier. Every local sample has it off, so this is not checked against a glowing material |
-| Arnold Standard Surface | Partly | Weight and color. Not checked against a scene |
+| Physical | Partly | Weight, color and their maps, and luminance, where 1500 cd/m² is a strength of 1. The color temperature is reported, but not applied |
+| V-Ray | Partly | Color or its map, and multiplier. Every local sample has it off and none has a map, so this is not checked against a glowing material |
+| Arnold Standard Surface | Partly | Weight, color and their maps. Not checked against a scene |
+| `!Phoenix Material` | Partly | Its emissive image, at a strength of 1. Its other glow settings are not read |
 | Corona | No | The color is set, but the strength stays 0: where Corona saves the level is not known |
 
-A self-illumination map is not imported. Such a material does not glow, and the
-report says so for Standard, Physical, V-Ray and Arnold materials. Animated
-self-illumination is left out and reported too. Blender adds the emission to the
-light the surface reflects, while 3ds Max replaces shading with it, so a lit
+A self-illumination map works like the setting it belongs to:
+
+- With "Color" on, the image is the color of the glow. With it off, the brightness
+  or the alpha of the image, as the Bitmap is set, is the amount of the diffuse
+  color. On a Standard material the map replaces the value by its amount, and
+  otherwise all of it. The luminance and the V-Ray multiplier still apply.
+- The brightness is read as a color, not as a plain value, because it is light.
+  Middle gray in the image is a strength of about 0.2.
+- If the image is missing, or the map is not a Bitmap, the material does not glow.
+  The report says so.
+- In many Halo Wars scenes the standard material inside a `!Phoenix Material` has
+  its opacity image in the self-illumination slot. That is not taken as a glow.
+
+Animated self-illumination is left out and reported too. Blender adds the emission
+to the light the surface reflects, while 3ds Max replaces shading with it, so a lit
 scene can look brighter than in 3ds Max.
 
 | Texture | Status | Details |
 |---|---|---|
-| Bitmap | Yes | Including UDIM sets and paths from the asset table. Cropping and output settings are ignored. The mono channel and alpha source count for the specular level, glossiness and opacity of Standard materials and the cutout of Physical ones only |
-| Slots of a Standard material | Partly | Diffuse, specular level, glossiness, opacity and bump, in the order of each shader. Not ambient, specular color, self-illumination, filter, reflection, refraction and displacement |
+| Bitmap | Yes | Including UDIM sets and paths from the asset table. Cropping and output settings are ignored. The mono channel and alpha source count for the metalness, specular level, glossiness, self-illumination and opacity of Standard materials and the metalness, emission weight and cutout of Physical ones only |
+| Slots of a Standard material | Partly | Diffuse, metalness, specular level, glossiness, self-illumination, opacity and bump, in the order of each shader. Not ambient, specular color, filter, reflection, refraction and displacement |
 | Tiling, offset, W angle, mirror, mapping channel | Partly | Standard materials only. Not U and V angles, environment or planar mapping. Tiling or mirroring on one axis is applied to both |
 | RGB Tint, Normal Bump | Partly | Standard materials only. No channel mixing, flips or second bump map |
 | Checker | Partly | In the diffuse slot of Standard materials. The two colors, without the maps in them or soften |

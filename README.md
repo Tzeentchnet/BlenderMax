@@ -138,7 +138,7 @@ texture discovery, and researcher-facing format documentation.
 - Base-color, roughness, specular, opacity, normal, metallic, transmission, and
   refraction inputs mapped to Blender's Principled BSDF where available.
 - Self-illumination of Standard, Raytrace, Physical, V-Ray, and Arnold
-  materials as emission color and strength, without its maps.
+  materials as emission color and strength, with its maps except for Raytrace.
 
 ### Animation and Blender integration
 
