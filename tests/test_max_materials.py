@@ -110,6 +110,38 @@ class TextureResolverTests(unittest.TestCase):
         self.assertEqual(found.name, "deck.<UDIM>.tga")
         self.assertIsNone(resolver.resolve("absent.<UDIM>.tga"))
 
+    def test_color_and_data_uses_do_not_share_an_image(self):
+        import bpy
+
+        for name in ("first.png", "second.png"):
+            image = bpy.data.images.new(name, 4, 4)
+            image.filepath_raw = str(self.source_dir / name)
+            image.file_format = 'PNG'
+            image.save()
+            bpy.data.images.remove(image)
+        resolver = TextureResolver(str(self.max_file), recursive=False)
+        material = bpy.data.materials.new("both")
+        self.addCleanup(bpy.data.materials.remove, material)
+        material.use_nodes = True
+
+        def use(name, data):
+            image = resolver.load(name, data=data)
+            material.node_tree.nodes.new('ShaderNodeTexImage').image = image
+            return image
+
+        before = set(bpy.data.images)
+        for name, order in (("first.png", (False, True)), ("second.png", (True, False))):
+            images = {data: use(name, data) for data in order}
+            self.assertNotEqual(images[True], images[False])
+            self.assertEqual(images[True].colorspace_settings.name, "Non-Color")
+            self.assertEqual(images[False].colorspace_settings.name, "sRGB")
+            for data in (True, False):
+                self.assertEqual(use(name, data), images[data])
+        added = set(bpy.data.images) - before
+        self.assertEqual(len(added), 4)
+        for image in added:
+            bpy.data.images.remove(image)
+
 
 if __name__ == "__main__":
     unittest.main(argv=[sys.argv[0]])

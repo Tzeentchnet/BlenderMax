@@ -190,9 +190,9 @@ of values, and `build_material()` sets up a Principled BSDF from them:
 | Read from the MAX material | Principled BSDF input |
 |---|---|
 | Diffuse or base color, and its map | Base Color |
-| Roughness, or one minus the glossiness, and its map (renderer materials) | Roughness |
+| Roughness, or one minus the glossiness, and its map | Roughness |
 | Specular level and its map, or reflectivity | Specular |
-| Specular color, and the gloss map | Specular Tint |
+| Specular color, and its map (renderer materials) or the gloss map of a Phoenix material | Specular Tint |
 | Opacity, and its map | Alpha |
 | Metalness | Metallic |
 | Transparency of a Physical material | Transmission |
@@ -219,6 +219,10 @@ looks for each image in this order and takes the first match:
    `materialsrc`, `materials`, `textures` and `maps` folders beside any parent
    folder;
 6. by file name anywhere below those folders, with **Image Search** on.
+
+A file used for color and for a value, such as a base color image that is also a
+specular level map, becomes two images in Blender, because the color space belongs
+to the image. Reading only the alpha needs no second one.
 
 XRef source scenes are found the same way.
 

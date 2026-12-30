@@ -36,6 +36,9 @@ _COLOR_SIZES = {2: 12, 3: 12, 23: 16}
 IDENTITY_TINT = ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
 MAX_DEPTH = 8
 
+# What a Bitmap gives a slot that takes a number.
+BRIGHTNESS, ALPHA, OPAQUE = 'BRIGHTNESS', 'ALPHA', 'OPAQUE'
+
 
 @dataclass(frozen=True)
 class TexmapInfo:
@@ -49,6 +52,8 @@ class TexmapInfo:
     checker: tuple = None
     # The Bitmap's placement (StdUVGen), or None.
     placement: object = None
+    # Its value in a number slot: BRIGHTNESS, ALPHA, or OPAQUE (always 1).
+    mono: str = BRIGHTNESS
 
 
 def paramblock2_params(block):
@@ -197,6 +202,17 @@ def _enabled(values, index):
     return values.get(index, 1) != 0
 
 
+def mono_output(values):
+    """What a Bitmap with these parameters gives a number slot.
+
+    9 is the mono channel output (0 RGB intensity, 1 alpha) and 11 the alpha
+    source (0 image alpha, 1 RGB intensity, 2 none, which is opaque).
+    """
+    if values.get(9, 0) != 1:
+        return BRIGHTNESS
+    return {1: BRIGHTNESS, 2: OPAQUE}.get(values.get(11, 0), ALPHA)
+
+
 def resolve(texmap, get_guid, get_super_id, get_references, legacy_values, depth=0):
     """TexmapInfo for a texmap chunk, or None when nothing usable is inside.
 
@@ -209,7 +225,9 @@ def resolve(texmap, get_guid, get_super_id, get_references, legacy_values, depth
         refs = list(get_references(texmap))
         placement = read_placement(refs[0] if refs else None, get_guid, get_super_id, get_references,
                                    legacy_values)
-        return TexmapInfo(bitmap=texmap, placement=placement)
+        block = refs[1] if len(refs) > 1 else None
+        values = paramblock2_params(block) if block is not None and get_guid(block) == PARAMBLOCK2 else {}
+        return TexmapInfo(bitmap=texmap, placement=placement, mono=mono_output(values))
 
     def inner(chunk):
         return resolve(chunk, get_guid, get_super_id, get_references, legacy_values, depth + 1)
@@ -228,7 +246,7 @@ def resolve(texmap, get_guid, get_super_id, get_references, legacy_values, depth
         if source.checker is not None:
             color1, color2, tiling = source.checker
             return replace(source, checker=(tint_color(rows, color1), tint_color(rows, color2), tiling))
-        return replace(source, tint=compose_tint(rows, source.tint))
+        return replace(source, tint=compose_tint(rows, source.tint), mono=BRIGHTNESS)
     if uid == NORMAL_BUMP:
         values = paramblock2_params(refs[0])
         if values.get(6, 0) != 0:
@@ -409,6 +427,36 @@ def add_bump(shader, image, amount):
     tree.links.new(texture.outputs['Color'], bump.inputs['Height'])
     tree.links.new(bump.outputs['Normal'], bsdf.inputs['Normal'])
     return texture
+
+
+def add_number_image(shader, name, image):
+    """An image node for the number input ``name``, to link with ``link_number``."""
+    bsdf = shader.node_principled_bsdf
+    row = {"Roughness": -250, "Specular IOR Level": -500}.get(name, 0)
+    node = _node(shader.material.node_tree.nodes, "MAX %s Map" % name, 'ShaderNodeTexImage',
+                 (bsdf.location.x - 600, bsdf.location.y + row))
+    node.image = image
+    return node
+
+
+def link_number(shader, name, image_node, alpha=False, factor=1.0, offset=0.0):
+    """Drive the number input ``name`` with ``image * factor + offset``.
+
+    ``alpha`` takes the alpha of the image instead of its brightness.
+    """
+    tree = shader.material.node_tree
+    bsdf = shader.node_principled_bsdf
+    socket = image_node.outputs['Alpha' if alpha else 'Color']
+    if (factor, offset) != (1.0, 0.0):
+        row = {"Roughness": -250, "Specular IOR Level": -500}.get(name, 0)
+        scale = _node(tree.nodes, "MAX " + name, 'ShaderNodeMath', (bsdf.location.x - 250, bsdf.location.y + row))
+        scale.operation = 'MULTIPLY_ADD'
+        scale.use_clamp = True
+        scale.inputs[1].default_value = factor
+        scale.inputs[2].default_value = offset
+        tree.links.new(socket, scale.inputs[0])
+        socket = scale.outputs[0]
+    tree.links.new(socket, bsdf.inputs[name])
 
 
 def add_checker(shader, checker):

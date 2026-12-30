@@ -13,6 +13,7 @@ from bpy_extras.image_utils import load_image
 
 _TEXTURE_DIRECTORIES = ("materialsrc", "materials", "textures", "maps")
 UDIM_TOKEN = "<UDIM>"
+NON_COLOR = "Non-Color"
 _INDEX_CACHE: dict[Path, dict[str, Path]] = {}
 
 
@@ -131,6 +132,12 @@ class TextureResolver:
         return None
 
     def load(self, texture: str | None, *, data: bool = False):
+        """The image of a stored path, read as colors or, with ``data``, as plain values.
+
+        The color space belongs to the image, so a file used both ways becomes
+        two images. Otherwise a gloss map would change the colors of a base
+        color map from the same file.
+        """
         resolved = self.resolve(texture)
         if resolved is None:
             if texture and texture not in self._missing:
@@ -139,32 +146,39 @@ class TextureResolver:
 
                 note("Texture", "not found: %s" % texture, node="")
             return None
-        if UDIM_TOKEN in resolved.name:
-            return self._load_tiles(resolved, data)
-        image = load_image(
-            resolved.name,
-            str(resolved.parent),
-            place_holder=False,
-            recursive=False,
-            check_existing=True,
-        )
+        image = self._open(resolved)
+        if image is None or (image.colorspace_settings.name == NON_COLOR) == data:
+            return image
+        import bpy
+
+        for other in bpy.data.images:
+            if other.filepath == image.filepath and (other.colorspace_settings.name == NON_COLOR) == data:
+                return other
+        if not data or image.users:
+            image = self._open(resolved, check_existing=False)
         if image is not None and data:
-            image.colorspace_settings.name = "Non-Color"
+            image.colorspace_settings.name = NON_COLOR
         return image
 
     @staticmethod
-    def _load_tiles(resolved: Path, data: bool):
+    def _open(resolved: Path, check_existing: bool = True):
+        if UDIM_TOKEN not in resolved.name:
+            return load_image(
+                resolved.name,
+                str(resolved.parent),
+                place_holder=False,
+                recursive=False,
+                check_existing=check_existing,
+            )
         import bpy
 
         try:
-            image = bpy.data.images.load(str(resolved), check_existing=True)
+            image = bpy.data.images.load(str(resolved), check_existing=check_existing)
         except RuntimeError:
             return None
         if image.source != 'TILED':
             image.source = 'TILED'
             image.reload()
-        if data:
-            image.colorspace_settings.name = "Non-Color"
         return image
 
     def _find_relocated(self, texture: str) -> Path | None:

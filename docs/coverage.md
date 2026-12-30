@@ -146,19 +146,24 @@ Highlights, roughness and metalness have these limits:
 - An animated specular level or glossiness of a Standard material is not
   imported. The material gets the default, a level of 0 or a glossiness of 0.1,
   and the report says so.
-- A map of the specular level replaces the value. Its amount is not applied
-  unless it is 0, and a map other than a Bitmap is left out. The report mentions
-  both.
+- A map of the specular level or the glossiness replaces the value by its amount.
+  The alpha of the image is used where the Bitmap is set to it. A map other than
+  a Bitmap is left out, and the report says so.
 - A metalness map of a Physical material is not imported, which the report also
   says. The metalness value is used.
-- When a Physical material has its roughness switched to glossiness, the value is
-  converted. A map is used as it is, and the report says so.
+- When a Physical material has its roughness switched to glossiness, the value and
+  its map are converted.
+- V-Ray, Corona and Corona Skin maps in the glossiness slot are inverted into a
+  roughness, as the value is. No local scene has an image there, so this is not
+  checked, and neither is V-Ray's option to use roughness instead.
 - The transparency of a Physical material becomes Transmission, so glass
   refracts and keeps its reflections. Only the cutout map makes a surface vanish.
 - Glossiness is taken as one minus roughness. The look of a highlight has not
   been compared with a 3ds Max render.
 - The Multi-Layer shader gets the default glossiness and Blender's default
-  Specular of 0.5, without a note. Strauss has no specular level and gets 0.5 too.
+  Specular of 0.5, without a note, and its maps are read in Blinn's order, which
+  is not its own. Strauss has no specular level and gets 0.5 too. The map of its
+  metalness is not read.
 
 Self-illumination becomes emission:
 
@@ -179,8 +184,8 @@ scene can look brighter than in 3ds Max.
 
 | Texture | Status | Details |
 |---|---|---|
-| Bitmap | Yes | Including UDIM sets and paths from the asset table. Cropping, output settings and alpha source are ignored |
-| Slots of a Standard material | Partly | Diffuse, specular level, opacity and bump; glossiness too, except in the older layout that 3ds Max 3 files use. Not ambient, specular color, self-illumination, filter, reflection, refraction and displacement |
+| Bitmap | Yes | Including UDIM sets and paths from the asset table. Cropping and output settings are ignored. The mono channel and alpha source count for the specular level and glossiness of Standard materials only |
+| Slots of a Standard material | Partly | Diffuse, specular level, glossiness, opacity and bump, in the order of each shader. Not ambient, specular color, self-illumination, filter, reflection, refraction and displacement |
 | Tiling, offset, W angle, mirror, mapping channel | Partly | Standard materials only. Not U and V angles, environment or planar mapping. Tiling or mirroring on one axis is applied to both |
 | RGB Tint, Normal Bump | Partly | Standard materials only. No channel mixing, flips or second bump map |
 | Checker | Partly | In the diffuse slot of Standard materials. The two colors, without the maps in them or soften |

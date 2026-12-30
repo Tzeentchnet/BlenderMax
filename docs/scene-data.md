@@ -1416,9 +1416,12 @@ parameter block uses this layout:
 Texmaps stores keyed references `2 * slot` (amount controller) and
 `2 * slot + 1` (map) for slots 0 ambient, 1 diffuse, 2 specular, 3 glossiness,
 4 specular level, 5 self-illumination, 6 opacity, 7 filter, 8 bump,
-9 reflection, 10 refraction, and 11 displacement. Chunk `0x5003` is a bitmask
-of enabled slots; in a 10,619-container sample it matched the populated slots
-exactly except for one disabled map. `0x5100`-`0x510B` hold per-slot amounts.
+9 reflection, 10 refraction, and 11 displacement. These are the `ID_` constants
+of the SDK; slots 3 and 4 are **unverified** in this layout, as no sample uses
+them. Materials with a shader
+[order their slots differently](#map-slots-of-each-shader). Chunk `0x5003` is a
+bitmask of enabled slots; in a 10,619-container sample it matched the populated
+slots exactly except for one disabled map. `0x5100`-`0x510B` hold per-slot amounts.
 A legacy Bitmap (`0x0240`) stores its path in `0x5010 -> 0x1230`.
 
 **Confirmed** for 3ds Max 3 (ONI, 17 bump slots) through Max 2010+ (Halo,
@@ -1438,6 +1441,46 @@ Normal Bump strength x amount; Bump strength = min(amount, 1) and distance =
 max(amount, 1), inverted for a negative amount. How the amount compares with
 Blender's Bump distance is unverified (no render ground truth).
 
+### Map slots of each shader
+
+In a Standard material with a ParamBlock2, the meaning of a Texmaps slot depends
+on the shader. The order is the table "Map Channels for Standard Material
+Shaders" in Autodesk's MAXScript help, counted from 0:
+
+| Map | Blinn, Phong, Metal | Oren-Nayar-Blinn, Translucent | Anisotropic | Strauss |
+|---|---:|---:|---:|---:|
+| Diffuse | 1 | 1 | 1 | 0 |
+| Specular color | 2 | 2 | 2 | |
+| Specular level | 3 | 4 | 4 | |
+| Glossiness | 4 | 3 | 5 | 1 |
+| Self-illumination | 5 | 5 | 8 | |
+| Opacity | 6 | 6 | 9 | 3 |
+| Bump | 8 | 10 | 11 | 5 |
+
+**Confirmed** by file names: with Blinn, Phong and Metal, 283 images in slot 3
+differ from the diffuse image, 216 of them have "spec" in their name and none
+"gloss". Strauss materials keep `_bump` images in slot 5, and Anisotropic ones
+`_glow` in slot 8 and `_bump` in slot 11. The help also has a Multi-Layer order,
+which BlenderMax does not use, because no sample was available.
+
+The property list on the same help page names `maps[3]` as glossiness and
+`maps[4]` as specular level. That is the order of Translucent, not of Blinn.
+
+### Number output of a Bitmap
+
+A slot that takes a number, such as the specular level, reads one channel of a
+Bitmap. The ParamBlock2 of the Bitmap tells which one:
+
+| Parameter | Values |
+|---:|---|
+| 9 mono channel output | 0 RGB intensity, 1 alpha |
+| 10 RGB channel output | 0 RGB, 1 alpha as gray |
+| 11 alpha source | 0 image alpha, 1 RGB intensity, 2 none (opaque) |
+
+The values are those of the documented properties. The parameter IDs are
+**observed**: 792 of 1,058 specular level Bitmaps output their alpha, mostly that
+of the diffuse image. With an alpha source of none the alpha is 1 everywhere.
+
 ### Self-illumination
 
 A **Standard** material keeps a switch, an amount and a color. With the switch on,
@@ -1456,8 +1499,8 @@ ignored: 521 of 51,714 materials have one. The parameter IDs depend on the shade
 Parameter 8 is the diffuse level in Oren-Nayar-Blinn, the anisotropy in
 Anisotropic and a gray color in Translucent, so reading Blinn's IDs there gives
 a wrong glow. The older layout has only an amount, in
-[parameter 5](#3ds-max-3-standard-material). An enabled map in Texmaps slot 5
-replaces the values.
+[parameter 5](#3ds-max-3-standard-material). An enabled map in the
+[self-illumination slot](#map-slots-of-each-shader) replaces the values.
 
 The other materials:
 
@@ -1492,8 +1535,11 @@ The specular level is a fraction too, but can exceed 1 (100%). It is 0, the
 default, in 9,186 of 12,643 used Phong, Blinn and Metal materials and above 1 in
 20. BlenderMax limits it to 0-1 and uses it as Specular, for this layout and the
 older one, where it is [parameter 4](#3ds-max-3-standard-material). The strength
-has not been compared with a 3ds Max render. An enabled map in Texmaps slot 4
-replaces the level: 39 of 16,004 used materials have one, 19 of them a Checker.
+has not been compared with a 3ds Max render.
+
+An enabled map in the [slot](#map-slots-of-each-shader) of the specular level or
+the glossiness replaces the value by the amount of the slot. Of 15,176 used Phong,
+Blinn and Metal materials, 1,060 have a level map and 37 a glossiness map.
 
 Parameters 2 and 5 of the extended block in reference 4 of the material are the
 filter color and the opacity falloff, not a specular level or a metalness.

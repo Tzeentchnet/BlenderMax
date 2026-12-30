@@ -2024,29 +2024,64 @@ class SurfaceTests(unittest.TestCase):
         self.assertEqual(animated.get('glossines'), import_max.DEFAULT_SPECULAR_LEVEL)
         self.assertEqual(self.notes(), ["animated specular level is not imported; the default is used"])
 
-    def level_map(self, amount=None, enabled=True, path="shine.tga"):
-        """A material with a specular level of 0.25 and a map in that slot."""
-        children = [Node(import_max.TEXMAP_ENABLED, data=u32(enabled << import_max.TEXMAP_SPECULAR_LEVEL))]
-        if amount is not None:
-            children.append(Node(import_max.TEXMAP_AMOUNT + import_max.TEXMAP_SPECULAR_LEVEL, data=f32(amount)))
-        texmaps = Node(0x0005, children, guid=import_max.LEGACY_TEXMAPS,
-                       keyed={2 * import_max.TEXMAP_SPECULAR_LEVEL + 1: Node(0x0007)})
-        with patch.object(import_max, "texmap_path", side_effect=lambda info: path if info is not None else None), \
-                patch.object(import_max, "texmap_info",
-                             side_effect=lambda texmap: texmap and import_max.max_texmaps.TexmapInfo()):
-            return self.standard(import_max.SHADER_BLINN, (1, 2, self.GRAY), (9, 6, 0.25), (10, 6, 0.1), texmaps=texmaps)
+    def with_maps(self, shader, maps, *parameters, enabled=~0, amounts=None, mono="BRIGHTNESS"):
+        """A material whose Texmaps slots hold ``maps``: {slot: file, or None for an unread map}."""
+        info = import_max.max_texmaps.TexmapInfo
+        texmaps = Node(0x0005, [Node(import_max.TEXMAP_ENABLED, data=u32(enabled & 0xFFFFFFFF))] + [
+            Node(import_max.TEXMAP_AMOUNT + slot, data=f32(amount)) for slot, amount in (amounts or {}).items()],
+            guid=import_max.LEGACY_TEXMAPS, keyed={2 * slot + 1: Node(0x0007, data=path) for slot, path in maps.items()})
+        with patch.object(import_max, "texmap_path", side_effect=lambda info: info and info.bitmap.data), \
+                patch.object(import_max, "texmap_info", side_effect=lambda texmap: texmap and info(texmap, mono=mono)):
+            if shader is None:
+                values = legacy_block({3: 0.5, 4: 0.25})
+                values.guid = import_max.LEGACY_PARAMBLOCK
+                with ExitStack() as stack:
+                    stub_chunk_access(stack)
+                    return import_max.get_legacy_standard_material([values, texmaps])
+            return self.standard(shader, (1, 2, self.GRAY), *parameters, texmaps=texmaps)
 
-    def test_specular_level_map(self):
-        self.assertEqual(self.level_map().get('levelmap'), "shine.tga")
-        self.assertIsNone(self.level_map(enabled=False).get('levelmap'))
-        self.assertIsNone(self.level_map(amount=0.0).get('levelmap'))
+    def test_every_shader_orders_its_maps(self):
+        blinn = dict(bitmap=1, levelmap=3, shinmap=4, transmap=6, bumpmap=8)
+        rough = dict(bitmap=1, levelmap=4, shinmap=3, transmap=6, bumpmap=10)
+        for shader, order, self_illum in (
+            (import_max.SHADER_BLINN, blinn, 5), (import_max.SHADER_PHONG, blinn, 5), (import_max.SHADER_METAL, blinn, 5),
+            (import_max.SHADER_OREN_NAYAR_BLINN, rough, 5), (import_max.SHADER_TRANSLUCENT, rough, 5),
+            (import_max.SHADER_ANISOTROPIC, dict(bitmap=1, levelmap=4, shinmap=5, transmap=9, bumpmap=11), 8),
+            (import_max.SHADER_STRAUSS, dict(bitmap=0, levelmap=None, shinmap=1, transmap=3, bumpmap=5), None),
+            (None, dict(bitmap=1, levelmap=4, shinmap=3, transmap=6, bumpmap=8), 5),
+        ):
+            max_report.clear()
+            material = self.with_maps(shader, {slot: "%d.tga" % slot for slot in range(12)})
+            for key, slot in order.items():
+                self.assertEqual(material.get(key), None if slot is None else "%d.tga" % slot, (shader, key))
+            self.assertIsNone(material.get('glossmap'))
+            glow = [note for note in self.notes() if note.startswith("self-illumination map")]
+            self.assertEqual(len(glow), 0 if self_illum is None else 1, shader)
+            if self_illum is not None:
+                max_report.clear()
+                self.with_maps(shader, {self_illum: "glow.tga"})
+                self.assertIn("self-illumination map is not imported; the material does not glow", self.notes())
+
+    def test_highlight_maps(self):
+        values = ((9, 6, 0.25), (10, 6, 0.5))
+        blinn = import_max.SHADER_BLINN
+        both = {3: "level.tga", 4: "gloss.tga"}
+        material = self.with_maps(blinn, both, *values)
+        self.assertEqual((material.get('levelmap'), material.get('shinmap')), ("level.tga", "gloss.tga"))
+        self.assertEqual((material.get('levelmap_inverted'), material.get('shinmap_inverted')), (False, True))
+        self.assertEqual((material.get('levelmap_alpha'), material.get('levelmap_amount')), (False, 1.0))
+        self.assertTrue(self.with_maps(blinn, both, *values, mono="ALPHA").get('levelmap_alpha'))
+        off = self.with_maps(blinn, both, *values, enabled=1 << 4, amounts={4: 0.0})
+        self.assertEqual((off.get('levelmap'), off.get('shinmap')), (None, None))
+        self.assertEqual(self.with_maps(blinn, both, *values, amounts={4: 0.5}).get('shinmap_amount'), 0.5)
+        # Without an alpha source the alpha is 1 everywhere, so no image is needed.
+        opaque = self.with_maps(blinn, both, *values, amounts={4: 0.5}, mono="OPAQUE")
+        self.assertEqual([opaque.get(key) for key in ('levelmap', 'shinmap', 'glossines', 'shinines')], [None, None, 1.0, 0.75])
         self.assertEqual(self.notes(), [])
-        partial = self.level_map(amount=0.5)
-        self.assertEqual(partial.get('levelmap'), "shine.tga")
-        other = self.level_map(path=None)
-        self.assertEqual((other.get('levelmap'), other.get('glossines')), (None, 0.25))
-        self.assertEqual(self.notes(), ["the specular level map is used in full, not at its amount of 50%",
-                                        "specular level map is not imported; the value is used"])
+        other = self.with_maps(blinn, {3: None, 4: None}, *values)
+        self.assertEqual((other.get('levelmap'), other.get('glossines'), other.get('shinines')), (None, 0.25, 0.5))
+        self.assertEqual(self.notes(), ["specular level map is not imported; the value is used",
+                                        "glossiness map is not imported; the value is used"])
 
     def test_only_strauss_is_metallic(self):
         # Parameter 5 of the extended block is the opacity falloff.
@@ -2083,9 +2118,9 @@ class SurfaceTests(unittest.TestCase):
         self.assertEqual(self.physical(roughness=0.25, inverted=1).get('shinines'), 0.25)
         self.assertEqual(self.physical(reflectivity=0.5).get('glossines'), 0.25)
         self.assertEqual(self.notes(), [])
-        self.physical(maps={4: Node(0x0007), 5: Node(0x0008)}, inverted=1)
-        self.assertEqual(self.notes(), ["the roughness map holds glossiness; it is not inverted",
-                                        "metalness map is not imported"])
+        self.assertIsNone(self.physical(roughness=0.25).get('shinmap_inverted'))
+        self.assertTrue(self.physical(maps={5: Node(0x0008)}, inverted=1).get('shinmap_inverted'))
+        self.assertEqual(self.notes(), ["metalness map is not imported"])
 
     def raytrace(self, level, glossiness):
         # The antialiasing block holds a quality, a switch, a threshold and another switch in 1-4.
@@ -2149,6 +2184,48 @@ class SurfaceTests(unittest.TestCase):
             self.assertEqual((level.default_value, level.is_linked), (0.25, linked))
             if linked:
                 self.assertEqual(level.links[0].from_node.image, image)
+
+    def test_highlight_map_nodes(self):
+        images = {name: bpy.data.images.new(name, 4, 4, alpha=True) for name in ("wall.tga", "gloss.tga")}
+        for image in images.values():
+            self.addCleanup(bpy.data.images.remove, image)
+        obj = bpy.data.objects.new("ball", bpy.data.meshes.new("ball"))
+        self.addCleanup(bpy.data.meshes.remove, obj.data)
+        loads = []
+
+        def load(texture, data=False):
+            loads.append((texture, data))
+            return images.get(texture)
+
+        def build(**values):
+            loads.clear()
+            material = import_max.Material()
+            for key, value in {'bitmap': "wall.tga", 'shinines': 0.5, 'glossines': 0.25, **values}.items():
+                material.set(key, value)
+            target = bpy.data.materials.new("ball")
+            self.addCleanup(bpy.data.materials.remove, target)
+            import_max.build_material(SimpleNamespace(load=load), obj, target, material)
+            nodes = target.node_tree.nodes
+            return next(node for node in nodes if node.type == 'BSDF_PRINCIPLED').inputs, nodes
+
+        # The alpha of the base color image: one image node for both, and its colors stay colors.
+        inputs, nodes = build(levelmap="wall.tga", levelmap_alpha=True)
+        link = inputs['Specular IOR Level'].links[0]
+        self.assertEqual((link.from_socket.name, link.from_node), ("Alpha", inputs['Base Color'].links[0].from_node))
+        self.assertEqual(loads, [("wall.tga", False)])
+        # A glossiness becomes a roughness: 1 - (0.5 * 0.75 + 0.25 * map).
+        inputs, nodes = build(shinmap="gloss.tga", shinmap_inverted=True, shinmap_amount=0.25)
+        scale = inputs['Roughness'].links[0].from_node
+        self.assertEqual((scale.operation, scale.inputs[1].default_value, scale.inputs[2].default_value),
+                         ('MULTIPLY_ADD', -0.25, 0.625))
+        self.assertEqual((scale.inputs[0].links[0].from_node.image, scale.inputs[0].links[0].from_socket.name),
+                         (images["gloss.tga"], "Color"))
+        self.assertEqual(loads, [("wall.tga", False), ("gloss.tga", True)])
+        # A roughness map drives the input as it is, and a missing one leaves the value.
+        inputs, nodes = build(shinmap="gloss.tga")
+        self.assertEqual(inputs['Roughness'].links[0].from_node.type, 'TEX_IMAGE')
+        inputs, nodes = build(shinmap="missing.tga", shinmap_inverted=True)
+        self.assertEqual((inputs['Roughness'].is_linked, inputs['Roughness'].default_value), (False, 0.5))
 
 
 class EmissionTests(unittest.TestCase):

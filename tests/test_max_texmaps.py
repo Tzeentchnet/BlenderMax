@@ -172,6 +172,18 @@ class ResolveTests(unittest.TestCase):
         self.assertIs(resolve(self.bitmap).bitmap, self.bitmap)
         self.assertIsNone(resolve(self.bitmap).placement)
 
+    def test_bitmap_number_output(self):
+        # 9 is the mono channel output and 11 the alpha source.
+        for output, source, expected in ((0, 0, max_texmaps.BRIGHTNESS), (0, 2, max_texmaps.BRIGHTNESS),
+                                         (1, 0, max_texmaps.ALPHA), (1, 1, max_texmaps.BRIGHTNESS),
+                                         (1, 2, max_texmaps.OPAQUE)):
+            block = chunk(PARAMBLOCK2, children=[record(9, 1, output), record(11, 1, source)])
+            bitmap = chunk(BITMAP, [None, block])
+            self.assertEqual(resolve(bitmap).mono, expected)
+            # A tint gives the brightness of its color.
+            self.assertEqual(resolve(self.tint(((1.0, 0.0, 0.0),), inner=bitmap)).mono, max_texmaps.BRIGHTNESS)
+        self.assertEqual(resolve(self.bitmap).mono, max_texmaps.BRIGHTNESS)
+
     def test_bitmap_placement_survives_a_tint(self):
         bitmap = chunk(BITMAP, [uvgen({**DEFAULT_UVGEN, 2: 10.0, 3: 10.0})])
         info = resolve(self.tint(((0.5, 0.0, 0.0), (0.0, 0.5, 0.0), (0.0, 0.0, 0.5)), inner=bitmap))
