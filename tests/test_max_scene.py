@@ -10,6 +10,7 @@ Run with:
 
 from __future__ import annotations
 
+import collections
 import math
 import struct
 import sys
@@ -19,16 +20,20 @@ from pathlib import Path
 from unittest.mock import patch
 
 import bpy
+import numpy as np
 
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 if str(REPOSITORY_ROOT) not in sys.path:
     sys.path.insert(0, str(REPOSITORY_ROOT))
 
-from source import import_max, max_report, max_scene_objects  # noqa: E402
+from source import import_max, max_report, max_scene_objects, max_spline_render  # noqa: E402
 from source.import_max import Mesh3d, stored_mesh_layout  # noqa: E402
 from source.max_primitives import (  # noqa: E402
+    CHAMFER_BOX,
     build_capsule,
+    build_chamfer_box,
+    build_chamfer_cylinder,
     build_geosphere,
     build_tube,
     get_primitive_parameters,
@@ -189,6 +194,248 @@ class PrimitiveTests(unittest.TestCase):
         self.assertEqual(len(mesh.verts) // 3, 4 * 12)
 
 
+class PrimitivePlacementTests(unittest.TestCase):
+    """Box, Cylinder and Cone stand on their pivot; nothing follows the 3D cursor."""
+
+    def setUp(self):
+        self.objects = []
+
+    def tearDown(self):
+        bpy.context.scene.cursor.location = (0.0, 0.0, 0.0)
+        for obj in self.objects:
+            mesh = obj.data
+            bpy.data.objects.remove(obj)
+            if mesh is not None and not mesh.users:
+                bpy.data.meshes.remove(mesh)
+
+    def build(self, creator, *values):
+        # Packed ParamBlock2 records: parameter values follow the first child.
+        block = Node(0x0008, [Node(0x0001, data=u32(len(values)))]
+                     + [pb2_parameter(i, v) for i, v in enumerate(values)])
+        node = Node(0x0001, [Node(0x0962, data="Prim")])
+        settings = ("scene.max", {'PRIMITIVE'}, False, None)
+        with ExitStack() as stack:
+            stub_chunk_access(stack)
+            created = creator(bpy.context, settings, node, Node(0x10, refs=[block]), None, Node(0x2005, guid=0))
+        self.objects.extend(created)
+        self.assertEqual(len(created), 1)
+        obj = created[0]
+        return [obj.matrix_world @ vertex.co for vertex in obj.data.vertices]
+
+    def z_range(self, points):
+        return round(min(p.z for p in points), 5), round(max(p.z for p in points), 5)
+
+    def radius_at(self, points, z):
+        return round(max(math.hypot(p.x, p.y) for p in points if abs(p.z - z) < 1e-5), 5)
+
+    def test_box_base_sits_on_pivot(self):
+        points = self.build(import_max.create_box, 4.0, 2.0, 3.0)
+        self.assertEqual(self.z_range(points), (0.0, 3.0))
+        self.assertEqual(round(max(p.x for p in points), 5), 1.0)
+        self.assertEqual(round(max(p.y for p in points), 5), 2.0)
+        self.assertEqual(self.z_range(self.build(import_max.create_box, 4.0, 2.0, -3.0)), (-3.0, 0.0))
+
+    def test_cylinder_base_sits_on_pivot(self):
+        self.assertEqual(self.z_range(self.build(import_max.create_cylinder, 1.5, 4.0)), (0.0, 4.0))
+        self.assertEqual(self.z_range(self.build(import_max.create_cylinder, 1.5, -4.0)), (-4.0, 0.0))
+
+    def test_cone_keeps_radius_one_on_pivot(self):
+        points = self.build(import_max.create_cone, 2.0, 0.5, 4.0)
+        self.assertEqual(self.z_range(points), (0.0, 4.0))
+        self.assertEqual(self.radius_at(points, 0.0), 2.0)
+        self.assertEqual(self.radius_at(points, 4.0), 0.5)
+        points = self.build(import_max.create_cone, 2.0, 0.5, -4.0)
+        self.assertEqual(self.z_range(points), (-4.0, 0.0))
+        self.assertEqual(self.radius_at(points, 0.0), 2.0)
+        self.assertEqual(self.radius_at(points, -4.0), 0.5)
+
+    def test_sphere_stays_centered(self):
+        points = self.build(import_max.create_sphere, 2.0)
+        self.assertEqual(self.z_range(points), (-2.0, 2.0))
+
+    def test_ignores_3d_cursor(self):
+        bpy.context.scene.cursor.location = (5.0, 6.0, 7.0)
+        points = self.build(import_max.create_sphere, 2.0)
+        self.assertEqual(tuple(self.objects[-1].matrix_world.translation), (0.0, 0.0, 0.0))
+        self.assertEqual(self.z_range(points), (-2.0, 2.0))
+        self.assertEqual(round(max(p.x for p in points), 5), 2.0)
+
+
+def chamfer_box_parameters(length=2.0, width=4.0, height=1.0, fillet=0.25, segments=(1, 1, 1),
+                           fillet_segments=2, smooth=1, mapping=1):
+    values = [f32(length), f32(width), f32(height), f32(fillet), *map(i32, segments),
+              i32(fillet_segments), i32(smooth), i32(mapping)]
+    return dict(enumerate(values))
+
+
+def chamfer_cylinder_parameters(radius=1.0, height=3.0, fillet=0.2, height_segments=2, fillet_segments=3,
+                                sides=8, cap_segments=2, smooth=1, sliced=0):
+    values = [f32(radius), f32(height), f32(fillet), i32(height_segments), i32(fillet_segments), i32(sides),
+              i32(cap_segments), i32(smooth), i32(sliced), f32(0.0), f32(90.0), i32(1)]
+    return dict(enumerate(values))
+
+
+def vertices_of(mesh):
+    return [tuple(mesh.verts[i:i + 3]) for i in range(0, len(mesh.verts), 3)]
+
+
+def is_closed_surface(mesh):
+    """Every edge is shared by exactly two faces, once in each direction."""
+    edges = collections.Counter()
+    for face in mesh.faces:
+        for a, b in zip(face, face[1:] + face[:1]):
+            edges[a, b] += 1
+    return all(count == 1 and edges.get((b, a)) == 1 for (a, b), count in edges.items())
+
+
+class ChamferPrimitiveTests(unittest.TestCase):
+    def test_chamfer_box_matches_max_layout(self):
+        # Faces of a collapsed ChamferBox (one segment per side, two fillet
+        # segments) as MAX saved them in a production scene.
+        mesh = Mesh3d()
+        self.assertTrue(build_chamfer_box(mesh, chamfer_box_parameters(), True))
+        self.assertEqual(len(mesh.verts) // 3, 56)
+        self.assertEqual(len(mesh.faces), 62)
+        self.assertEqual(mesh.faces[:13], [
+            [0, 2, 3, 1], [0, 4, 5], [0, 5, 6], [0, 6, 7, 2], [2, 7, 8], [2, 8, 9], [2, 9, 10, 3],
+            [3, 10, 11], [3, 11, 12], [3, 12, 13, 1], [1, 13, 14], [1, 14, 15], [1, 15, 4, 0]])
+        self.assertEqual(mesh.faces[13], [4, 16, 17, 5])
+        self.assertEqual(mesh.faces[49:51], [[40, 55, 41], [41, 55, 42]])
+        self.assertEqual(mesh.faces[-1], [54, 52, 53, 55])
+        vertices = vertices_of(mesh)
+        # Top grid from +y, then the first fillet ring from the (-x, +y) corner.
+        self.assertEqual(vertices[0], (-1.75, 0.75, 1.0))
+        self.assertEqual(vertices[52], (1.75, -0.75, 0.0))
+        corner = vertices[4]
+        self.assertAlmostEqual(corner[1], 0.75 + 0.25 * math.sin(math.pi / 4))
+        self.assertAlmostEqual(corner[2], 0.75 + 0.25 * math.cos(math.pi / 4))
+        self.assertEqual(set(mesh.smoothing), {1})
+        self.assertTrue(is_closed_surface(mesh))
+
+    def test_chamfer_box_uvs(self):
+        mesh = Mesh3d()
+        build_chamfer_box(mesh, chamfer_box_parameters(), True)
+        coords, faces = mesh.maps[1]
+        self.assertEqual([len(f) for f in faces], [len(f) for f in mesh.faces])
+
+        def uv(face, corner):
+            index = faces[face][corner]
+            return round(coords[3 * index], 6), round(coords[3 * index + 1], 6)
+
+        # Top and bottom are planar over the whole box, the bottom mirrored in v.
+        self.assertEqual(uv(0, 0), (0.0625, 0.875))
+        self.assertEqual(uv(61, 1), (0.9375, 0.875))
+        # The side band wraps by chord length over the perimeter plus four
+        # fillet radii, and closes its seam at u = 1.
+        chord = 2 * 0.25 * math.sin(math.pi / 8)
+        perimeter = 2 * 3.5 + 2 * 1.5 + 8 * chord + 4 * 0.25
+        self.assertEqual(uv(25, 0), (0.0, 1.0))
+        self.assertEqual(uv(25, 2), (round(chord / perimeter, 6), 0.0))
+        self.assertEqual(uv(36, 2), (1.0, 0.0))
+
+    def test_chamfer_box_segments_and_options(self):
+        mesh = Mesh3d()
+        parameters = chamfer_box_parameters(segments=(3, 2, 2), fillet_segments=3, smooth=0, mapping=0)
+        self.assertTrue(build_chamfer_box(mesh, parameters, True))
+        ring = 4 * (3 + 1) + 2 * (2 - 1) + 2 * (3 - 1)
+        self.assertEqual(len(mesh.verts) // 3, 2 * (3 * 4 + 3 * ring) + ring)
+        self.assertEqual(len(mesh.faces), 2 * (6 + 3 * ring) + 2 * ring)
+        self.assertEqual(sum(len(face) == 3 for face in mesh.faces), 8 * 3)
+        self.assertEqual(set(mesh.smoothing), {0})
+        self.assertNotIn(1, mesh.maps)
+        self.assertTrue(is_closed_surface(mesh))
+
+    def test_chamfer_box_edge_cases(self):
+        # A negative height builds below the pivot with outward faces.
+        mesh = Mesh3d()
+        build_chamfer_box(mesh, chamfer_box_parameters(height=-1.0), False)
+        heights = [vertex[2] for vertex in vertices_of(mesh)]
+        self.assertEqual((min(heights), max(heights)), (-1.0, 0.0))
+        self.assertEqual(mesh.faces[0], [1, 3, 2, 0])
+        self.assertTrue(is_closed_surface(mesh))
+        # Without a fillet only the box remains.
+        mesh = Mesh3d()
+        build_chamfer_box(mesh, chamfer_box_parameters(fillet=0.0, fillet_segments=3), False)
+        self.assertEqual((len(mesh.verts) // 3, len(mesh.faces)), (8, 6))
+        self.assertTrue(is_closed_surface(mesh))
+        # A fillet over half the height is clamped; the flat band disappears.
+        mesh = Mesh3d()
+        build_chamfer_box(mesh, chamfer_box_parameters(fillet=5.0), False)
+        heights = [vertex[2] for vertex in vertices_of(mesh)]
+        self.assertEqual((min(heights), max(heights)), (0.0, 1.0))
+        self.assertEqual(len(mesh.faces), 62 - 12)
+        self.assertTrue(is_closed_surface(mesh))
+        # A single fillet segment is a chamfer with its own smoothing group.
+        mesh = Mesh3d()
+        build_chamfer_box(mesh, chamfer_box_parameters(fillet_segments=1), False)
+        self.assertEqual(set(mesh.smoothing), {1, 2})
+        self.assertFalse(build_chamfer_box(Mesh3d(), chamfer_box_parameters(width=0.0), False))
+        self.assertFalse(build_chamfer_box(Mesh3d(), {0: f32(1.0)}, False))
+
+    def test_chamfer_cylinder_matches_max_layout(self):
+        # One cap and fillet segment, two height segments: the layout and
+        # smoothing groups of a collapsed ChamferCyl in a production scene.
+        mesh = Mesh3d()
+        parameters = chamfer_cylinder_parameters(fillet_segments=1, cap_segments=1, sides=18)
+        self.assertTrue(build_chamfer_cylinder(mesh, parameters, True))
+        self.assertEqual((len(mesh.verts) // 3, len(mesh.faces)), (92, 108))
+        self.assertEqual(mesh.faces[0], [0, 1, 2])
+        self.assertEqual(mesh.faces[17], [0, 18, 1])
+        self.assertEqual(mesh.faces[18], [1, 19, 20, 2])
+        self.assertEqual(mesh.faces[90], [73, 91, 74])
+        self.assertEqual(mesh.smoothing, [4] * 18 + [8] * 18 + [16] * 36 + [8] * 18 + [4] * 18)
+        vertices = vertices_of(mesh)
+        self.assertEqual(vertices[0], (0.0, 0.0, 3.0))
+        self.assertAlmostEqual(vertices[1][0], 0.8)
+        self.assertAlmostEqual(vertices[19][0], 1.0)
+        self.assertAlmostEqual(vertices[19][2], 2.8)
+        self.assertEqual(vertices[91], (0.0, 0.0, 0.0))
+        coords, faces = mesh.maps[1]
+        side = faces[36]
+        self.assertEqual([(round(coords[3 * i], 4), coords[3 * i + 1]) for i in side],
+                         [(0.0, 1.0), (0.0, 0.5), (0.0556, 0.5), (0.0556, 1.0)])
+        cap = faces[0]
+        self.assertEqual((round(coords[3 * cap[1]], 6), coords[3 * cap[1] + 1]), (0.9, 0.5))
+        self.assertTrue(is_closed_surface(mesh))
+
+    def test_chamfer_cylinder_counts_and_slice(self):
+        mesh = Mesh3d()
+        with patch("source.max_primitives.note") as noted:
+            self.assertTrue(build_chamfer_cylinder(mesh, chamfer_cylinder_parameters(sliced=1), False))
+        noted.assert_called_once_with("Primitive", "ChamferCyl was rebuilt without its slice")
+        rows = 2 * 2 + 2 * 3 + 2 - 1
+        self.assertEqual(len(mesh.verts) // 3, 8 * rows + 2)
+        self.assertEqual(len(mesh.faces), 8 * (rows + 1))
+        self.assertEqual(set(mesh.smoothing), {4})
+        self.assertTrue(is_closed_surface(mesh))
+        # Negative height, and a fillet as large as the radius.
+        mesh = Mesh3d()
+        build_chamfer_cylinder(mesh, chamfer_cylinder_parameters(height=-3.0, fillet=2.0), False)
+        heights = [vertex[2] for vertex in vertices_of(mesh)]
+        radii = [math.hypot(vertex[0], vertex[1]) for vertex in vertices_of(mesh)]
+        self.assertEqual((min(heights), max(heights)), (-3.0, 0.0))
+        self.assertAlmostEqual(max(radii), 1.0)
+        self.assertTrue(is_closed_surface(mesh))
+        self.assertFalse(build_chamfer_cylinder(Mesh3d(), chamfer_cylinder_parameters(radius=0.0), False))
+
+    def test_legacy_parameter_block_builds_a_mesh(self):
+        node = Node(0x0001, [Node(0x0962, data="ChamferBox01")], super_id=0x1)
+        values = {0: 2.0, 1: 4.0, 2: 1.0, 3: 0.25, 4: 1, 5: 1, 6: 1, 7: 2, 8: 1, 9: 1}
+        box = Node(0x0010, guid=CHAMFER_BOX, super_id=0x10, refs=[legacy_block(values)])
+        settings = ("scene.max", {'PRIMITIVE', 'EMPTY', 'UV'}, False, None)
+        try:
+            with ExitStack() as stack:
+                stub_chunk_access(stack)
+                created, _ = import_max.create_mesh(bpy.context, settings, node, box, None, None)
+            self.assertEqual([(obj.name, obj.type) for obj in created], [("ChamferBox01", 'MESH')])
+            self.assertEqual((len(created[0].data.vertices), len(created[0].data.polygons)), (56, 62))
+            self.assertEqual(created[0].data.uv_layers.active.name, "UVMap")
+        finally:
+            for obj in list(bpy.data.objects):
+                bpy.data.objects.remove(obj)
+            max_report.clear()
+
+
 class StoredMeshTests(unittest.TestCase):
     def test_recognizes_triangle_and_poly_layouts(self):
         tri = Node(0x08FE, [Node(0x0914, data=u32(3) + bytes(36)), Node(0x0912, data=u32(1) + bytes(20))])
@@ -200,6 +447,17 @@ class StoredMeshTests(unittest.TestCase):
             self.assertIsNone(stored_mesh_layout(Node(0x77, [tri], super_id=0x40)))
             truncated = Node(0x08FE, [Node(0x0914, data=u32(9) + bytes(36)), Node(0x0912, data=u32(1) + bytes(20))])
             self.assertIsNone(stored_mesh_layout(Node(0x77, [truncated], super_id=0x10)))
+
+    def test_recognizes_poly_layout_with_dead_vertices(self):
+        # A dead vertex (flag 0x2) is saved as its flag word alone.
+        vertices = u32(4) + bytes(16) + u32(0x2) + bytes(32)
+        edges = Node(0x0108, data=u32(1) + bytes(24))
+        with ExitStack() as stack:
+            stub_chunk_access(stack)
+            poly = Node(0x08FE, [Node(0x0100, data=vertices), edges])
+            self.assertEqual(stored_mesh_layout(Node(0x77, [poly], super_id=0x10)), 'POLY')
+            short = Node(0x08FE, [Node(0x0100, data=vertices[:-4]), edges])
+            self.assertIsNone(stored_mesh_layout(Node(0x77, [short], super_id=0x10)))
 
 
 def knot_record(point, in_vec, out_vec, knot_type=1, line_type=1):
@@ -264,6 +522,191 @@ class ShapeTests(unittest.TestCase):
         self.assertEqual(data.body, "top\n")
         self.assertEqual(data["max_font"], "Arial")
         self.assertEqual(data.size, 25.0)
+
+
+def shape_render_values(renderable=1, thickness=2.0, sides=4, angle=0.0, gen_uvs=0, max8=None):
+    """A shape's rendering ParamBlock values: 3ds Max 7 layout, or Max 8's
+    when ``max8`` holds overrides for the rectangular and Auto Smooth part."""
+    values = {0: thickness, 1: sides, 2: angle, 3: 1.0, 4: 12, 5: 0.0,
+              6: renderable, 7: gen_uvs, 8: renderable, 9: 0, 10: 1}
+    if max8 is not None:
+        values.update({11: 0, 12: 2.0, 13: 6.0, 14: 0.0, 15: 0, 16: 2.0, 17: 6.0, 18: 0.0,
+                       19: 0, 20: 1, 21: math.radians(40.0), 22: 0})
+        values.update(max8)
+    return values
+
+
+def polyline(points, closed=False):
+    points = np.asarray(points, dtype=np.float64)
+    return points, np.zeros(len(points), dtype=bool), closed
+
+
+class RenderableSplineTests(unittest.TestCase):
+    def test_legacy_parameters(self):
+        settings = max_spline_render.render_settings(shape_render_values(thickness=0.6, sides=12, gen_uvs=1))
+        self.assertEqual(settings, {'rectangular': False, 'thickness': 0.6, 'sides': 12, 'angle': 0.0,
+                                    'gen_uvs': True, 'threshold': None})
+
+    def test_max8_rectangular_parameters(self):
+        values = shape_render_values(max8={11: 1, 12: 0.5, 13: 3.0, 14: 30.0})
+        settings = max_spline_render.render_settings(values)
+        self.assertTrue(settings['rectangular'])
+        self.assertEqual((settings['width'], settings['length'], settings['angle']), (0.5, 3.0, 30.0))
+        self.assertAlmostEqual(settings['threshold'], math.radians(40.0), places=6)
+        # Auto Smooth off leaves every face in one smoothing group.
+        values[20] = 0
+        self.assertIsNone(max_spline_render.render_settings(values)['threshold'])
+
+    def test_not_renderable_stays_a_curve(self):
+        # Enable In Viewport alone, the default block, and a Rectangle's own
+        # parameters (length, width, corner radius) are not render meshes.
+        viewport_only = shape_render_values(renderable=0)
+        viewport_only[8] = 1
+        for values in (viewport_only, shape_render_values(renderable=0, max8={}), {0: 2.0, 1: 4.0, 2: 0.0}, {}):
+            self.assertIsNone(max_spline_render.render_settings(values))
+
+    def test_unreadable_renderable_section_is_refused(self):
+        animated = shape_render_values()
+        del animated[0]
+        for values in (shape_render_values(sides=2), shape_render_values(thickness=0.0), animated,
+                       shape_render_values(max8={11: 1, 12: -1.0})):
+            with self.assertRaises(ValueError):
+                max_spline_render.render_settings(values)
+
+    def test_radial_tube_along_open_line(self):
+        settings = max_spline_render.render_settings(shape_render_values(thickness=2.0, sides=4))
+        vertices, faces, smoothing, uv = max_spline_render.sweep_mesh(
+            [polyline([(0, 0, 0), (5, 0, 0), (10, 0, 0)])], settings)
+        self.assertEqual(vertices.shape, (12, 3))
+        # Open ends stay open: two segments of four sides, no caps.
+        self.assertEqual(len(faces), 8)
+        self.assertIsNone(uv)
+        self.assertEqual(set(smoothing), {1})
+        np.testing.assert_allclose(np.hypot(vertices[:, 1], vertices[:, 2]), 1.0, atol=1e-9)
+        # Angle 0 puts the first section vertex on the shape's Z axis.
+        np.testing.assert_allclose(vertices[0], (0.0, 0.0, 1.0), atol=1e-9)
+        self.assertOutward(vertices, faces, axis=lambda p: np.array([p[0], 0.0, 0.0]))
+
+    def assertOutward(self, vertices, faces, axis):
+        for face in faces:
+            corners = vertices[list(face)]
+            normal = np.cross(corners[1] - corners[0], corners[2] - corners[0])
+            centre = corners.mean(axis=0)
+            self.assertGreater(float(np.dot(normal, centre - axis(centre))), 0.0)
+
+    def test_closed_rectangle_corners_are_mitered(self):
+        settings = max_spline_render.render_settings(shape_render_values(thickness=2.0, sides=8))
+        square = [(0, 0, 0), (10, 0, 0), (10, 10, 0), (0, 10, 0)]
+        vertices, faces, _, _ = max_spline_render.sweep_mesh([polyline(square, closed=True)], settings)
+        self.assertEqual((len(vertices), len(faces)), (32, 32))
+        corner = vertices[:8] - np.array(square[0], dtype=float)
+        # In-plane offsets grow by sqrt(2) along the corner bisector; the
+        # height of the section is unchanged.
+        self.assertAlmostEqual(float(np.abs(corner[:, 2]).max()), 1.0, places=9)
+        self.assertAlmostEqual(float(np.linalg.norm(corner[:, :2], axis=1).max()), math.sqrt(2.0), places=9)
+        self.assertAlmostEqual(float(vertices[:, 0].min()), -1.0, places=9)
+        self.assertAlmostEqual(float(vertices[:, 0].max()), 11.0, places=9)
+
+    def test_rectangular_section_and_rotation(self):
+        values = shape_render_values(max8={11: 1, 12: 1.0, 13: 4.0})
+        line = [polyline([(0, 0, 0), (10, 0, 0)])]
+        vertices = max_spline_render.sweep_mesh(line, max_spline_render.render_settings(values))[0]
+        # Length runs along the shape's Z, Width across the path.
+        self.assertAlmostEqual(float(np.ptp(vertices[:, 2])), 4.0, places=9)
+        self.assertAlmostEqual(float(np.ptp(vertices[:, 1])), 1.0, places=9)
+        values[14] = 90.0
+        vertices = max_spline_render.sweep_mesh(line, max_spline_render.render_settings(values))[0]
+        self.assertAlmostEqual(float(np.ptp(vertices[:, 2])), 1.0, places=9)
+        self.assertAlmostEqual(float(np.ptp(vertices[:, 1])), 4.0, places=9)
+
+    def test_auto_smooth_splits_flat_sides_and_sharp_corners(self):
+        values = shape_render_values(sides=4, max8={})
+        corner = [polyline([(0, 0, 0), (10, 0, 0), (10, 10, 0)])]
+        _, faces, smoothing, _ = max_spline_render.sweep_mesh(corner, max_spline_render.render_settings(values))
+        groups = np.array(smoothing).reshape(2, 4)
+        # 90-degree sides and the 90-degree corner both exceed 40 degrees.
+        for segment in range(2):
+            for side in range(4):
+                self.assertFalse(groups[segment, side] & groups[segment, (side + 1) % 4])
+            self.assertFalse(set(groups[0]) & set(groups[1]))
+        values[1] = 12
+        _, _, smoothing, _ = max_spline_render.sweep_mesh(corner, max_spline_render.render_settings(values))
+        groups = np.array(smoothing).reshape(2, 12)
+        self.assertEqual(len(set(groups[0])), 1)
+        self.assertFalse(groups[0, 0] & groups[1, 0])
+
+    def test_mapping_coordinates(self):
+        settings = max_spline_render.render_settings(shape_render_values(sides=6, gen_uvs=1))
+        _, faces, _, uv = max_spline_render.sweep_mesh(
+            [polyline([(0, 0, 0), (1, 0, 0), (4, 0, 0)])], settings)
+        coords, uv_faces = uv
+        self.assertEqual(len(uv_faces), len(faces))
+        # U wraps once around the section (with a seam column), V runs once
+        # along the spline by length.
+        self.assertEqual(sorted(set(np.round(coords[:, 1], 6))), [0.0, 0.25, 1.0])
+        self.assertEqual((coords[:, 0].min(), coords[:, 0].max()), (0.0, 1.0))
+        self.assertEqual(len(coords), 3 * 7)
+
+    def test_vertical_and_non_planar_paths(self):
+        settings = max_spline_render.render_settings(shape_render_values(sides=6))
+        vertices = max_spline_render.sweep_mesh([polyline([(0, 0, 0), (0, 0, 5)])], settings)[0]
+        np.testing.assert_allclose(np.hypot(vertices[:, 0], vertices[:, 1]), 1.0, atol=1e-9)
+        # A closed helix-like loop: every ring stays perpendicular to its
+        # path and at the tube radius from it.
+        angles = np.linspace(0.0, 2.0 * math.pi, 24, endpoint=False)
+        loop = np.column_stack([10 * np.cos(angles), 10 * np.sin(angles), 3 * np.sin(2 * angles)])
+        vertices, faces, _, _ = max_spline_render.sweep_mesh([polyline(loop, closed=True)], settings)
+        rings = vertices.reshape(24, 6, 3) - loop[:, None, :]
+        self.assertEqual(len(faces), 24 * 6)
+        self.assertTrue((np.linalg.norm(rings, axis=2) >= 1.0 - 1e-9).all())
+        self.assertTrue((np.linalg.norm(rings, axis=2) < 1.2).all())
+
+    def test_rejects_degenerate_paths(self):
+        settings = max_spline_render.render_settings(shape_render_values())
+        with self.assertRaises(ValueError):
+            max_spline_render.sweep_mesh([polyline([(0, 0, 0), (0, 0, 0)])], settings)
+        with self.assertRaises(ValueError):
+            max_spline_render.sweep_mesh([], settings)
+
+
+class RenderableShapeImportTests(unittest.TestCase):
+    def tearDown(self):
+        for obj in list(bpy.data.objects):
+            bpy.data.objects.remove(obj)
+        for curve in list(bpy.data.curves):
+            bpy.data.curves.remove(curve)
+        max_report.clear()
+
+    def create(self, values, types):
+        points = [(0, 0, 0), (10, 0, 0), (10, 5, 0)]
+        records = b"".join(knot_record(p, p, p) for p in points)
+        spline = Node(0x1010, [Node(0x2900, data=u32(3)), Node(0x290A, data=records), Node(0x290D, data=u32(0))])
+        line = Node(0x1040, [Node(0x2000, [Node(0x1010, [spline])])], super_id=0x40, refs=[legacy_block(values)])
+        node = Node(0x0001, [Node(0x0962, data="Line01")], super_id=0x1)
+        with ExitStack() as stack:
+            stub_chunk_access(stack)
+            created, _ = import_max.create_mesh(bpy.context, ("scene.max", types, False, None), node, line, None, None)
+        return created
+
+    def test_renderable_line_becomes_a_mesh(self):
+        for types in ({'SHAPE', 'UV'}, {'UV'}):
+            created = self.create(shape_render_values(sides=6, gen_uvs=1), types)
+            self.assertEqual([(obj.name, obj.type) for obj in created], [("Line01", 'MESH')])
+            mesh = created[0].data
+            # Straight segments are not subdivided: three rings of six.
+            self.assertEqual((len(mesh.vertices), len(mesh.polygons)), (18, 12))
+            self.assertIn("UVMap", mesh.uv_layers)
+            for obj in created:
+                bpy.data.objects.remove(obj)
+
+    def test_shape_without_enable_in_renderer_stays_a_curve(self):
+        self.assertEqual([obj.type for obj in self.create(shape_render_values(renderable=0), {'SHAPE'})], ['CURVE'])
+        self.assertEqual(self.create(shape_render_values(renderable=0), {'UV'}), [])
+
+    def test_unreadable_section_keeps_the_curve(self):
+        created = self.create(shape_render_values(sides=2), {'SHAPE'})
+        self.assertEqual([obj.type for obj in created], ['CURVE'])
+        self.assertTrue(any("render mesh not built" in entry[3] for entry in max_report.entries()))
 
 
 class CameraLightTests(unittest.TestCase):
@@ -430,6 +873,28 @@ class SavedNormalTests(unittest.TestCase):
 
         self.assertFalse(applied)
         self.assertIn("Edit Mesh", message)
+
+    def test_face_split_into_triangles_keeps_blender_normals(self):
+        from source import max_normals
+
+        # MAX polygon 0 was imported as two triangles; polygon 1 as one.
+        self.mesh.clear_geometry()
+        self.mesh.from_pydata([(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0), (2, 0.5, 0)], [],
+                              [(0, 1, 2), (0, 2, 3), (1, 4, 2)])
+        tilt = (0.0, 0.6, 0.8)
+        spec = normal_spec([(1, 0, 0), tilt], {0: (0, 0, 0, 0), 1: (1, 1, 1)}, 2, poly=True)
+        base = Node(0xE44F10B3, [Node(0x08FE, [spec])])
+
+        applied, message = max_normals.apply_saved_normals(
+            self.mesh, base, base, True, mathutils_identity(), (2, [0, 0, 1]), True,
+            lambda c: c.guid, lambda c: c.refs, set(),
+        )
+
+        self.assertTrue(applied)
+        self.assertIsNone(message)
+        normals = self.corner_normals()
+        self.assertEqual(normals[6:], [tilt] * 3)
+        self.assertEqual(normals[:6], [(0.0, 0.0, 1.0)] * 6)
 
     def test_rejects_face_count_mismatch(self):
         spec = normal_spec([(0, 0, 1)], {0: (0, 0, 0)}, 5)
@@ -960,6 +1425,24 @@ class XRefTests(unittest.TestCase):
         self.assertIsNone(import_max.xref_source(str(self.master), xref_object("C:\\gone\\x.max", "Hall")))
         self.assertTrue(any("not found" in entry[3] for entry in max_report.entries()))
 
+    def test_source_found_through_the_import_search_settings(self):
+        # A library that ships its source scenes in a maps folder beside the scenes folder.
+        root = Path(self.folder.name)
+        (root / "scenes").mkdir()
+        (root / "textures" / "city").mkdir(parents=True)
+        shipped = root / "textures" / "city" / "tower.max"
+        shipped.write_bytes(b"")
+        master = str(root / "scenes" / "layout.max")
+        record = xref_object("D:\\work\\city\\tower.max", "Tower", nested=True)
+
+        self.assertIsNone(import_max.xref_source(master, record))
+        found = import_max.xref_source(master, record, import_max.TextureResolver(master))
+        self.assertEqual(found, (shipped.resolve(), "Tower"))
+        no_search = import_max.TextureResolver(master, recursive=False)
+        self.assertIsNone(import_max.xref_source(master, record, no_search))
+        directory = import_max.TextureResolver(master, str(root / "textures" / "city"), recursive=False)
+        self.assertEqual(import_max.xref_source(master, record, directory), (shipped.resolve(), "Tower"))
+
     def test_builds_source_object_with_the_xref_node_offset(self):
         from mathutils import Matrix
 
@@ -997,6 +1480,46 @@ class XRefTests(unittest.TestCase):
         self.assertEqual(tuple(created[0].data.vertices[1].co), (1.0, 0.0, 5.0))
         self.assertIs(again[0].data, created[0].data)
         self.assertEqual(again[0].name, "Hall02")
+
+    def import_xref_to(self, names, wanted="Hall"):
+        """Import one XRef naming ``wanted`` from a source scene holding ``names``."""
+        built = []
+
+        def build(context, settings, node, msh, mat, prs):
+            built.append(node)
+            mesh = bpy.data.meshes.new("Hall")
+            mesh.from_pydata([(0, 0, 0), (1, 0, 0), (0, 1, 0)], [], [(0, 1, 2)])
+            obj = bpy.data.objects.new("Hall", mesh)
+            context.collection.objects.link(obj)
+            return [obj], 0
+
+        with ExitStack() as stack:
+            stub_chunk_access(stack)
+            stack.enter_context(patch.object(import_max, "read_xref_scene",
+                                             return_value=(import_max.scene_state(), names)))
+            stack.enter_context(patch.object(import_max, "create_mesh", side_effect=build))
+            stack.enter_context(patch.object(import_max, "apply_saved_normals"))
+            record = xref_object(str(self.source), wanted)
+            _, created = import_max.create_object(bpy.context, self.settings, scene_node("Hall01", record), False)
+        return built, created
+
+    def test_renamed_source_object_falls_back_to_the_only_geometry(self):
+        renamed = scene_node("Hall_v2", Node(0x08FE, super_id=0x10))
+        camera = scene_node("Camera01", Node(0x1001, super_id=0x20))
+        helper = scene_node("Root", None)
+        built, created = self.import_xref_to({"Hall_v2": renamed, "Camera01": camera, "Root": helper})
+        self.assertEqual(built, [renamed])
+        self.assertEqual([obj.name for obj in created], ["Hall01"])
+        self.assertTrue(any("'Hall' not found in hallways.max; using its only geometry object 'Hall_v2'" in entry[3]
+                            for entry in max_report.entries()))
+
+    def test_renamed_source_object_among_several_stays_unresolved(self):
+        first = scene_node("Hall_a", Node(0x08FE, super_id=0x10))
+        second = scene_node("Hall_b", Node(0x08FE, super_id=0x10))
+        built, created = self.import_xref_to({"Hall_a": first, "Hall_b": second})
+        self.assertEqual((built, created), ([], []))
+        messages = [entry[3] for entry in max_report.entries()]
+        self.assertIn("object 'Hall' not found in hallways.max", messages)
 
     def test_missing_source_object_is_reported(self):
         record = xref_object(str(self.source), "Ghost")
@@ -1138,6 +1661,91 @@ class ScriptedMaterialTests(unittest.TestCase):
         self.assertEqual(len(self.obj.data.materials), 0)
 
 
+def flagged_node(name, parent_index, flags):
+    """A scene node whose 0x0960 holds its parent index and node flags."""
+    return Node(0x0001, [Node(0x0960, data=u32(parent_index) + u32(flags)), Node(0x0962, data=name)],
+                super_id=0x1)
+
+
+class HiddenNodeTests(unittest.TestCase):
+    HIDDEN = import_max.NODE_HIDDEN
+    GROUP = import_max.NODE_GROUP_HEAD
+    MEMBER = 0x100  # group member bit; never read by the importer
+
+    def setUp(self):
+        # Child index: 0 root, 1 visible, 2 hidden, 3 hidden linked parent,
+        # 4 its visible child, 5 hidden group head, 6 member not itself
+        # flagged, 7 nested group head, 8 member of the nested group, 9 light.
+        self.nodes = [
+            Node(0x0001, super_id=0x1),
+            flagged_node("Box01", 0, 0x00800800),
+            flagged_node("Plane02", 0, 0x00901000),
+            flagged_node("Arm", 0, self.HIDDEN),
+            flagged_node("Hand", 3, 0),
+            flagged_node("Group01", 0, self.HIDDEN | self.GROUP),
+            flagged_node("Seat", 5, self.MEMBER),
+            flagged_node("Group02", 5, self.GROUP | self.MEMBER),
+            flagged_node("Leg", 7, self.MEMBER),
+            flagged_node("Omni01", 0, self.HIDDEN),
+        ]
+        self.scene = Node(0x2000, self.nodes)
+        self.stack = ExitStack()
+        self.stack.enter_context(patch.object(import_max, "SCENE_LIST", [self.scene]))
+
+    def tearDown(self):
+        self.stack.close()
+        for obj in list(bpy.data.objects):
+            bpy.data.objects.remove(obj)
+        for light in list(bpy.data.lights):
+            bpy.data.lights.remove(light)
+        for mesh in list(bpy.data.meshes):
+            bpy.data.meshes.remove(mesh)
+
+    def test_hidden_flag_and_hidden_groups(self):
+        hidden = [import_max.get_node_name(node) for node in self.nodes[1:] if import_max.is_node_hidden(node)]
+        self.assertEqual(hidden, ["Plane02", "Arm", "Group01", "Seat", "Group02", "Leg", "Omni01"])
+
+    def test_short_flag_chunk_is_not_hidden(self):
+        node = Node(0x0001, [Node(0x0960, data=u32(0))], super_id=0x1)
+        self.assertEqual(import_max.get_node_flags(node), 0)
+        self.assertFalse(import_max.is_node_hidden(node))
+
+    def test_object_outside_view_layer_is_disabled_in_viewports(self):
+        obj = bpy.data.objects.new("Plane02", bpy.data.meshes.new("Plane02"))
+        import_max.hide_hidden_nodes(bpy.context, [(self.nodes[2], "Plane02", [obj])])
+        self.assertEqual((obj.hide_viewport, obj.hide_render), (True, True))
+
+    def test_scene_keeps_hidden_objects_hidden(self):
+        def create_object(context, settings, node, transform):
+            name = import_max.get_node_name(node)
+            data = bpy.data.lights.new(name, 'POINT') if name.startswith("Omni") else bpy.data.meshes.new(name)
+            obj = bpy.data.objects.new(name, data)
+            context.collection.objects.link(obj)
+            return name, [obj]
+
+        settings = ("scene.max", set(), False, None)
+        with ExitStack() as stack:
+            stub_chunk_access(stack)
+            stack.enter_context(patch.object(import_max, "create_object", side_effect=create_object))
+            stack.enter_context(patch.object(import_max, "get_matrix_mesh_material", return_value=(None,) * 4))
+            stack.enter_context(patch.dict(import_max.import_options, {"use_layers": False}))
+            import_max.make_scene(bpy.context, settings, mathutils_identity(), False, self.scene,
+                                  {"enabled": False})
+
+        state = {obj.name: (obj.hide_get(), obj.hide_render) for obj in bpy.context.scene.objects}
+        self.assertEqual(state, {
+            "Box01": (False, False),
+            "Plane02": (True, True),
+            "Arm": (True, True),
+            "Hand": (False, False),
+            "Group01": (True, True),
+            "Seat": (True, True),
+            "Group02": (True, True),
+            "Leg": (True, True),
+            "Omni01": (True, False),
+        })
+
+
 class PlaceholderTests(unittest.TestCase):
     def tearDown(self):
         for obj in list(bpy.data.objects):
@@ -1162,6 +1770,82 @@ class PlaceholderTests(unittest.TestCase):
     def test_filtered_primitive_stays_out(self):
         self.assertEqual(self.create(0x11, {'EMPTY'}), [])
         self.assertEqual(self.create(0x0D38D5D25BBBA049, {'PRIMITIVE'}), [])
+
+
+class HierarchyTests(unittest.TestCase):
+    """Node transforms are local to the parent node; the import matrix applies once."""
+
+    def setUp(self):
+        from mathutils import Matrix
+
+        self.local = {
+            "Group01": Matrix.Translation((10.0, 0.0, 0.0)) @ Matrix.Rotation(math.radians(90.0), 4, 'Z')
+            @ Matrix.Scale(2.0, 4),
+            "Door": Matrix.Translation((1.0, 0.0, 0.0)),
+            "Handle": Matrix.Translation((0.0, 1.0, 0.0)) @ Matrix.Scale(0.5, 4),
+        }
+        self.nodes = {name: Node(0x0001, [Node(0x0962, data=name)], super_id=0x1) for name in self.local}
+        self.parents = {"Group01": None, "Door": "Group01", "Handle": "Door"}
+
+    def tearDown(self):
+        for collection in (import_max.parent_dict, import_max.matrix_dict, import_max.target_dict,
+                           import_max.offset_dict):
+            collection.clear()
+        for obj in list(bpy.data.objects):
+            bpy.data.objects.remove(obj)
+        max_report.clear()
+
+    def make_scene(self, order, mscale):
+        def create_object(context, settings, node, transform):
+            name = get_node_name(node)
+            obj = bpy.data.objects.new(name, None)
+            context.collection.objects.link(obj)
+            parent = self.parents[name]
+            import_max.matrix_dict[node] = self.local[name]
+            import_max.parent_dict[node] = self.nodes[parent] if parent else None
+            return name, [obj]
+
+        def get_node_name(node):
+            return node.get_first(0x0962).data
+
+        root = Node(0x2000, [self.nodes[name] for name in order])
+        with ExitStack() as stack:
+            stub_chunk_access(stack)
+            stack.enter_context(patch.object(import_max, "create_object", side_effect=create_object))
+            stack.enter_context(patch.object(import_max, "get_node_name", side_effect=get_node_name))
+            stack.enter_context(patch.object(import_max, "SceneChunk", Node))
+            import_max.make_scene(bpy.context, ("scene.max", {'EMPTY'}, False, None), mscale, True, root,
+                                  {"enabled": False})
+        bpy.context.view_layer.update()
+        return {name: bpy.data.objects[name] for name in self.local}
+
+    def assert_world(self, objects, mscale):
+        group = mscale @ self.local["Group01"]
+        door = group @ self.local["Door"]
+        expected = {"Group01": group, "Door": door, "Handle": door @ self.local["Handle"]}
+        for name, matrix in expected.items():
+            for got, want in zip(objects[name].matrix_world, matrix):
+                for a, b in zip(got, want):
+                    self.assertAlmostEqual(a, b, places=5, msg=name)
+
+    def test_children_follow_parent_transforms(self):
+        from mathutils import Matrix
+
+        objects = self.make_scene(("Group01", "Door", "Handle"), Matrix.Identity(4))
+        self.assertIs(objects["Handle"].parent, objects["Door"])
+        self.assert_world(objects, Matrix.Identity(4))
+
+    def test_import_scale_and_axes_apply_once(self):
+        from mathutils import Matrix
+
+        mscale = Matrix.Rotation(math.radians(90.0), 4, 'X') @ Matrix.Scale(0.01, 4)
+        self.assert_world(self.make_scene(("Group01", "Door", "Handle"), mscale), mscale)
+
+    def test_children_stored_before_parents(self):
+        from mathutils import Matrix
+
+        mscale = Matrix.Scale(0.0254, 4)
+        self.assert_world(self.make_scene(("Handle", "Door", "Group01"), mscale), mscale)
 
 if __name__ == "__main__":
     unittest.main(argv=[sys.argv[0]], exit=False)

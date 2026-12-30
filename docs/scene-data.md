@@ -11,7 +11,7 @@ Known node-local chunks:
 
 | Chunk | Interpretation | Status |
 |---|---|---|
-| `0x0960` | Parent Scene child index (`uint32`) | Confirmed |
+| `0x0960` | Parent Scene child index (`uint32`), node flags (`uint32`) | Confirmed |
 | `0x0962` | Node name (UTF-16LE) | Confirmed |
 | `0x096A` | Object/pivot translation (`float32[3]`) | Confirmed |
 | `0x096B` | Object/pivot quaternion (`float32[4]`, `x y z w`) | Confirmed |
@@ -59,6 +59,8 @@ The table uses the combined 64-bit form
 | `0x00007F9E00000000` | GeoSphere primitive |
 | `0x79C939A96D3D77AC` | Capsule primitive |
 | `0x0000000000007B21` | Tube primitive |
+| `0x48EA0F971AD73F40` | ChamferBox primitive |
+| `0x21A446A17B9A546E` | ChamferCyl primitive |
 | `0x01BBAC5F7BC209AF` | Boolean object |
 | `0x000000000000000A` | Editable Spline |
 | `0x0000000000001040` | Line |
@@ -90,6 +92,20 @@ Several built-in primitive IDs also fit in the low 16 bits and are interpreted
 contextually. A class ID alone does not imply that every historical parameter
 block layout for that class is supported.
 
+Primitives are built in the object space MAX uses before the object offset is
+applied. Box, Cylinder, Cone, Tube and Capsule stand on the pivot: their base
+is at `z = 0` and they extend to `z = height`, below the pivot for a negative
+height. A Cone keeps radius 1 at the pivot either way. Sphere, Torus and Plane
+are centered on the pivot, and GeoSphere is unless its Base To Pivot flag is
+set. Blender's add operators center Box, Cylinder and Cone, so their mesh is
+moved up by half the signed height; the objects are also added at the world
+origin rather than the 3D cursor.
+
+**Confirmed** on four models: a stand's pole runs from its foot to the head it
+carries, a chaise's crossbars span its legs, a wall lamp's back plate meets the
+lamp body, and blocks stand on the scene's floor plane instead of half below
+it.
+
 ## Editable Mesh
 
 An Editable Mesh payload contains a `0x08FE` mesh container.
@@ -118,8 +134,10 @@ offset  size  type       meaning
 
 Vertex indices, the smoothing mask, and the material ID are **confirmed**.
 BlenderMax currently reads the low and high halves of the last word as
-`uint16` face flags and material ID respectively. The detailed meanings of the
-low flag bits are not yet documented.
+`uint16` face flags and material ID respectively. Flag bits 1, 2 and 4 mark the
+first-second, second-third and third-first sides as visible (**observed**);
+TurboSmooth and MeshSmooth smooth the polygons left when the other sides are
+removed. The meanings of the other low bits are not yet documented.
 
 ### Mapping channels
 
@@ -172,7 +190,7 @@ their topology is distributed across different child chunks.
 
 | Chunk | Current interpretation | Confidence |
 |---:|---|---|
-| `0x0100` | Count followed by 16-byte records: `uint32 index`, `float32 xyz` | Confirmed |
+| `0x0100` | Count followed by vertex records: `uint32 flags`, then `float32 xyz` unless the vertex is dead | Confirmed |
 | `0x0108` | Variable-length polygon-loop records | Tentative |
 | `0x010A` | Triangle-index array; first `uint32` is treated as an end offset | Confirmed for known variants |
 | `0x0118` | Face container | Confirmed |
@@ -181,6 +199,27 @@ their topology is distributed across different child chunks.
 | `0x0128` | Mapping coordinates as packed `float32[3]` | Confirmed |
 | `0x012B` | Variable-length per-face mapping indices | Confirmed for known variants |
 | `0x0310` | Variable-length polygon index lists | Tentative |
+
+### Vertex records `0x0100`
+
+```text
+uint32 vertex_count
+repeat vertex_count:
+    uint32 flags
+    if not flags & 0x2:
+        float32 x, y, z
+```
+
+`0x2` is `MN_DEAD`, a deleted vertex that MAX has not yet removed from the
+array: it is saved as its flag word alone. Usually no vertex is dead and every
+record is 16 bytes. Faces index every saved vertex, dead ones included, so the
+importer keeps a slot for each while reading, then removes the dead vertices
+and renumbers the faces; no live face was seen to use a dead vertex. A chunk
+whose records do not fill it exactly is refused and the object skipped. Seen
+in two production scenes: a bowl of cereal (two objects, 6217 of 16259 and
+6141 of 16237 vertices dead) and a motor yacht (6 of 42251). Their dead
+faces, saved with no corners, still leave the `0x012B` map faces longer than
+the polygon list, so their map channel is skipped.
 
 ### Face container `0x0118`
 
@@ -211,8 +250,27 @@ if flags & 0x20:
 ```
 
 `material_group` is used as a face material ID. The `flags & 0x10` value is
-the face's smoothing-group mask. The meanings of `flag1`, `flag2`, and
-`extra_bits` remain tentative.
+the face's smoothing-group mask. `extra_bits` is the face's triangulation:
+`point_index_count - 3` diagonals, each a pair of corner indices into
+`point_indices`. Every polygon with more than three corners in the scenes
+checked has it; cutting the polygon along its diagonals gives
+`point_index_count - 2` triangles in the polygon's winding. The meanings of `flag1` and
+`flag2` remain tentative.
+
+The chunk starts with a `uint32` face count. Records have no length of their
+own, so each record's size is computed from its degree and flags and checked
+against the chunk before it is read. A record that does not fit, or that sets
+`0x20` with fewer than three corners, ends the decode: the faces before it are
+imported and the import report notes how many of the counted faces were lost.
+The faces after a damaged record cannot be located.
+
+In one damaged scene file the `Scene` stream holds unrelated data from
+offset 10665984, a 4096-byte sector boundary (olefile reads the same bytes).
+A towel object there has 36928 faces; record 25891 runs into that
+sector and the next one declares degree 4106104633. Building a format string
+for that degree exhausted memory and killed Blender. The decoder now keeps
+25890 faces (the damaged record itself has an out-of-range vertex index and is
+removed as degenerate) and the rest of the scene imports.
 
 ## Smoothing groups and generated normals
 
@@ -271,6 +329,62 @@ and `0x290D` (closed flag). 3ds Max 3 splits the same knots across `0x2908`
 point, in vector, out vector). Both layouts are **confirmed** on corpus
 scenes and become Blender Bezier curves.
 
+The BezierShape container that holds the splines also saves their
+interpolation: `0x1050` is the number of steps per segment (0-100, or
+`0xFFFFFFFF` when Adaptive is on) and `0x1060` the Optimize flag, which
+gives straight segments no steps. A spline's line-type knots draw the
+segment that starts at them straight, whatever their handles say. This is
+**observed** on production scenes (Optimize on, 6 or 10 steps, one Adaptive
+SplineShape in a dryer-stand scene) and used when a shape becomes a mesh (see
+[Lathe, Extrude and Bevel](#lathe-extrude-and-bevel)).
+
+### Renderable splines
+
+Every shape keeps its Rendering rollout in a legacy IParamBlock at reference
+0 (Rectangle, Circle and the other parametric shapes keep their own
+parameters after it). 3ds Max 7 and earlier save 11 parameters, 3ds Max 8
+and later 23:
+
+| Index | Parameter |
+| ---: | --- |
+| 0, 1, 2 | Radial thickness, sides, angle (degrees) |
+| 3, 4, 5 | The same for the viewport |
+| 6 | Enable In Renderer |
+| 7 | Generate Mapping Coords |
+| 8 | Enable In Viewport |
+| 9 | Use Viewport Settings |
+| 10 | Viewport/Renderer display switch (1 = Renderer) |
+| 11, 12, 13, 14 | Rectangular, width, length, angle (degrees) |
+| 15, 16, 17, 18 | The same for the viewport |
+| 19, 22 | Aspect lock, renderer and viewport |
+| 20, 21 | Auto Smooth and its threshold (radians) |
+
+Flags 6-10 follow the order of ShapeObject's `GetRenderable`, `GetGenUVs`,
+`GetDispRenderMesh`, `GetUseViewport` and `GetViewportOrRenderer`; the
+Max 8 additions have MAX's defaults (width 2, length 6, Auto Smooth on at
+40 degrees) on unchanged shapes. The layout is **observed** on 259 shapes
+in production scenes (227 with 11
+parameters, 32 with 23), 56 of them renderable, all radial. Which of flags
+6 and 8 is Enable In Renderer is **inferred**: all 56 set both, and the two
+lines of a rack scene with only flag 8 set are missing from its reference
+render. The rectangular section and the
+meaning of 19 and 22 are **unverified** on real renderable shapes.
+
+When Enable In Renderer is on, BlenderMax builds the render mesh instead of a
+curve, whether or not shapes are imported: the splines are sampled like a
+Lathe's profile and the section is swept along them. A radial section starts
+at the shape's local Z axis and turns toward the side of the path; a
+rectangular one puts Length along Z and Width across the path; Angle rotates
+either. Planar shapes keep Z as their up axis; other paths carry it along
+without twisting, and a closed path spreads the remaining twist along its
+length. Corners are mitered and open ends stay open, as in 3ds Max before
+its capping options. With Auto Smooth on, sides and path corners turning by
+more than the threshold get separate smoothing groups; otherwise (and in
+Max 7 files) the whole mesh is one smoothing group. Generate Mapping Coords
+gives map channel 1 with U once around the section and V once along each
+spline. Viewport settings, Real-World Map Size and per-segment material IDs
+are not read; every face uses material ID 1.
+
 Text objects do not save a laid-out shape. They store the string in `0x1010`
 (`uint16` byte count, then ANSI text), the font name in `0x1000` (`uint32`
 count, then text), the size as parameter 0 of the first parameter block, and
@@ -305,8 +419,25 @@ BlenderMax reuses one Blender mesh for nodes that share geometry, material,
 and object offset. Node flag `0x40` in the second `uint32` of `0x0960` marks a
 group head; such empties get the `max_group_head` property.
 
+Node flag `0x00100000` marks a hidden node. Hiding a closed group sets it on
+the head and on every member. Some scenes set it on the head of an open group
+alone (head flags `0xC0`, members `0x300`); its members count as hidden too.
+A hidden parent outside a group does not hide its linked children. BlenderMax
+imports hidden nodes hidden in the viewport (the view layer's hide state, so
+Alt+H shows them) and in renders. Hidden lights keep rendering, since MAX
+still lights the scene with them.
+
 Node names are not unique in MAX scenes. Parent, transform, and target
 lookups are keyed by the node itself, never by name.
+
+A node's transform controller is local to its parent node. BlenderMax parents
+each object to its parent node's object and places it on the parent's world
+matrix, so the import scale and axis conversion are applied to root nodes only
+and reach children through the parent. Each child keeps its local transform
+relative to the parent object, so the result does not depend on whether a
+child is stored before or after its parent. Children of Biped objects are
+the exception: they are placed from the Biped's and their own local matrix,
+not from the Biped's world matrix.
 
 ## XRef objects
 
@@ -571,8 +702,32 @@ face `i`; its material ID and texture coordinates carry over, and `0x2780`
 gives its corners in the renumbered vertex list. Output vertex `j` is the
 `j`-th surviving input vertex plus its `0x2760` offset.
 
-A later layout with a `0x4000` container (vertex-move records, face creates,
-remaps, and changes) occurs in a small number of files and is not decoded.
+A later layout stores the edit as a MeshDelta: `0x2512` holds `0x2740` and a
+`0x4000` container instead of `0x2765`. It occurs in a small number of files.
+**Observed** in 9 of 10,962 scenes from a commercial model library:
+
+| Chunk | Content |
+|---:|---|
+| `0x0100` / `0x0110` | `uint32` incoming vertex / face count; above an Editable Poly the face count is its triangle count |
+| `0x0130` | Vertex creates: `uint32` count, then `(uint32 original, Point3)` per vertex; original `0xFFFFFFFF` for a new vertex |
+| `0x0140` | Vertex moves: `uint32` count, then `(uint32 vertex, Point3 offset)` |
+| `0x0208` | Face creates: `uint32` count, then `(uint32 original, uint32 v[3], uint32 smoothing, uint32 flags)` per face; flags hold edge visibility in the low bits and the 0-based material ID in the high 16 bits |
+| `0x0300` -> `0x0320` / `0x0324` / `0x0328` / `0x0340` | Map-channel counts and support bits |
+| `0x0400` / `0x0410` / `0x0420` -> `0x2700` | Vertex / edge / face selection bit arrays |
+
+Created vertices follow the incoming ones and created faces follow the
+incoming faces; created faces index the output vertex list, and so do vertex
+moves. In the observed files no face creates referenced incoming vertices and
+no move targeted a created vertex, so the output order is inferred from the
+counts, not confirmed. Created faces store no map data. Other chunks (deletes,
+clones with an original index, remaps, map edits) are not decoded.
+
+Evidence: in the 6 scenes where it changed geometry, the result matched the
+reference renders or the evidently intended model: a window's right
+sash width, a chair frame's legs, an armchair's seat and arms (also in a scene
+that contains it), three stockings hung overlapping, and three tealights added
+to a candle holder (the only scene with creates). The other 3 scenes hold the
+layout under stacks that are not evaluated or with no moves.
 
 Evidence: across 338 scenes with matching exporter output, objects whose
 Edit Mesh was applied matched the exported geometry exactly for 99% of
@@ -585,7 +740,11 @@ the actual incoming mesh, the base is an Editable Mesh, and the delta uses no
 unknown operation chunk. A `0x2760` array shorter than the vertex count also
 occurs; padding it with zero offsets was wrong for most checked objects, so
 such data is rejected. The stored counts are compared before any array is
-sized from them, because corrupt counts occur.
+sized from them, because corrupt counts occur. A MeshDelta is applied under
+the same rule, except that vertex moves alone also apply above an Editable
+Poly: its stored face count is the triangle count, and its vertex order
+survives the conversion. Created faces get zero texture coordinates and the
+material of their ID.
 
 ### Edit Poly modifier
 
@@ -700,7 +859,7 @@ Edit Mesh that deleted faces, and is skipped.
 
 These modifiers keep no ModApp payload; their settings are inline parameter
 values. Reference 0 is a legacy IParamBlock (`0x0008`) or a ParamBlock2
-(`0x0082`) whose `0x000A` / `0x100E` records hold the parameter ID
+(`0x0082`) whose `0x000A` / `0x000E` / `0x100E` records hold the parameter ID
 (`uint16`), its type (`uint32`), and end in the 4-byte value; newer files
 store Material, Normal, and Smooth in a ParamBlock2 with the legacy indices. Gizmo
 controllers act in the ModApp `0x2510` modifier-context space, so a point
@@ -715,8 +874,13 @@ controllers act in the ModApp `0x2510` modifier-context space, so a point
 | XForm | — | — | 0: gizmo PRS controller, 1: center Position controller |
 | Symmetry | ParamBlock2 | 0: axis (X, Y, Z), 1: slice, 2: weld seam, 3: weld threshold, 4: flip | 1: mirror gizmo PRS controller |
 | TurboSmooth | ParamBlock2 | 0: iterations, 1: use render iterations, 2: render iterations, 3: isoline display, 4: smooth result, 5: separate by materials, 6: separate by smoothing groups, 7: update mode | — |
-| MeshSmooth | ParamBlock2 | observed: 0: strength (0.5), 1: relax (0.0), 2: smoothness (1.0), 4: iterations, 9: subdivision method (2 on high-poly bake meshes, read as NURMS), 22: soft-selection falloff (20.0), 31-32: cage colors; others unmapped | — |
+| MeshSmooth | ParamBlock2 | observed: 0: strength (0.5), 1: relax (0.0), 2: smoothness (1.0), 3: operate on (0 triangles, 1 polygons), 4: iterations, 9: subdivision method (2 on high-poly bake meshes, read as NURMS), 22: soft-selection falloff (20.0), 31-32: cage colors; others unmapped | — |
 | Shell | ParamBlock2 | 0: inner amount, 1: outer amount, 3: segments; 2 and 4-20 are material, smoothing, and edge-mapping options | — |
+
+An Editable Poly keeps its own subdivision settings in the ParamBlock2 it
+references (**observed**): 23: Use NURMS Subdivision, 25: iterations, 27: render
+iterations, 29: use render iterations, 31: separate by smoothing groups, 32:
+separate by materials. The `0x08FE` container holds the control cage.
 
 Symmetry mirrors across the gizmo plane where the chosen axis is zero.
 Without flip the slice keeps the positive side; with flip, the negative side.
@@ -748,6 +912,98 @@ is read as iterations. Parameter 9 takes 0, 1 and 2; 2 dominates in those
 bake scenes and is read as NURMS. Defaults match the strength, relax,
 smoothness and soft-selection falloff readings. Render iterations are not
 located, so render levels follow the viewport.
+
+### Lathe, Extrude and Bevel
+
+These modifiers turn a shape into a mesh. Their settings are a legacy
+IParamBlock; Lathe's is reference 1, after its axis sub-object (a PRS
+controller acting in ModApp `0x2510` space, like a gizmo). The indices below
+are **observed** on 23 Lathe, 6 Extrude and 14 Bevel modifiers in
+production scenes (glassware, furniture, a dryer stand): flags that every
+scene leaves at the same value are matched to the UI default, the rest by
+their effect on the imported mesh.
+
+| Modifier | Class ID | Parameters (index: meaning) |
+|---|---|---|
+| Lathe | `0x00B0` | 0: degrees, 1: segments, 2: cap start, 3: cap end, 4: cap type, 5: weld core, 6: output (patch, mesh, NURBS), 7: generate mapping, 8: flip normals, 9: generate material IDs, 10: use shape IDs, 11: smooth |
+| Extrude | `0x00A0` | 0: amount, 1: segments, 2: cap start, 3: cap end, 4: cap type, 5: output, 6: generate mapping, 7: generate material IDs, 8: use shape IDs, 9: smooth |
+| Bevel | `0x7F9E00001017` | 0: cap start, 1: cap end, 2: cap type, 3: curved sides, 4: segments, 5: smooth across levels, 6: generate mapping, 7: keep lines from crossing, 8: separation, 9: start outline, 10/11: level 1 height/outline, 12: level 2 on, 13/14: level 2 height/outline, 15: level 3 on, 16/17: level 3 height/outline |
+
+Lathe revolves each spline about the Z axis of its axis matrix `A`: a point
+`p` goes to `inverse(A) * C * p` for the context matrix `C`, is rotated, and
+returns through `inverse(C) * A`. Patch output comes with few segments (4
+to 16 on glassware); it is tessellated like a patch at its default 5
+steps, six columns per segment. MAX winds a profile that lies on the axis
+space's -X side the other way round from the same profile on +X. Of eleven
+glass profiles that close on the axis, nine face outward under that
+rule combined with Flip Normals (five of them lie on -X and need the rule),
+and two face inward under every rule tried.
+Generated material IDs are 1 and 2 for the caps and 3 for the sides.
+
+Extrude and Bevel sweep the splines along their local Z. Bevel outlines
+are relative to the level below and grow the filled region of the shape, so
+a spline inside an odd number of others (a hole) shrinks. Smoothing groups
+follow the spline: the sides between two corners (knots where the tangent
+breaks) share a group, and Bevel levels get separate groups unless they are
+smoothed across. Caps are n-gons, or triangles where splines nest. With
+Generate Material IDs on, caps get IDs 1 and 2 and sides 3, as on Lathe;
+Bevel has no such switch
+and always gets them (**Unknown** whether MAX does the same).
+
+### Sweep
+
+Sweep (`0x1F88220F25EBC866`, super class `0x810`) moves a section shape
+along the shape below it. Reference 0 is a ParamBlock2 whose records are
+chunk `0x000E` (19 bytes, laid out like `0x100E`). Each built-in section is
+a shape object of its own at reference 2 + its index in the panel's list:
+Angle, Bar, Channel, Cylinder, Half Round, Pipe, Quarter Round, Tee, Tube,
+Wide Flange. The Cylinder section is a Circle whose legacy block holds the
+radius; its interpolation (steps, optimize, adaptive) is the legacy block
+at reference 2 of the Circle.
+
+| ID | Parameter |
+| ---: | --- |
+| 1 | Use custom section (0 = built-in) |
+| 3 | Built-in section index |
+| 5, 6 | Mirror on XZ, mirror on XY |
+| 7, 8 | X offset, Y offset |
+| 9 | Angle |
+| 21 | Pivot alignment (2 in every observed Sweep) |
+
+The IDs are **observed** on the 22 Sweeps of two production scenes (a
+cake stand and a wine rack), all of them a Cylinder with no offset,
+angle or mirror; IDs 5-9 are matched to the UI by their zero defaults
+only. A search of 10,120 production models found no other Sweep.
+
+BlenderMax builds a Sweep only in that case. The Circle is sampled with its
+own interpolation, its local X taken as the path's up axis and Y as the
+side axis, and swept along the path's splines like a renderable spline's
+radial section (same frames and miters). Open paths get an n-gon cap at
+each end, facing out along the path; caps are smoothing group 0 and the
+sides one group. Every face uses material ID 1 and no mapping channel is
+generated. A custom section, any other built-in, a non-zero offset, angle
+or mirror, or a missing section shape keeps the shape as a curve and
+reports the reason.
+
+### Edit Spline below a generator
+
+Edit Spline (class `0x60`, super class `0x810`) saves its whole output shape
+in its local data: ModApp `0x2512` holds a `0x1000` container with a flag
+word (`0x1020`), a list of sub-object records (`0x1030`), and in `0x1040` a
+BezierShape laid out like an Editable Spline's (one `0x1010` container per
+spline with `0x2900` knot count, `0x290A` knot records and `0x290D` closed
+flag, then `0x1050` steps and `0x1060` optimize). This is **observed** on 42
+Edit Splines in a wine-rack scene, each turning a Rectangle base into a
+22-knot bottle profile under a Lathe.
+
+When only Edit Splines sit between a shape and a Lathe, Extrude, Bevel or
+Sweep, BlenderMax builds the mesh from the shape saved by the Edit Spline
+directly below the generator, with that shape's own interpolation; it
+stands for every edit beneath it, so the Edit Splines count as applied. An
+Edit Spline without a saved shape keeps the curve and reports `Edit Spline
+saved no shape`. The sub-object records are not read, so a saved shape that
+is stale (the base changed after the edit and was not re-evaluated) would be
+used as saved.
 
 ### Edit Normals local data
 
@@ -917,6 +1173,57 @@ modifiers, reference an `IParamBlock` (class `0x0008`). Its children are:
 ```
 
 **Confirmed** for float, int, and colour parameters.
+
+### ChamferBox and ChamferCyl
+
+Both extended primitives keep their settings in a legacy parameter block and
+store no mesh. Every sample in the archive uses the legacy block:
+
+| Index | ChamferBox | ChamferCyl |
+|---|---|---|
+| 0 | length (y) | radius |
+| 1 | width (x) | height |
+| 2 | height | fillet |
+| 3 | fillet | height segments |
+| 4 | length segments | fillet segments |
+| 5 | width segments | sides |
+| 6 | height segments | cap segments |
+| 7 | fillet segments | smooth |
+| 8 | smooth | slice on |
+| 9 | generate mapping coordinates | slice from |
+| 10 | | slice to |
+| 11 | | generate mapping coordinates |
+
+The ChamferBox indices 8 and 9 are **Inferred**: the one sample that sets
+them stores `1` and `0`, and extended primitives put mapping last. The other
+indices are **Confirmed** against copies of the same objects that MAX saved
+collapsed to Editable Poly. The importer rebuilds both classes so that
+vertices, faces, smoothing groups and texture coordinates match those copies:
+
+- The pivot is the center of the base, and z runs from 0 to the signed
+  height. A negative height mirrors the mesh and reverses its winding.
+- ChamferBox vertices run: top grid (rows from +y down, x ascending), the
+  fillet rings, the side rows, the lower fillet rings, then the bottom grid
+  rotated half a turn. Each ring starts at the (-x, +y) corner and runs
+  counter-clockwise. The grid borders close the fillets, so the corners are
+  triangle fans.
+- ChamferCyl vertices run: top center, cap rings outward, top fillet, side
+  rows, bottom fillet, bottom cap rings inward, bottom center. Each ring
+  starts at angle 0 and runs counter-clockwise.
+- Smoothing: ChamferBox puts every face in group 1 and ChamferCyl in group 4.
+  A ChamferCyl with one fillet segment puts its caps in 4, its chamfer in 8
+  and its sides in 16. Smooth off clears every group. The importer gives a
+  one-segment ChamferBox chamfer group 2; no sample confirms it.
+- Every face of a collapsed chamfer primitive has material ID 1, so the
+  importer assigns no per-side IDs.
+- Mapping: the caps and fillets are planar over the full size; the bottom
+  of a ChamferBox flips v. The side band of a ChamferBox runs u along the
+  ring's chord length divided by the perimeter plus four fillet radii, with
+  the seam at u = 1. A ChamferCyl's side band runs u = side / sides. Both run
+  v from 1 at the top of the band to 0 at its bottom.
+- A fillet larger than half the smallest box dimension, or than the radius
+  or half the cylinder's height, is clamped. A zero fillet gives a plain box
+  or cylinder because coincident vertices are welded.
 
 ## Material classes
 
@@ -1121,14 +1428,43 @@ a whole: the resolver tries the stored path's directory tails under each
 ancestor of the opened scene, longest tail first, before falling back to
 basename searches.
 
-## Coincident faces
+## Coincident faces and faces with holes
 
 Scenes may contain coincident faces with opposite winding, typically to make
 walls double-sided. Blender's `Mesh.validate()` deletes such duplicates, which
 also breaks the alignment of per-face smoothing, material, and UV arrays. The
-importer instead removes only faces with out-of-range or repeated vertex
-indices, filters the per-face arrays with the same mask, and keeps coincident
-faces.
+importer instead removes only faces with out-of-range vertex indices or fewer
+than three distinct vertices, filters the per-face arrays with the same mask,
+and keeps coincident faces.
+
+Editable Poly stores a face with holes as one polygon whose boundary runs along
+a bridge edge from the outer boundary to each hole, around the hole, and back
+along the same edge (a keyhole polygon). Its vertex list repeats the bridge
+vertices, which a Blender polygon cannot do; dropping such faces leaves gaps
+in plates with cut-out logos, projector fronts, and countertops with sink
+holes. The importer replaces such a face with triangles cut along its saved
+diagonals (`0x011A` `extra_bits`). Each triangle keeps the face's
+material ID and smoothing mask and takes the map-channel corners of the face
+corners it uses. When the diagonals are missing or do not triangulate the
+polygon, the opposite bridge edges are removed to recover the outer boundary
+and the holes, which are filled in the polygon's plane.
+
+Such a polygon often has corners on a straight edge, and its saved
+triangulation can cut off a triangle of three of them. These triangles
+(height under 1e-5 of their longest edge) are left out: their area is float
+noise and their normal can point anywhere. 3ds Max gives a zero-area face no
+normal, but Blender weights each face by its corner angle, nearly 180 degrees
+here, so a kept sliver flipped the smooth normals of the flat face around it
+and showed as dark streaks (a scene of photo frames: 17 slivers, corner normals
+tilted up to 180 degrees).
+
+A triangulated face no longer lines up one to one with the MAX face list, so
+Edit Poly operations that select faces, Unwrap UVW and Edit Mesh are not
+applied to such a mesh, Symmetry treats its face order as unknown, and saved
+normals are not mapped onto those triangles. In seven production scenes
+(kitchens, electronics and a ship) 191 such faces were recovered, all with saved
+diagonals; for each, the triangles' area matches the outer boundary's minus
+the holes' to within 1%.
 
 ## Known gaps
 
@@ -1137,18 +1473,28 @@ faces.
 - Character Studio Physique's spline deformation of deformable vertices,
   Physique above modifiers that change the vertex count, and Biped animation.
 - Edit Normals above modifiers that change the topology.
-- Tube and Capsule slices, and MAX's own Text glyph layout.
+- Tube, Capsule, and ChamferCyl slices, and MAX's own Text glyph layout.
+- ChamferBox smoothing with one fillet segment, and the real-world map size
+  option of the chamfer primitives.
+- Sphere Hemisphere and Base To Pivot; spheres import whole and centered.
 - Smoothing groups outside the confirmed Editable Mesh `0x0912` and Editable
   Poly `0x011A` variants.
 - N-gon boundary and hidden-edge semantics in every Editable Poly version.
 - More than one unnumbered `0x2394` channel group in one Editable Mesh.
-- Edit Mesh vertex/face creation, map-channel edits, the `0x4000` delta
-  layout, and Edit Mesh on primitive or Editable Poly bases.
+- Edit Mesh vertex/face creation and map-channel edits in the 3ds Max 3
+  `0x2765` delta, MeshDelta deletes, clones and map edits, texture
+  coordinates of MeshDelta-created faces, and Edit Mesh on primitive bases
+  or (beyond MeshDelta vertex moves) Editable Poly bases.
 - Sub-object selections that limit a UVW Map, Material, Normal, or Smooth
   modifier, and Unwrap UVW data on stacks whose face list changes below the
   Unwrap without being evaluated.
 - Mirror; Edit Poly modeling operations other than vertex moves, deletions,
   material IDs and smoothing groups; XForm with a moved center.
+- Lathe, Extrude and Bevel mapping coordinates, shape material IDs, Bevel's
+  curved sides and keep-lines-from-crossing, and MAX's exact patch
+  tessellation; Sweep sections other than an unrotated built-in Cylinder;
+  other shape modifiers (Edit Spline without a Lathe, Extrude, Bevel or
+  Sweep above it, Cap Holes, mesh modifiers that convert a shape).
 - Skin, Physique or Morpher on an XRef source object.
 - Exact renderer-material parity.
 - Procedural textures other than Checker, Bitmap U/V angles and

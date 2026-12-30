@@ -371,6 +371,14 @@ class StackTests(unittest.TestCase):
         self.assertEqual(import_max.apply_edit_poly(obj, Node(0x2500, [local]), "Strip"), 'REORDERED')
         self.assertEqual((len(obj.data.vertices), len(obj.data.edges), len(obj.data.polygons)), (8, 11, 4))
 
+    def test_triangulated_face_with_hole_stops_face_operations(self):
+        obj = self._object()
+        # MAX face 0 became two polygons and face 1 was dropped: the counts
+        # match, but polygon 1 is not MAX face 1.
+        import_max.face_sources[obj.data.as_pointer()] = (3, np.asarray((0, 0, 2)))
+        local = local_data([operation(ep.OP_FLIP_FACE, [False, True, False])], (8, 10, 3))
+        self.assertIsNone(import_max.apply_edit_poly(obj, Node(0x2500, [local]), "Strip"))
+
     def test_unsupported_history_is_left_out(self):
         obj = self._object()
         local = local_data([operation(65, [True, False, False])], (12, 14, 4))

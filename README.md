@@ -14,14 +14,25 @@ texture discovery, and researcher-facing format documentation.
 - Support for `ClassDirectory`, `ClassDirectory2`, and `ClassDirectory3`
   scene variants.
 - Editable Mesh, Editable Poly, PolyMeshObject, Boolean, and Shell geometry.
-- Box, sphere, cylinder, torus, cone, plane, GeoSphere, Capsule, and Tube
-  primitives. Other mesh-producing classes fall back to the triangle mesh
+- Box, sphere, cylinder, torus, cone, plane, GeoSphere, Capsule, Tube,
+  ChamferBox, and ChamferCyl primitives. Other mesh-producing classes fall back to the triangle mesh
   cached in the scene when one is stored.
 - Line, Circle, Rectangle, Ellipse, NGon, Star, Donut, and Editable Spline
   shapes as Blender curves; Text and TextPlus as Blender text objects that
   keep the string, size, and font name.
+- Shapes with Enable In Renderer as meshes: the radial or rectangular section
+  swept along the interpolated splines, with Auto Smooth and the generated
+  mapping coordinates.
+- Lathe, Extrude, and Bevel modifiers on those shapes as meshes, with the
+  spline interpolation steps, caps, material IDs and smoothing groups MAX
+  generates; modifiers above them are evaluated like on any other mesh.
+- Sweep modifiers with the built-in Cylinder section as capped tubes along
+  the shape's splines, using the section circle's own interpolation.
 - Layers as Blender collections, shared instance meshes for MAX instances,
   and the `max_group_head` flag on group-head dummies.
+- Hidden nodes and members of hidden groups imported hidden in the viewport
+  and the render (Alt+H shows them); hidden lights keep lighting the scene,
+  as in MAX.
 - XRef objects built from their source scene, found through the stored path
   or the Max 2010+ asset table like a texture, with one shared mesh per
   source object; XRef materials as the material of the source object they
@@ -37,7 +48,9 @@ texture discovery, and researcher-facing format documentation.
   match the incoming mesh.
 - Edit Mesh vertex moves, vertex and face deletions, rebuilt faces, and
   smoothing groups on Editable Mesh bases, evaluated bottom-up with the UVW
-  Map and Unwrap modifiers around them.
+  Map and Unwrap modifiers around them. The later MeshDelta layout adds
+  created vertices and faces, and its vertex moves also apply above an
+  Editable Poly.
 - Edit Poly modifiers whose saved history holds only vertex moves, vertex and
   face deletions, flipped faces, connected vertices, material IDs and
   smoothing groups, replayed on the incoming mesh and checked against the
@@ -45,8 +58,15 @@ texture discovery, and researcher-facing format documentation.
 - XForm, Material, Normal, Smooth, and Symmetry modifiers baked into the
   mesh; TurboSmooth and MeshSmooth as a Subdivision Surface modifier and
   Shell as a Solidify modifier, so the base mesh stays editable.
-- Coincident double-sided faces are kept; only faces with invalid or
-  repeated vertex indices are dropped, together with their per-face data.
+- Use NURMS Subdivision of an Editable Poly, with its viewport and render
+  iterations, as a Subdivision Surface modifier.
+- Coincident double-sided faces are kept; only faces with invalid vertex
+  indices or no area are dropped, together with their per-face data.
+  Editable Poly faces with holes, saved as one boundary that passes a bridge
+  edge twice, are triangulated with the triangulation MAX saved for them.
+- Editable Poly face records that run past their chunk, as in a damaged
+  file, end the face list there: the faces before them are imported and the
+  loss is listed in the import report.
 - Editable Mesh and Editable Poly smoothing masks, preserved as the
   `max_smoothing_group` face attribute and reconstructed as Blender smooth
   faces, sharp edges, and split normals.
@@ -126,27 +146,34 @@ Support is necessarily class- and version-specific.
 ### Objects and geometry
 
 - Unknown geometry plug-ins without a saved mesh (for example Halo Marker,
-  Pathfinding and Skydome helpers, or Pyramid and ChamferBox) are imported
-  as empties with a `max_class` property, so their name, transform and
-  children survive; other unsupported classes are skipped. Both are listed
+  Pathfinding and Skydome helpers, or Pyramid) are imported as empties
+  with a `max_class` property, so their name, transform and children
+  survive; other unsupported classes are skipped. Both are listed
   in the import report.
 - Modifier stacks are evaluated bottom-up for Edit Mesh, Edit Poly, UVW Map,
   Unwrap UVW, XForm, Material, Normal, Smooth, Symmetry, TurboSmooth,
-  MeshSmooth, and Shell.
+  MeshSmooth, and Shell, and for a Lathe, Extrude, Bevel, or Sweep on a
+  shape, directly or above Edit Spline modifiers (built from the shape the
+  topmost Edit Spline saved).
   Evaluation of geometry stops at the first other modifier; all modifiers
   that were not applied are listed in the import report. Once a TurboSmooth,
   MeshSmooth or Shell becomes a Blender modifier, only further modifiers of
-  those three kinds above it are reproduced.
+  those three kinds above it are reproduced. TurboSmooth and MeshSmooth on an
+  Editable Mesh first join its triangles across the edges hidden in 3ds Max,
+  as 3ds Max does; above an Edit Mesh modifier the triangles stay.
 - Sub-object selections are not decoded: Material, Normal, and Smooth
   modifiers change every face, and are skipped above an Edit Mesh. XForm with
   a moved gizmo center, TurboSmooth separation by material or smoothing
   group, MeshSmooth's Classic and Quad Output methods (subdivided as
   Catmull-Clark), smoothness below 1 and render iterations, Shell segments
   and edge options, and Mirror modifiers are not reproduced.
-  TurboSmooth and MeshSmooth are capped at 3 viewport and 5 render levels.
-- Edit Mesh vertex/face creation and map edits, Edit Mesh on primitive or
-  Editable Poly bases, and face selections that limit a UVW Map above an
-  Edit Mesh are not reproduced.
+  TurboSmooth, MeshSmooth and NURMS are capped at 3 viewport and 5 render
+  levels. NURMS separation by material or smoothing group is not reproduced.
+- Edit Mesh vertex/face creation and map edits in the 3ds Max 3 layout,
+  MeshDelta deletes, clones and map edits (created faces get zero UVs), Edit
+  Mesh on primitive bases or (beyond MeshDelta vertex moves) Editable Poly
+  bases, and face selections that limit a UVW Map above an Edit Mesh are not
+  reproduced.
 - An Edit Poly is applied only if every operation in its history is one of
   the decoded ones (see [scene data](docs/scene-data.md#edit-poly-modifier));
   extrude, chamfer, bevel, weld, edge connect, cut, attach, clone and the
@@ -159,6 +186,22 @@ Support is necessarily class- and version-specific.
 - Unwrap UVW is skipped on primitive bases and when unevaluated modifiers
   below it change the face count.
 - UVW Map spherical, shrink-wrap, and face projections are not evaluated.
+- Lathe, Extrude, and Bevel do not generate mapping coordinates or read
+  shape material IDs; patch and NURBS output become a mesh tessellated at the
+  patch default of 5 steps, Bevel's curved sides are straight levels, and
+  Edit Mesh above a generated mesh is not applied. Other modifiers on shapes
+  (Edit Spline with nothing generating a mesh above it, Cap Holes, or a mesh
+  modifier directly on a shape) are not reproduced.
+- Sweep is built only with the built-in Cylinder section and no section
+  offset, angle or mirror; custom sections and the other built-ins keep the
+  shape as a curve and are reported. Sweep generates no mapping coordinates,
+  and banking, Smooth Section/Path, Pivot Alignment and Union Intersections
+  are not read.
+- Renderable splines use the shape's own splines, so a modifier between the
+  shape and the render mesh (Edit Spline, Normalize Spline) is ignored;
+  Helix and other shapes without a decoded outline stay out, and
+  Real-World Map Size, per-segment material IDs and 3ds Max 2022+ end caps
+  are not reproduced.
 - Particles and renderer proxies are not reconstructed.
 - Deformers (Skin, Physique, Morpher) on an XRef source object are not
   imported.
@@ -175,8 +218,10 @@ Support is necessarily class- and version-specific.
   or vertex-selection Morpher channels are skipped.
 - Edit Normals is skipped when an Edit Mesh, Edit Poly or another modifier
   that changes topology sits below it.
-- Sliced Tube and Capsule primitives are built whole, without the slice;
-  both are listed in the import report.
+- Sliced Tube, Capsule, and ChamferCyl primitives are built whole, without
+  the slice; each is listed in the import report.
+- Sphere primitives are built whole and centered on their pivot; their
+  Hemisphere and Base To Pivot options are not read.
 - Text objects use the stored string, size, and font name; MAX's own glyph
   layout, kerning, and spline outlines are not reproduced.
 - Character Studio Biped objects are imported as helpers at a placeholder
@@ -253,6 +298,9 @@ The Python operator is `bpy.ops.import_scene.blender_max`.
   empties, and armature helpers.
 - **Layers as Collections** puts each object in a collection named after its
   MAX layer (on by default).
+- **Scale**, **Forward** and **Up** scale and reorient the whole scene. They
+  apply once, to the top of each hierarchy; children inherit them from their
+  parent.
 - **Apply Matrix** applies MAX object/pivot transforms.
 - **Transform Animation** enables supported PRS animation.
 - **Sampling**

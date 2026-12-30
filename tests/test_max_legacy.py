@@ -21,13 +21,16 @@ REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 if str(REPOSITORY_ROOT) not in sys.path:
     sys.path.insert(0, str(REPOSITORY_ROOT))
 
-from source import import_max  # noqa: E402
+from source import import_max, max_report  # noqa: E402
 from source.import_max import (  # noqa: E402
     MaterialSlotMap,
     Mesh3d,
     apply_edit_mesh,
+    apply_smoothing_groups,
     apply_unwrap,
+    calc_point_3d,
     channel_one_layer,
+    create_editable_poly,
     create_mesh,
     create_shape,
     delete_sequence,
@@ -39,6 +42,7 @@ from source.import_max import (  # noqa: E402
     get_unwrap_uvs,
     get_legacy_standard_material,
     get_paramblock_values,
+    poly_face_size,
     read_mesh_map_channels,
     read_poly_map_channels,
     remap_material_indices,
@@ -244,6 +248,157 @@ class MeshRobustnessTests(unittest.TestCase):
         self.assertEqual(mesh.faces, [(0, 1, 2, 3)])
         self.assertEqual(mesh.mats, [1])
 
+    @staticmethod
+    def _holed_square(clockwise=False):
+        # A 4 x 4 square with a 2 x 2 hole, saved as one boundary that runs
+        # from vertex 0 along a bridge edge to the hole, around it, and back.
+        mesh = Mesh3d()
+        mesh.verts = np.asarray(
+            ((0, 0, 0), (4, 0, 0), (4, 4, 0), (0, 4, 0), (1, 1, 0), (3, 1, 0), (3, 3, 0), (1, 3, 0)),
+            dtype=np.float32,
+        ).ravel()
+        face = (0, 1, 2, 3, 0, 4, 7, 6, 5, 4)
+        return mesh, tuple(reversed(face)) if clockwise else face
+
+    @staticmethod
+    def _filled_area(mesh, faces):
+        points = np.asarray(mesh.verts, dtype=np.float64).reshape(-1, 3)
+        corners = points[np.asarray(faces, dtype=np.int64)]
+        return np.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0]) / 2
+
+    def test_sanitize_triangulates_face_with_hole(self):
+        mesh, face = self._holed_square()
+        mesh.faces = [face, (0, 1, 0, 1), (0, 1, 2)]
+        mesh.mats = [7, 8, 9]
+        mesh.smoothing = np.asarray((1, 2, 4), dtype=np.uint32)
+        mesh.maps = {
+            1: (np.zeros(39, dtype=np.float32), [tuple(range(10)), (10, 11, 10, 11), (10, 11, 12)]),
+            # A split face whose map face has another corner count cannot be mapped.
+            0: (np.zeros(9, dtype=np.float32), [(0, 1, 2), (0, 1, 2), (0, 1, 2)]),
+        }
+
+        self.assertEqual(sanitize_faces(mesh), 1)
+        self.assertEqual(len(mesh.faces), 9)
+        self.assertEqual(mesh.faces[-1], (0, 1, 2))
+        self.assertTrue(all(len(set(triangle)) == 3 for triangle in mesh.faces))
+        area = self._filled_area(mesh, mesh.faces[:8])
+        # Every triangle faces +Z like the saved face, and the hole stays open.
+        self.assertTrue((area[:, 2] > 0).all())
+        self.assertAlmostEqual(area[:, 2].sum(), 12.0, places=5)
+        self.assertEqual(mesh.mats, [7] * 8 + [9])
+        np.testing.assert_array_equal(mesh.smoothing, [1] * 8 + [4])
+        self.assertEqual(mesh.face_source[0], 3)
+        np.testing.assert_array_equal(mesh.face_source[1], [0] * 8 + [2])
+        # Map corners follow the face corners they came from.
+        for triangle, corners in zip(mesh.faces[:8], mesh.maps[1][1]):
+            self.assertEqual(tuple(face[corner] for corner in corners), triangle)
+        self.assertNotIn(0, mesh.maps)
+
+        shape = draw_shape("holed", mesh, mesh.faces)
+        draw_maps(shape, mesh.maps, "holed")
+        self.assertEqual(len(shape.polygons), 9)
+        self.assertIn("UVMap", shape.uv_layers)
+        bpy.data.meshes.remove(shape)
+
+    def test_sanitize_uses_saved_triangulation_of_face_with_hole(self):
+        mesh, face = self._holed_square()
+        mesh.faces = [face]
+        # The seven diagonals an Editable Poly face of ten corners saves.
+        mesh.diagonals = [(0, 8, 1, 8, 2, 8, 2, 7, 3, 7, 3, 6, 4, 6)]
+        mesh.maps = {1: (np.zeros(30, dtype=np.float32), [tuple(range(10))])}
+
+        self.assertEqual(sanitize_faces(mesh), 0)
+        corners = sorted(tuple(sorted(triangle)) for triangle in mesh.maps[1][1])
+        self.assertEqual(corners, [(0, 1, 8), (0, 8, 9), (1, 2, 8), (2, 3, 7), (2, 7, 8), (3, 4, 6), (3, 6, 7),
+                                   (4, 5, 6)])
+        area = self._filled_area(mesh, mesh.faces)
+        self.assertTrue((area[:, 2] > 0).all())
+        self.assertAlmostEqual(area[:, 2].sum(), 12.0, places=5)
+
+    def test_sanitize_drops_zero_area_triangles_of_face_with_hole(self):
+        # Vertex 8 sits halfway along the bottom edge, a float error inside it,
+        # so the saved diagonal from corner 0 to corner 2 cuts off a triangle of
+        # three nearly collinear points that winds the wrong way.
+        mesh, _face = self._holed_square()
+        mesh.verts = np.concatenate((mesh.verts, np.asarray((2, 1e-5, 0), dtype=np.float32)))
+        mesh.faces = [(0, 8, 1, 2, 3, 0, 4, 7, 6, 5, 4)]
+        mesh.diagonals = [(0, 2, 0, 9, 2, 9, 3, 9, 3, 8, 4, 8, 4, 7, 5, 7)]
+        mesh.smoothing = np.asarray((1,), dtype=np.uint32)
+
+        self.assertEqual(sanitize_faces(mesh), 0)
+        area = self._filled_area(mesh, mesh.faces)
+        self.assertEqual(len(area), 8)
+        self.assertTrue((area[:, 2] > 0).all())
+        self.assertAlmostEqual(area[:, 2].sum(), 12.0, places=4)
+
+        # A zero-area triangle has no reliable direction; kept, its normal
+        # flips the smooth normals of the flat face around it.
+        shape = draw_shape("collinear", mesh, mesh.faces)
+        apply_smoothing_groups(shape, mesh.smoothing)
+        normals = np.asarray([corner.vector[:] for corner in shape.corner_normals])
+        np.testing.assert_allclose(normals, np.tile((0.0, 0.0, 1.0), (len(normals), 1)), atol=1e-5)
+        bpy.data.meshes.remove(shape)
+
+    def test_sanitize_refills_face_with_hole_when_saved_triangles_fold_over(self):
+        # Vertex 7 was moved after MAX saved the triangulation, so its saved
+        # triangle (corners 4, 5, 6: vertices 0, 4, 7) now winds backwards.
+        mesh, face = self._holed_square()
+        mesh.verts = mesh.verts.copy()
+        mesh.verts[7 * 3:7 * 3 + 2] = (2.5, 2.0)
+        mesh.faces = [face]
+        mesh.diagonals = [(0, 8, 1, 8, 2, 8, 2, 7, 3, 7, 3, 6, 4, 6)]
+
+        self.assertEqual(sanitize_faces(mesh), 0)
+        area = self._filled_area(mesh, mesh.faces)
+        self.assertTrue((area[:, 2] > 0).all())
+        # The 4 x 4 square minus the moved hole, (1, 1) (2.5, 2) (3, 3) (3, 1).
+        self.assertAlmostEqual(area[:, 2].sum(), 14.5, places=5)
+
+    def test_sanitize_fills_face_with_hole_when_saved_diagonals_are_invalid(self):
+        for diagonals in ((0, 1) * 7, (0, 8, 1, 8)):
+            with self.subTest(diagonals=diagonals):
+                mesh, face = self._holed_square()
+                mesh.faces = [face]
+                mesh.diagonals = [diagonals]
+
+                self.assertEqual(sanitize_faces(mesh), 0)
+                area = self._filled_area(mesh, mesh.faces)
+                self.assertEqual(len(area), 8)
+                self.assertAlmostEqual(area[:, 2].sum(), 12.0, places=5)
+
+    def test_sanitize_keeps_winding_of_clockwise_face_with_hole(self):
+        mesh, face = self._holed_square(clockwise=True)
+        mesh.faces = [face]
+
+        self.assertEqual(sanitize_faces(mesh), 0)
+        area = self._filled_area(mesh, mesh.faces)
+        self.assertTrue((area[:, 2] < 0).all())
+        self.assertAlmostEqual(area[:, 2].sum(), -12.0, places=5)
+
+    def test_sanitize_splits_face_pinched_at_a_vertex(self):
+        mesh, _face = self._holed_square()
+        # Two triangles sharing vertex 2, walked as one boundary without a bridge edge.
+        mesh.faces = [(0, 1, 2, 3, 7, 2)]
+
+        self.assertEqual(sanitize_faces(mesh), 0)
+        self.assertEqual(sorted(sorted(triangle) for triangle in mesh.faces), [[0, 1, 2], [2, 3, 7]])
+        self.assertTrue((self._filled_area(mesh, mesh.faces)[:, 2] > 0).all())
+
+    def test_sanitize_fills_face_with_two_holes(self):
+        mesh = Mesh3d()
+        mesh.verts = np.asarray(
+            ((0, 0, 0), (6, 0, 0), (6, 3, 0), (0, 3, 0),
+             (1, 1, 0), (2, 1, 0), (2, 2, 0), (1, 2, 0),
+             (4, 1, 0), (5, 1, 0), (5, 2, 0), (4, 2, 0)),
+            dtype=np.float32,
+        ).ravel()
+        mesh.faces = [(0, 1, 2, 3, 0, 4, 7, 6, 5, 4, 0, 8, 11, 10, 9, 8)]
+
+        self.assertEqual(sanitize_faces(mesh), 0)
+        area = self._filled_area(mesh, mesh.faces)
+        self.assertTrue((area[:, 2] > 0).all())
+        self.assertAlmostEqual(area[:, 2].sum(), 16.0, places=5)
+
     def test_draws_mesh_without_vertices(self):
         mesh = Mesh3d()
         mesh.verts = np.empty(0, dtype=np.float32)
@@ -299,6 +454,161 @@ class MeshRobustnessTests(unittest.TestCase):
         self.assertEqual(created, [sentinel])
         self.assertEqual(uid, import_max.MARKER)
         dummy.assert_called_once()
+
+
+def poly_vertices(*vertices):
+    """An Editable Poly 0x0100 payload; None marks a dead (MN_DEAD) vertex."""
+    data = struct.pack("<I", len(vertices))
+    for vertex in vertices:
+        if vertex is None:
+            data += struct.pack("<I", 0x04000002)  # dead, with an unrelated flag bit
+        else:
+            data += struct.pack("<I3f", 0x8, *vertex)
+    return data
+
+
+def poly_faces(*faces):
+    """An Editable Poly 0x011A payload of faces with no optional fields."""
+    data = struct.pack("<I", len(faces))
+    for face in faces:
+        data += struct.pack("<I%dIH" % len(face), len(face), *face, 0)
+    return data
+
+
+class EditablePolyVertexTests(unittest.TestCase):
+    QUAD = ((0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (1.0, 1.0, 0.0), (0.0, 1.0, 0.0))
+
+    def setUp(self):
+        import_max.object_list.clear()
+        self.settings = ("poly.max", {"MESH"}, False, None)
+
+    def tearDown(self):
+        import_max.object_list.clear()
+        for obj in list(bpy.data.objects):
+            bpy.data.objects.remove(obj)
+        for mesh in list(bpy.data.meshes):
+            bpy.data.meshes.remove(mesh)
+
+    def create(self, vertices, faces):
+        poly = Node(0x08FE, [Node(0x0100, data=vertices), Node(0x011A, data=faces)])
+        return import_max.create_editable_poly(
+            bpy.context, self.settings, Node(0x0001), Node(0x0000, [poly]), None)
+
+    def test_dead_vertices_store_no_coordinates(self):
+        a, b, c, d = self.QUAD
+        points, dead = import_max.get_poly_vertices(poly_vertices(a, None, b, None, None, c, d))
+
+        np.testing.assert_array_equal(dead, (False, True, False, True, True, False, False))
+        np.testing.assert_array_equal(
+            points.reshape(-1, 3)[~dead], self.QUAD)
+
+    def test_fixed_records_keep_every_vertex(self):
+        data = struct.pack("<I", 2) + struct.pack("<I3f", 0x200, 1, 2, 3) + struct.pack("<I3f", 0, 4, 5, 6)
+        points, dead = import_max.get_poly_vertices(data)
+
+        np.testing.assert_array_equal(points, (1, 2, 3, 4, 5, 6))
+        self.assertFalse(dead.any())
+
+    def test_rejects_vertex_records_that_do_not_fill_the_chunk(self):
+        complete = poly_vertices((0, 0, 0), None, (1, 0, 0))
+        for data in (
+            b"",
+            complete[:-4],  # last vertex truncated
+            complete + bytes(4),  # bytes after the last vertex
+            struct.pack("<I", 1000) + complete[4:],  # count past the data
+            struct.pack("<I", 1) + complete[4:],  # count below the records
+        ):
+            with self.subTest(size=len(data)), self.assertRaises(ValueError):
+                import_max.get_poly_vertices(data)
+
+    def test_faces_index_vertices_after_dead_ones(self):
+        a, b, c, d = self.QUAD
+        vertices = poly_vertices(a, None, b, None, None, c, d)
+        created = self.create(vertices, poly_faces((0, 2, 5, 6), (0, 1, 2)))
+
+        self.assertEqual(len(created), 1)
+        mesh = created[0].data
+        self.assertEqual(len(mesh.vertices), 4)
+        # The face through dead vertex 1 is dropped; the quad keeps its corners.
+        self.assertEqual(len(mesh.polygons), 1)
+        corners = [tuple(mesh.vertices[index].co) for index in mesh.polygons[0].vertices]
+        self.assertEqual(corners, list(self.QUAD))
+
+    def test_unreadable_vertices_skip_the_object(self):
+        vertices = poly_vertices(*self.QUAD)[:-6]
+        self.assertEqual(self.create(vertices, poly_faces((0, 1, 2, 3))), [])
+        self.assertEqual(len(bpy.data.meshes), 0)
+
+
+def poly_face(indices, flags=0x10, smoothing=1):
+    """One Editable Poly 0x011A face record with a smoothing mask."""
+    record = struct.pack("<I%dIH" % len(indices), len(indices), *indices, flags)
+    return record + (struct.pack("<I", smoothing) if flags & 0x10 else b"")
+
+
+class PolyFaceRecordTests(unittest.TestCase):
+    QUADS = poly_face((0, 1, 2, 3)) + poly_face((3, 2, 1, 0))
+
+    def setUp(self):
+        max_report.clear()
+
+    def tearDown(self):
+        max_report.clear()
+
+    def faces(self, data):
+        mesh = Mesh3d()
+        mesh.set(calc_point_3d(Node(0x011A, data=data)))
+        return mesh.faces
+
+    def damage_notes(self):
+        return [entry[3] for entry in max_report.entries()
+                if entry[2] == "Mesh" and "damaged" in entry[3]]
+
+    def test_reads_intact_records(self):
+        data = struct.pack("<I", 2) + self.QUADS
+        self.assertEqual(self.faces(data), [(0, 1, 2, 3), (3, 2, 1, 0)])
+        self.assertEqual(self.damage_notes(), [])
+
+    def test_stops_at_a_degree_past_the_chunk_end(self):
+        # A damaged sector of a real scene put degree 0xF4BE2F39 here; a smaller
+        # one keeps the unfixed reader from allocating the whole format string.
+        data = struct.pack("<I", 5) + self.QUADS + struct.pack("<I", 1000000) + bytes(64)
+        self.assertEqual(self.faces(data), [(0, 1, 2, 3), (3, 2, 1, 0)])
+        self.assertEqual(self.damage_notes(), ["face data is damaged after 2 of 5 faces; the rest are not imported"])
+
+    def test_stops_at_a_flag_field_past_the_chunk_end(self):
+        data = struct.pack("<I", 3) + self.QUADS + poly_face((0, 1, 2))[:-2]
+        self.assertEqual(self.faces(data), [(0, 1, 2, 3), (3, 2, 1, 0)])
+        self.assertEqual(len(self.damage_notes()), 1)
+
+    def test_record_sizes(self):
+        self.assertEqual(poly_face_size(poly_face((0, 1, 2, 3)), 0), 4 + 16 + 2 + 4)
+        diagonals = struct.pack("<5IH2I", 4, 0, 1, 2, 3, 0x20, 0, 2)
+        self.assertEqual(poly_face_size(diagonals, 0), len(diagonals))
+        self.assertIsNone(poly_face_size(struct.pack("<I", 0xF4BE2F39) + bytes(32), 0))
+        # Diagonals of a face with fewer than three corners would have a negative size.
+        self.assertIsNone(poly_face_size(struct.pack("<3IH", 2, 0, 1, 0x20) + bytes(16), 0))
+        self.assertIsNone(poly_face_size(b"\x04\x00", 0))
+
+    def test_damaged_editable_poly_keeps_the_faces_before_the_damage(self):
+        vertices = b"".join(struct.pack("<I3f", 0, *point) for point in ((0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0)))
+        faces = struct.pack("<I", 3) + self.QUADS + struct.pack("<I", 1000000) + bytes(8)
+        poly = Node(0x08FE, [
+            Node(0x0100, data=struct.pack("<I", 4) + vertices),
+            Node(0x011A, data=faces),
+        ])
+        node = Node(0x0001, [Node(0x0962, data="Damaged")])
+        context = SimpleNamespace(view_layer=bpy.context.view_layer)
+        import_max.object_list.clear()
+
+        created = create_editable_poly(context, ("damaged.max", set(), False, None), node, Node(0x0, [poly]), None)
+
+        self.assertEqual(len(created), 1)
+        obj = created[0]
+        self.assertEqual(len(obj.data.polygons), 2)
+        self.assertEqual(len(self.damage_notes()), 1)
+        bpy.data.objects.remove(obj)
+        import_max.object_list.clear()
 
 
 def unwrap_modifier(vertices, faces):
@@ -487,6 +797,90 @@ class EditMeshTests(unittest.TestCase):
         app = edit_mesh_app(8, 4)
         app.children[0].children[1].children.append(Node(0x2771, data=bytes(12)))
         self.assertIsNone(get_edit_mesh(app, 8, 4))
+
+    def test_mesh_delta_moves_input_vertices(self):
+        obj = self._two_quads()
+        edit = get_edit_mesh(mesh_delta_app(8, 4, moves=((1, (0, 0, 3)), (1, (0, 0, 1)))), 8, 4)
+
+        self.assertTrue(apply_edit_mesh(obj, edit))
+        self.assertEqual(tuple(obj.data.vertices[1].co), (1.0, 0.0, 4.0))
+        self.assertEqual(len(obj.data.vertices), 8)
+        self.assertEqual(len(obj.data.polygons), 4)
+
+    def test_mesh_delta_moves_apply_over_a_triangulated_face_count(self):
+        # Above an Editable Poly the delta stores the triangle count.
+        obj = self._two_quads()
+        edit = get_edit_mesh(mesh_delta_app(8, 7, moves=((2, (0, 0, 1)),)), 8, 4)
+
+        self.assertTrue(apply_edit_mesh(obj, edit))
+        self.assertEqual(tuple(obj.data.vertices[2].co), (1.0, 1.0, 1.0))
+        self.assertEqual(len(obj.data.polygons), 4)
+
+    def test_mesh_delta_appends_created_vertices_and_faces(self):
+        obj = self._two_quads()
+        # A new triangle on three created vertices (8-10); vertex 9 is then
+        # moved, as vertex moves index the output list.
+        edit = get_edit_mesh(mesh_delta_app(
+            8, 4,
+            creates=((0, 0, 5), (1, 0, 5), (0, 1, 5)),
+            moves=((9, (1, 0, 0)),),
+            faces=(((8, 9, 10), 4, 0x00000007), ((8, 8, 9), 4, 0x00000007)),
+        ), 8, 4)
+
+        self.assertTrue(apply_edit_mesh(obj, edit))
+        mesh = obj.data
+        self.assertEqual(len(mesh.vertices), 11)
+        self.assertEqual(tuple(mesh.vertices[9].co), (2.0, 0.0, 5.0))
+        # The degenerate second face is skipped; the first follows the input faces.
+        self.assertEqual(len(mesh.polygons), 5)
+        self.assertEqual(tuple(mesh.polygons[4].vertices), (8, 9, 10))
+        self.assertEqual(mesh.attributes["max_smoothing_group"].data[4].value, 4)
+        uv = np.empty(len(mesh.loops) * 2)
+        mesh.uv_layers[0].data.foreach_get("uv", uv)
+        np.testing.assert_array_equal(uv.reshape(-1, 2)[12:15], np.zeros((3, 2)))
+        count, kept = face_sources[mesh.as_pointer()]
+        self.assertEqual(count, 6)
+        np.testing.assert_array_equal(kept, (0, 1, 2, 3, 4))
+
+    def test_mesh_delta_rejects_unknown_or_malformed_data(self):
+        self.assertIsNone(get_edit_mesh(mesh_delta_app(9, 4), 8, 4))
+        # A face count of another shape (an Editable Poly's triangles) only
+        # matters once faces are created.
+        self.assertIsNone(get_edit_mesh(mesh_delta_app(8, 5, faces=(((0, 1, 2), 0, 0),)), 8, 4))
+        # A face deletion (or any other undecoded chunk) disables evaluation.
+        app = mesh_delta_app(8, 4)
+        app.children[0].children[1].children.append(Node(0x0200, data=u32s(1, 0)))
+        self.assertIsNone(get_edit_mesh(app, 8, 4))
+        # Clones of existing vertices, and moves or faces past the output list.
+        clone = mesh_delta_app(8, 4, creates=((0, 0, 0),))
+        clone.children[0].children[1].get_first(0x0130).data = u32s(1, 3) + struct.pack("<3f", 0, 0, 0)
+        self.assertIsNone(get_edit_mesh(clone, 8, 4))
+        self.assertIsNone(get_edit_mesh(mesh_delta_app(8, 4, moves=((8, (0, 0, 1)),)), 8, 4))
+        self.assertIsNone(get_edit_mesh(mesh_delta_app(8, 4, faces=(((0, 1, 8), 0, 0),)), 8, 4))
+        # A table whose length disagrees with its count.
+        short = mesh_delta_app(8, 4, moves=((1, (0, 0, 1)),))
+        short.children[0].children[1].get_first(0x0140).data += bytes(4)
+        self.assertIsNone(get_edit_mesh(short, 8, 4))
+
+
+def mesh_delta_app(vertex_count, face_count, *, creates=(), moves=(), faces=()):
+    """Edit Mesh ModApp in the MeshDelta layout (0x2512 -> 0x4000)."""
+    blob = [Node(0x0100, data=u32s(vertex_count)), Node(0x0110, data=u32s(face_count))]
+    if moves:
+        blob.append(Node(0x0140, data=u32s(len(moves)) + b"".join(
+            struct.pack("<I3f", index, *offset) for index, offset in moves)))
+    if creates:
+        blob.append(Node(0x0130, data=u32s(len(creates)) + b"".join(
+            struct.pack("<I3f", 0xFFFFFFFF, *co) for co in creates)))
+    if faces:
+        blob.append(Node(0x0208, data=u32s(len(faces)) + b"".join(
+            struct.pack("<6I", 0xFFFFFFFF, *face, group, flags) for face, group, flags in faces)))
+    # Bookkeeping the decoder must tolerate: a map-support container and a
+    # face selection bit array.
+    blob.append(Node(0x0300, [Node(0x0340, [Node(0x2700, data=u32s(0, 0))])], data=u32s(2)))
+    blob.append(Node(0x0420, [Node(0x2700, data=u32s(face_count, 0))]))
+    local = [Node(0x2740, data=u32s(4)), Node(0x4000, blob)]
+    return Node(0x2500, [Node(0x2512, local)])
 
 
 def points(*xyz):
