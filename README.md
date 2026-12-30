@@ -1,3 +1,5 @@
+![3ds Max Importer](docs/images/maximporterbanner-wide.webp)
+
 # BlenderMax
 
 BlenderMax is a native Autodesk 3ds Max (`.max`) importer for Blender 5.2 LTS.
