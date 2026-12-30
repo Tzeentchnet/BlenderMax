@@ -15,8 +15,10 @@ texture discovery, and researcher-facing format documentation.
   scene variants.
 - Editable Mesh, Editable Poly, PolyMeshObject, Boolean, and Shell geometry.
 - Box, sphere, cylinder, torus, cone, plane, GeoSphere, Capsule, Tube,
-  ChamferBox, and ChamferCyl primitives. Other mesh-producing classes fall back to the triangle mesh
-  cached in the scene when one is stored.
+  ChamferBox, and ChamferCyl primitives. Box has MAX's own vertex and face
+  order, per-side material IDs, smoothing groups and mapping. Other
+  mesh-producing classes fall back to the triangle mesh cached in the scene
+  when one is stored.
 - Line, Circle, Rectangle, Ellipse, NGon, Star, Donut, and Editable Spline
   shapes as Blender curves; Text and TextPlus as Blender text objects that
   keep the string, size, and font name.
@@ -45,19 +47,23 @@ texture discovery, and researcher-facing format documentation.
 - UVW Map modifiers applied directly to the base object, with planar, box,
   and cylindrical projections, gizmo transforms, tiling, and flips.
 - Unwrap UVW and UnwrapUVW+ texture coordinates when the Unwrap's faces still
-  match the incoming mesh.
+  match the incoming mesh, or the face selection it was applied to.
 - Edit Mesh vertex moves, vertex and face deletions, rebuilt faces, and
-  smoothing groups on Editable Mesh bases, evaluated bottom-up with the UVW
-  Map and Unwrap modifiers around them. The later MeshDelta layout adds
-  created vertices and faces, and its vertex moves also apply above an
-  Editable Poly.
+  smoothing groups on Editable Mesh and Box bases, evaluated bottom-up with
+  the UVW Map and Unwrap modifiers around them. The later MeshDelta layout
+  adds created and cloned vertices, created faces with their UVs, detached
+  corners and material IDs, and its vertex moves also apply above an Editable
+  Poly.
+- Face selections of an Editable Mesh or Edit Mesh, which limit the UVW Map,
+  Unwrap UVW and Material modifiers above them.
 - Edit Poly modifiers whose saved history holds only vertex moves, vertex and
   face deletions, flipped faces, connected vertices, material IDs and
   smoothing groups, replayed on the incoming mesh and checked against the
   element counts MAX saved.
-- XForm, Material, Normal, Smooth, and Symmetry modifiers baked into the
-  mesh; TurboSmooth and MeshSmooth as a Subdivision Surface modifier and
-  Shell as a Solidify modifier, so the base mesh stays editable.
+- XForm, Material, Normal, Smooth, Mirror, and Symmetry modifiers baked into
+  the mesh; TurboSmooth and MeshSmooth as a Subdivision Surface modifier and
+  Shell as a Solidify modifier, so the base mesh stays editable. A Symmetry
+  above one of these becomes a Mirror modifier.
 - Use NURMS Subdivision of an Editable Poly, with its viewport and render
   iterations, as a Subdivision Surface modifier.
 - Coincident double-sided faces are kept; only faces with invalid vertex
@@ -151,31 +157,30 @@ Support is necessarily class- and version-specific.
   survive; other unsupported classes are skipped. Both are listed
   in the import report.
 - Modifier stacks are evaluated bottom-up for Edit Mesh, Edit Poly, UVW Map,
-  Unwrap UVW, XForm, Material, Normal, Smooth, Symmetry, TurboSmooth,
+  Unwrap UVW, XForm, Material, Normal, Smooth, Mirror, Symmetry, TurboSmooth,
   MeshSmooth, and Shell, and for a Lathe, Extrude, Bevel, or Sweep on a
   shape, directly or above Edit Spline modifiers (built from the shape the
   topmost Edit Spline saved).
   Evaluation of geometry stops at the first other modifier; all modifiers
   that were not applied are listed in the import report. Once a TurboSmooth,
   MeshSmooth or Shell becomes a Blender modifier, only further modifiers of
-  those three kinds above it are reproduced. TurboSmooth and MeshSmooth on an
+  those three kinds and Symmetry are reproduced above it. TurboSmooth and MeshSmooth on an
   Editable Mesh first join its triangles across the edges hidden in 3ds Max,
   as 3ds Max does; above an Edit Mesh modifier the triangles stay.
-- Sub-object selections are not decoded: Material, Normal, and Smooth
-  modifiers change every face, and are skipped above an Edit Mesh. XForm with
-  a moved gizmo center, MeshSmooth's Classic and Quad Output methods
-  (subdivided as Catmull-Clark), its smoothness below 1 and separation,
-  Shell segments and edge options, and Mirror modifiers are not
-  reproduced.
+- Normal and Smooth above a face selection, XForm and Mirror above any
+  sub-object selection, and Material, Normal and Smooth above an Edit Poly
+  (whose selection is not read) are not applied. XForm with
+  a moved gizmo center, Mirror across two axes, MeshSmooth's Classic and Quad
+  Output methods (subdivided as Catmull-Clark), its smoothness below 1 and
+  separation, and Shell segments and edge options are not reproduced.
   TurboSmooth, MeshSmooth and NURMS are capped at 3 viewport and 5 render
   levels. TurboSmooth and NURMS separation by smoothing group or material
   becomes edge creases and sharp edges; under a single material the material
   IDs are not kept, so they separate nothing.
-- Edit Mesh vertex/face creation and map edits in the 3ds Max 3 layout,
-  MeshDelta deletes, clones and map edits (created faces get zero UVs), Edit
-  Mesh on primitive bases or (beyond MeshDelta vertex moves) Editable Poly
-  bases, and face selections that limit a UVW Map above an Edit Mesh are not
-  reproduced.
+- Edit Mesh vertex/face creation, material IDs and map edits in the 3ds Max 3
+  layout, MeshDelta map edits, and Edit Mesh on primitives other than Box or
+  (beyond MeshDelta vertex moves) on Editable Poly bases are not reproduced.
+- Booleans are not evaluated: every operand is imported whole.
 - An Edit Poly is applied only if every operation in its history is one of
   the decoded ones (see [scene data](docs/scene-data.md#edit-poly-modifier));
   extrude, chamfer, bevel, weld, edge connect, cut, attach, clone and the
@@ -183,9 +188,10 @@ Support is necessarily class- and version-specific.
   Connected vertices split faces in an order MAX may not share, so face
   edits after them, and modifiers above that need MAX's face order, are not
   reproduced. Edit Poly on
-  primitive bases, and edits to a selection of faces over an Editable Mesh
+  primitives other than Box, and edits to a selection of faces over an Editable Mesh
   base (whose triangles MAX joins into polygons first), are not reproduced.
-- Unwrap UVW is skipped on primitive bases and when unevaluated modifiers
+- Unwrap UVW is skipped on primitives other than Box, on faces with more than
+  three corners, above a Mirror or Symmetry, and when unevaluated modifiers
   below it change the face count.
 - UVW Map spherical, shrink-wrap, and face projections are not evaluated.
 - Lathe, Extrude, and Bevel do not generate mapping coordinates or read
@@ -283,6 +289,8 @@ indexed in [docs/README.md](docs/README.md).
 
 2. In Blender 5.2, open **Edit > Preferences > Get Extensions**, use
 **Install from Disk**, and select `dist\blender_3dsmax-2.3.0.zip`.
+   Up to version 2.0.4 the extension ID was `blender_max`. Blender keeps such a
+   copy beside the new one, and both register the same operator, so remove it.
 3. Import a file with **File > Import > BlenderMax / Autodesk MAX (.max)**.
 
 The Python operator is `bpy.ops.import_scene.blender_max`.
@@ -319,10 +327,11 @@ The Python operator is `bpy.ops.import_scene.blender_max`.
 ## Development checks
 
 ```powershell
-# Controller layouts, transforms, materials, timing, and layered-action tests
-& "D:\Blender Foundation\Blender 5.2\blender.exe" `
-  --background --factory-startup `
-  --python tests\test_max_animation.py
+# Every test suite; each prints OK, and Blender exits with 1 when a test fails
+Get-ChildItem tests\test_*.py | ForEach-Object {
+  & "D:\Blender Foundation\Blender 5.2\blender.exe" `
+    --background --factory-startup --python $_.FullName
+}
 
 # Build and validate the extension
 & "D:\Blender Foundation\Blender 5.2\blender.exe" -c extension build `
@@ -338,6 +347,15 @@ controller evidence for format research:
 & "D:\Blender Foundation\Blender 5.2\blender.exe" `
   --background --factory-startup `
   --python tools\inspect_max.py -- input.max --output scene.inspect.json
+```
+
+`tools\run_corpus.py` imports a folder of scenes one Blender process at a time
+and writes a report for each. An import that takes longer than `--timeout`
+seconds or more memory than `--memory-limit` GB (4 by default) is stopped and
+counted in `summary.json`:
+
+```powershell
+python tools\run_corpus.py --corpus scenes --output results --all
 ```
 
 ## Credits and license

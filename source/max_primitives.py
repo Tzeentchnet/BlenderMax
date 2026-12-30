@@ -80,6 +80,83 @@ def get_flag(parameters, index, default):
     return get_primitive_int(parameters, index, int(default)) != 0
 
 
+# Box ---------------------------------------------------------------------
+
+# Per side in MAX's face order (bottom, top, front, right, back, left).
+BOX_MATERIAL_IDS = (1, 0, 4, 3, 5, 2)
+BOX_SMOOTHING = (2, 4, 32, 16, 32, 64)
+
+
+def build_box(mesh, parameters, build_uvs, triangles=False):
+    """Fill a Mesh3d with MAX's own vertex and face order.
+
+    ParamBlock: length (y), width (x), height, width, length and height
+    segments, generate mapping coordinates. The bottom and top grids come
+    first, then the rings between them; the faces go bottom, top, front,
+    right, back, left. ``triangles`` splits each quad as MAX does, which
+    modifiers that store data per face need.
+    """
+    if not {0, 1, 2} <= parameters.keys():
+        return False
+    length, width = (abs(get_primitive_float(parameters, index)) for index in (0, 1))
+    height = get_primitive_float(parameters, 2)
+    columns, rows, layers = (get_primitive_segments(parameters, index, 1) for index in (3, 4, 5))
+    mapping = build_uvs and get_flag(parameters, 6, True)
+
+    xs = [_cut(-width / 2, width / 2, i, columns) for i in range(columns + 1)]
+    ys = [_cut(-length / 2, length / 2, i, rows) for i in range(rows + 1)]
+    # Around the box from the front left corner, as (column, row).
+    around = ([(i, 0) for i in range(columns)] + [(columns, i) for i in range(rows)]
+              + [(columns - i, rows) for i in range(columns)] + [(0, rows - i) for i in range(rows)])
+    grid = (columns + 1) * (rows + 1)
+    points = [(x, y, z) for z in (0.0, height) for y in ys for x in xs]
+    for layer in range(1, layers):
+        points.extend((xs[i], ys[j], _cut(0.0, height, layer, layers)) for i, j in around)
+
+    def ring_vertex(layer, step):
+        i, j = around[step % len(around)]
+        if layer in (0, layers):
+            return (grid if layer else 0) + j * (columns + 1) + i
+        return 2 * grid + (layer - 1) * len(around) + step % len(around)
+
+    quads = []  # (side, four vertices, four UVs)
+    for side in (0, 1):
+        for j in range(rows):
+            for i in range(columns):
+                corners = [(i, j), (i, j + 1), (i + 1, j + 1), (i + 1, j)]
+                if side:
+                    corners = [corners[0], corners[3], corners[2], corners[1]]
+                quads.append((side, [side * grid + b * (columns + 1) + a for a, b in corners],
+                              [(a / columns if side else 1.0 - a / columns, b / rows) for a, b in corners]))
+    start = 0
+    for side, count in enumerate((columns, rows, columns, rows), start=2):
+        for layer in range(layers):
+            for step in range(count):
+                corners = [(step, layer), (step + 1, layer), (step + 1, layer + 1), (step, layer + 1)]
+                quads.append((side, [ring_vertex(b, start + a) for a, b in corners],
+                              [(a / count, b / layers) for a, b in corners]))
+        start += count
+
+    # A negative height turns the box over, so the faces run the other way.
+    if height < 0.0:
+        pieces = ((1, 0, 2), (3, 2, 0)) if triangles else ((1, 0, 3, 2),)
+    else:
+        pieces = ((0, 1, 2), (2, 3, 0)) if triangles else ((0, 1, 2, 3),)
+    faces = [(side, [vertices[k] for k in piece], [uvs[k] for k in piece])
+             for side, vertices, uvs in quads for piece in pieces]
+    mesh.verts = [value for point in points for value in point]
+    mesh.faces = [vertices for _side, vertices, _uvs in faces]
+    # The grid at the pivot is the top of a box with a negative height.
+    material_ids = (0, 1, *BOX_MATERIAL_IDS[2:]) if height < 0.0 else BOX_MATERIAL_IDS
+    mesh.mats = [material_ids[side] for side, _vertices, _uvs in faces]
+    mesh.smoothing = [BOX_SMOOTHING[side] for side, _vertices, _uvs in faces]
+    if mapping:
+        coords = [value for _side, _vertices, uvs in faces for u, v in uvs for value in (u, v, 0.0)]
+        size = len(pieces[0])
+        mesh.maps[1] = coords, [list(range(k, k + size)) for k in range(0, len(faces) * size, size)]
+    return True
+
+
 # GeoSphere ---------------------------------------------------------------
 
 def _subdivide_base(mesh, base_type, segments):

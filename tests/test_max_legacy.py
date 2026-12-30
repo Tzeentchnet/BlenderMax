@@ -655,6 +655,12 @@ class UnwrapTests(unittest.TestCase):
         np.testing.assert_allclose(vertices[2], (1, 1, 0))
         np.testing.assert_array_equal(faces, ((0, 1, 2),))
 
+    def test_small_later_chunk_does_not_hide_the_early_layout(self):
+        modifier = unwrap_modifier(((0, 0, 0), (1, 0, 0), (1, 1, 0)), ((0, 1, 2),))
+        modifier.children.append(Node(0x0270, data=u32s(0)))
+        vertices, faces = get_unwrap_uvs(modifier)
+        self.assertEqual((len(vertices), len(faces)), (3, 1))
+
     def test_rejects_inconsistent_unwrap_payload(self):
         modifier = unwrap_modifier(((0, 0, 0),), ((0, 1, 2),))
         self.assertIsNone(get_unwrap_uvs(modifier))
@@ -674,6 +680,57 @@ class UnwrapTests(unittest.TestCase):
             ((0.1, 0.1), (0.9, 0.1), (0.9, 0.9), (0.9, 0.9), (0.1, 0.9), (0.1, 0.1)),
             atol=1e-6,
         )
+
+    def test_unwrap_of_a_face_selection_fills_only_those_faces(self):
+        obj = self._triangle_pair(extra_degenerate=True)
+        before = np.full(12, 0.5, dtype=np.float32)
+        channel_one_layer(obj.data).data.foreach_set("uv", before)
+        # MAX faces 1 (degenerate, dropped on import) and 2 are selected.
+        unwrap = get_unwrap_uvs(unwrap_modifier(
+            ((0, 0, 0), (1, 0, 0), (1, 1, 0)), ((0, 0, 0), (2, 1, 0))))
+
+        self.assertFalse(apply_unwrap(obj, unwrap))
+        self.assertFalse(apply_unwrap(obj, unwrap, np.array([False, False, True])))
+        self.assertTrue(apply_unwrap(obj, unwrap, np.array([False, True, True])))
+        uv = np.empty(12)
+        obj.data.uv_layers[0].data.foreach_get("uv", uv)
+        np.testing.assert_allclose(
+            uv.reshape(-1, 2), ((0.5, 0.5),) * 3 + ((1, 1), (1, 0), (0, 0)), atol=1e-6)
+
+    def _later_unwrap(self, vertices, faces, variable=False):
+        """An Unwrap UVW as saved after 3ds Max 3."""
+        table = b"".join(struct.pack("<3f2I", *vertex, 0, 1) for vertex in vertices)
+        if variable:
+            records = Node(0x0310, data=b"".join(
+                struct.pack("<10I", 3, *face, number, 0, 16, 7, 8, 9) for number, face in enumerate(faces)))
+        else:
+            records = Node(0x0280, data=b"".join(
+                struct.pack("<4I2iI12f", *face, 0, number, 0, 1, *([0.0] * 12)) for number, face in enumerate(faces)))
+        return Node(0x001A, [Node(0x0100, data=u32s(len(vertices))), Node(0x0270, data=table),
+                             Node(0x0230, data=u32s(len(faces))), records])
+
+    def test_decodes_later_unwrap_layouts(self):
+        vertices, faces = ((0, 0, 0), (1, 0, 0), (1, 0.5, 0)), ((0, 1, 2), (2, 1, 0))
+        for variable in (False, True):
+            with self.subTest(variable=variable):
+                coords, corners = get_unwrap_uvs(self._later_unwrap(vertices, faces, variable))
+                np.testing.assert_allclose(coords, vertices)
+                np.testing.assert_array_equal(corners, faces)
+
+    def test_later_unwrap_with_broken_data_is_left_out(self):
+        nan = float("nan")
+        with patch.object(import_max, "note") as note:
+            # Saved scenes do hold unset coordinates; an unused one is harmless.
+            self.assertIsNone(get_unwrap_uvs(self._later_unwrap(((nan, 0, 0), (1, 0, 0)), ((0, 1, 1),))))
+            self.assertIn("non-finite", note.call_args.args[1])
+            self.assertIsNone(get_unwrap_uvs(self._later_unwrap(((0, 0, 0),), ((0, 0, 1),))))
+            short = self._later_unwrap(((0, 0, 0),), ((0, 0, 0),))
+            short.get_first(0x0280).data += bytes(4)
+            self.assertIsNone(get_unwrap_uvs(short))
+        self.assertIsNotNone(get_unwrap_uvs(self._later_unwrap(((nan, 0, 0), (1, 0, 0)), ((1, 1, 1),))))
+        quads = self._later_unwrap(((0, 0, 0),), ((0, 0, 0),), variable=True)
+        quads.get_first(0x0310).data = u32s(4) + quads.get_first(0x0310).data[4:]
+        self.assertIsNone(get_unwrap_uvs(quads))
 
     def test_skips_unwrap_with_different_face_count(self):
         obj = self._triangle_pair()
@@ -847,14 +904,17 @@ class EditMeshTests(unittest.TestCase):
         # A face count of another shape (an Editable Poly's triangles) only
         # matters once faces are created.
         self.assertIsNone(get_edit_mesh(mesh_delta_app(8, 5, faces=(((0, 1, 2), 0, 0),)), 8, 4))
-        # A face deletion (or any other undecoded chunk) disables evaluation.
+        # An undecoded chunk disables evaluation.
         app = mesh_delta_app(8, 4)
-        app.children[0].children[1].children.append(Node(0x0200, data=u32s(1, 0)))
+        app.children[0].children[1].children.append(Node(0x0290, data=u32s(1, 0)))
         self.assertIsNone(get_edit_mesh(app, 8, 4))
-        # Clones of existing vertices, and moves or faces past the output list.
-        clone = mesh_delta_app(8, 4, creates=((0, 0, 0),))
-        clone.children[0].children[1].get_first(0x0130).data = u32s(1, 3) + struct.pack("<3f", 0, 0, 0)
-        self.assertIsNone(get_edit_mesh(clone, 8, 4))
+        # A clone, move, face or changed corner past the lists it refers to.
+        self.assertIsNone(get_edit_mesh(mesh_delta_app(8, 4, clones=((8, (0, 0, 0)),)), 8, 4))
+        self.assertIsNone(get_edit_mesh(mesh_delta_app(8, 4, remaps=((4, 1, (0, 1, 2)),)), 8, 4))
+        self.assertIsNone(get_edit_mesh(mesh_delta_app(8, 4, remaps=((0, 1, (8, 1, 2)),)), 8, 4))
+        self.assertIsNone(get_edit_mesh(mesh_delta_app(8, 4, smooths=((4, 1, 1),)), 8, 4))
+        # A deletion list sized for another mesh.
+        self.assertIsNone(get_edit_mesh(mesh_delta_app(8, 4, extra=[delete_bits(0x0270, 5, (0,))]), 8, 4))
         self.assertIsNone(get_edit_mesh(mesh_delta_app(8, 4, moves=((8, (0, 0, 1)),)), 8, 4))
         self.assertIsNone(get_edit_mesh(mesh_delta_app(8, 4, faces=(((0, 1, 8), 0, 0),)), 8, 4))
         # A table whose length disagrees with its count.
@@ -863,21 +923,175 @@ class EditMeshTests(unittest.TestCase):
         self.assertIsNone(get_edit_mesh(short, 8, 4))
 
 
-def mesh_delta_app(vertex_count, face_count, *, creates=(), moves=(), faces=()):
+    def test_mesh_delta_clones_are_offsets_from_the_unmoved_original(self):
+        obj = self._two_quads()
+        edit = get_edit_mesh(mesh_delta_app(
+            8, 4, clones=((2, (0, 0, 1)),), moves=((2, (0, 0, 9)),)), 8, 4)
+
+        self.assertTrue(apply_edit_mesh(obj, edit))
+        self.assertEqual(tuple(obj.data.vertices[2].co), (1.0, 1.0, 9.0))
+        self.assertEqual(tuple(obj.data.vertices[8].co), (1.0, 1.0, 1.0))
+
+    def test_mesh_delta_changes_corners_smoothing_and_deletes(self):
+        obj = self._two_quads()
+        # Weld vertex 3 to 2's clone: only corner 1 of face 1 (2, 3, 0) moves
+        # to vertex 4 (the other corners in the record are ignored). Then the
+        # last face and the vertices only it used go.
+        edit = get_edit_mesh(mesh_delta_app(
+            8, 4,
+            remaps=((1, 0b010, (99, 4, 99)),),
+            smooths=((0, 0b110, 0b111), (2, 0xFFFFFFFF, 0x80000000)),
+            extra=[delete_bits(0x0170, 8, (3, 7)), delete_bits(0x0270, 4, (3,))],
+        ), 8, 4)
+
+        self.assertTrue(apply_edit_mesh(obj, edit))
+        mesh = obj.data
+        self.assertEqual(len(mesh.vertices), 6)
+        # Former vertex 4 is now vertex 3.
+        self.assertEqual([tuple(p.vertices) for p in mesh.polygons], [(0, 1, 2), (2, 3, 0), (3, 4, 5)])
+        # The changed corner keeps the map vertex it had.
+        uv = np.empty(len(mesh.loops) * 2)
+        mesh.uv_layers[0].data.foreach_get("uv", uv)
+        np.testing.assert_allclose(uv.reshape(-1, 2)[4], (0.3, 0.15), atol=1e-6)
+        groups = np.empty(3, dtype=np.int32)
+        mesh.attributes["max_smoothing_group"].data.foreach_get("value", groups)
+        np.testing.assert_array_equal(groups.view(np.uint32), (0b111, 1, 0x80000000))
+        count, kept = face_sources[mesh.as_pointer()]
+        self.assertEqual(count, 3)
+        np.testing.assert_array_equal(kept, (0, 1, 2))
+
+    def test_mesh_delta_refuses_a_face_left_on_a_deleted_vertex(self):
+        obj = self._two_quads()
+        edit = get_edit_mesh(mesh_delta_app(8, 4, extra=[delete_bits(0x0170, 8, (0,))]), 8, 4)
+
+        self.assertFalse(apply_edit_mesh(obj, edit))
+        self.assertEqual(len(obj.data.vertices), 8)
+
+    def test_mesh_delta_sets_material_ids(self):
+        obj = self._two_quads()
+        for name in ("First", "Second"):
+            obj.data.materials.append(bpy.data.materials.new(name))
+        import_max.material_slot_maps[obj.as_pointer()] = MaterialSlotMap({0: 0, 1: 1})
+        # Face change values keep the material ID above five other bits; the
+        # second record only hides an edge.
+        edit = get_edit_mesh(mesh_delta_app(
+            8, 4, changes=((1, 0x10, 1 << 5 | 7), (2, 0x01, 1 << 5))), 8, 4)
+        try:
+            self.assertTrue(apply_edit_mesh(obj, edit))
+        finally:
+            import_max.material_slot_maps.clear()
+        self.assertEqual([p.material_index for p in obj.data.polygons], [0, 1, 0, 0])
+
+    def test_mesh_delta_created_faces_take_their_created_uvs(self):
+        obj = self._two_quads()
+        uvs = ((0.5, 0.25, 0), (0.75, 0.25, 0), (0.5, 0.75, 0))
+        edit = get_edit_mesh(mesh_delta_app(
+            8, 4, faces=(((0, 1, 4), 1, 0), ((1, 2, 5), 1, 0)),
+            maps=((1, 8, uvs, ((10, 8, 9), (0, 8, 9))),)), 8, 4)
+
+        self.assertTrue(apply_edit_mesh(obj, edit))
+        uv = np.empty(len(obj.data.loops) * 2)
+        obj.data.uv_layers[0].data.foreach_get("uv", uv)
+        np.testing.assert_allclose(
+            uv.reshape(-1, 2)[12:],
+            # The second face uses input map vertex 0, whose place is not kept.
+            ((0.5, 0.75), (0.5, 0.25), (0.75, 0.25), (0, 0), (0, 0), (0, 0)), atol=1e-6)
+
+    def test_mesh_delta_without_counts_or_edits_changes_nothing(self):
+        obj = self._two_quads()
+        edit = get_edit_mesh(mesh_delta_app(0, 0), 8, 4)
+        self.assertTrue(apply_edit_mesh(obj, edit))
+        self.assertEqual((len(obj.data.vertices), len(obj.data.polygons)), (8, 4))
+        self.assertIsNone(get_edit_mesh(mesh_delta_app(0, 0, moves=((1, (0, 0, 1)),)), 8, 4))
+
+
+    def test_edit_mesh_hands_up_its_face_selection(self):
+        select = import_max.edit_mesh_selection
+        bits = delete_bits(0x2755, 4, (1, 3))
+        old = Node(0x2500, [Node(0x2512, [bits])])
+        new = mesh_delta_app(8, 4)
+        new.children[0].children[1].get_first(0x0420).children = delete_bits(0x0420, 4, (2,)).children
+
+        def modifier(level):
+            return Node(0x0014, [Node(0x2800, data=struct.pack("<H", level))])
+
+        self.assertEqual(select(modifier(0), old, 4), import_max.WHOLE_OBJECT)
+        kind, faces = select(modifier(2), old, 4)
+        self.assertEqual((kind, faces.tolist()), ('FACE', [False, True, False, True]))
+        kind, faces = select(modifier(3), new, 4)
+        self.assertEqual((kind, faces.tolist()), ('FACE', [False, False, True, False]))
+        # Level 2 is edges once the delta is a MeshDelta.
+        self.assertEqual(select(modifier(2), new, 4), import_max.OTHER_SELECTION)
+        # Another face count, a level never seen, or none at all.
+        for unknown in (select(modifier(2), old, 5), select(modifier(3), old, 4), select(Node(0x0014), old, 4)):
+            self.assertEqual(unknown, import_max.UNKNOWN_SELECTION)
+
+    def test_saved_mesh_hands_up_its_face_selection(self):
+        def chunk(level):
+            return Node(0x08FE, [Node(0x092A, data=u32s(level)), delete_bits(0x092D, 4, (0,))])
+
+        self.assertEqual(import_max.get_mesh_selection(chunk(1), 4), import_max.WHOLE_OBJECT)
+        self.assertEqual(import_max.get_mesh_selection(chunk(2), 4), import_max.OTHER_SELECTION)
+        kind, faces = import_max.get_mesh_selection(chunk(4), 4)
+        self.assertEqual((kind, faces.tolist()), ('FACE', [True, False, False, False]))
+        self.assertEqual(import_max.get_mesh_selection(chunk(4), 3), import_max.UNKNOWN_SELECTION)
+
+    def test_uvw_map_above_a_face_selection_keeps_the_other_faces(self):
+        obj = self._two_quads()
+        layer = obj.data.uv_layers[0]
+        before = np.empty(24, dtype=np.float32)
+        layer.data.foreach_get("uv", before)
+        settings = UVWMapSettings(map_type=MAP_PLANAR)
+        import_max.apply_uvw_mappings(obj, [(settings, np.eye(4))], np.array([False, True, False, False]))
+        after = np.empty(24, dtype=np.float32)
+        obj.data.uv_layers[0].data.foreach_get("uv", after)
+        before, after = before.reshape(-1, 3, 2), after.reshape(-1, 3, 2)
+        np.testing.assert_array_equal(after[[0, 2, 3]], before[[0, 2, 3]])
+        np.testing.assert_allclose(after[1], ((1.5, 1.5), (0.5, 1.5), (0.5, 0.5)), atol=1e-6)
+
+    def test_smoothing_group_32_survives_an_edit_mesh(self):
+        obj = self._two_quads()
+        apply_smoothing_groups(obj.data, np.array((1, 0x80000000, 2, 2), dtype=np.uint32))
+        self.assertTrue(apply_edit_mesh(obj, get_edit_mesh(mesh_delta_app(8, 4), 8, 4)))
+        groups = np.empty(4, dtype=np.int32)
+        obj.data.attributes["max_smoothing_group"].data.foreach_get("value", groups)
+        np.testing.assert_array_equal(groups.view(np.uint32), (1, 0x80000000, 2, 2))
+
+
+def delete_bits(chunk_type, count, indices):
+    """A MeshDelta bit array chunk."""
+    bits = np.zeros(count, dtype=np.uint8)
+    bits[list(indices)] = 1
+    packed = np.packbits(bits, bitorder='little').tobytes()
+    return Node(chunk_type, [Node(0x2700, data=u32s(count) + packed.ljust((len(packed) + 3) // 4 * 4, bytes(1)))])
+
+
+def mesh_delta_app(vertex_count, face_count, *, creates=(), clones=(), moves=(), faces=(), remaps=(),
+                   changes=(), smooths=(), maps=(), extra=()):
     """Edit Mesh ModApp in the MeshDelta layout (0x2512 -> 0x4000)."""
-    blob = [Node(0x0100, data=u32s(vertex_count)), Node(0x0110, data=u32s(face_count))]
+    blob = [Node(0x0100, data=u32s(vertex_count)), Node(0x0110, data=u32s(face_count)), *extra]
+    creates = [(0xFFFFFFFF, co) for co in creates] + list(clones)
+    for chunk_type, records in ((0x0210, [(face, flags, *v) for face, flags, v in remaps]),
+                                (0x0220, changes), (0x0230, smooths)):
+        if records:
+            blob.append(Node(chunk_type, data=u32s(len(records), *[value for record in records for value in record])))
     if moves:
         blob.append(Node(0x0140, data=u32s(len(moves)) + b"".join(
             struct.pack("<I3f", index, *offset) for index, offset in moves)))
     if creates:
         blob.append(Node(0x0130, data=u32s(len(creates)) + b"".join(
-            struct.pack("<I3f", 0xFFFFFFFF, *co) for co in creates)))
+            struct.pack("<I3f", original, *co) for original, co in creates)))
     if faces:
         blob.append(Node(0x0208, data=u32s(len(faces)) + b"".join(
             struct.pack("<6I", 0xFFFFFFFF, *face, group, flags) for face, group, flags in faces)))
     # Bookkeeping the decoder must tolerate: a map-support container and a
     # face selection bit array.
     blob.append(Node(0x0300, [Node(0x0340, [Node(0x2700, data=u32s(0, 0))])], data=u32s(2)))
+    # The map tables of all channels follow each other.
+    for channel, count, coords, map_faces in maps:
+        blob += [Node(0x0320, data=u32s(channel)), Node(0x0324, data=u32s(count)), Node(0x0328, data=u32s(face_count)),
+                 Node(0x0334, data=u32s(len(coords)) + b"".join(struct.pack("<3f", *co) for co in coords)),
+                 Node(0x0338, data=u32s(len(map_faces), *[v for face in map_faces for v in face]))]
     blob.append(Node(0x0420, [Node(0x2700, data=u32s(face_count, 0))]))
     local = [Node(0x2740, data=u32s(4)), Node(0x4000, blob)]
     return Node(0x2500, [Node(0x2512, local)])

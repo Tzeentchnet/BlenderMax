@@ -17,6 +17,7 @@ import sys
 import unittest
 from contextlib import ExitStack
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import bpy
@@ -31,6 +32,7 @@ from source import import_max, max_report, max_scene_objects, max_spline_render 
 from source.import_max import Mesh3d, stored_mesh_layout  # noqa: E402
 from source.max_primitives import (  # noqa: E402
     CHAMFER_BOX,
+    build_box,
     build_capsule,
     build_chamfer_box,
     build_chamfer_cylinder,
@@ -192,6 +194,76 @@ class PrimitiveTests(unittest.TestCase):
         # Outer wall, top cap, inner wall, bottom cap: four quad rings.
         self.assertEqual(len(mesh.faces), 4 * 12)
         self.assertEqual(len(mesh.verts) // 3, 4 * 12)
+
+
+class BoxTests(unittest.TestCase):
+    """Box in the vertex and face order MAX builds it, which Edit Mesh data refers to."""
+
+    def box(self, length=4.0, width=2.0, height=3.0, segments=(1, 1, 1), mapping=1, uvs=True, triangles=False):
+        values = [f32(length), f32(width), f32(height), *map(i32, segments), i32(mapping)]
+        mesh = Mesh3d()
+        self.assertTrue(build_box(mesh, dict(enumerate(values)), uvs, triangles))
+        return mesh, np.array(mesh.verts).reshape(-1, 3)
+
+    def normals(self, mesh, points):
+        result = []
+        for face in mesh.faces:
+            a, b, c = points[face[0]], points[face[1]], points[face[2]]
+            normal = np.cross(b - a, c - a)
+            result.append(tuple(np.round(normal / np.linalg.norm(normal), 5) + 0.0))
+        return result
+
+    SIDES = [(0, 0, -1), (0, 0, 1), (0, -1, 0), (1, 0, 0), (0, 1, 0), (-1, 0, 0)]
+
+    def test_order_materials_and_smoothing(self):
+        mesh, points = self.box()
+        self.assertEqual(points.tolist(), [[-1, -2, 0], [1, -2, 0], [-1, 2, 0], [1, 2, 0],
+                                           [-1, -2, 3], [1, -2, 3], [-1, 2, 3], [1, 2, 3]])
+        self.assertEqual(self.normals(mesh, points), self.SIDES)
+        self.assertEqual(mesh.mats, [1, 0, 4, 3, 5, 2])
+        self.assertEqual(mesh.smoothing, [2, 4, 32, 16, 32, 64])
+
+    def test_triangles_split_every_quad(self):
+        mesh, points = self.box(triangles=True)
+        self.assertEqual(mesh.faces[:4], [[0, 2, 3], [3, 1, 0], [4, 5, 7], [7, 6, 4]])
+        self.assertEqual(self.normals(mesh, points), [side for side in self.SIDES for _ in range(2)])
+        self.assertEqual(mesh.mats, [1, 1, 0, 0, 4, 4, 3, 3, 5, 5, 2, 2])
+
+    def test_negative_height_turns_the_box_over(self):
+        for triangles in (False, True):
+            mesh, points = self.box(height=-3.0, triangles=triangles)
+            self.assertEqual((points[:, 2].min(), points[:, 2].max()), (-3.0, 0.0))
+            sides = [self.SIDES[k] for k in (1, 0, 2, 3, 4, 5)]
+            self.assertEqual(self.normals(mesh, points), [side for side in sides for _ in range(1 + triangles)])
+            # The side facing up keeps material ID 1 whichever grid it is.
+            self.assertEqual([mesh.mats[0], mesh.mats[1 + triangles]], [0, 1])
+
+    def test_segments_share_vertices_between_sides(self):
+        mesh, points = self.box(segments=(3, 2, 4))
+        self.assertEqual(len(points), 2 * 3 * 4 + 3 * 2 * (3 + 2))
+        self.assertEqual(len(mesh.faces), 2 * (3 * 2 + 3 * 4 + 2 * 4))
+        self.assertEqual(len({tuple(point) for point in points.round(5).tolist()}), len(points))
+        edges = collections.Counter(tuple(sorted(edge)) for face in mesh.faces for edge in zip(face, face[1:] + face[:1]))
+        self.assertEqual(set(edges.values()), {2})
+        directed = collections.Counter(edge for face in mesh.faces for edge in zip(face, face[1:] + face[:1]))
+        self.assertEqual(set(directed.values()), {1})
+
+    def test_each_side_is_mapped_once(self):
+        mesh, _points = self.box(segments=(2, 1, 2))
+        coords, faces = mesh.maps[1]
+        coords = np.array(coords).reshape(-1, 3)
+        self.assertEqual(len(faces), len(mesh.faces))
+        self.assertEqual((coords.min(), coords.max()), (0.0, 1.0))
+        area = 0.0
+        for face in faces:
+            u, v = coords[face][:, 0], coords[face][:, 1]
+            area += 0.5 * abs(np.dot(u, np.roll(v, 1)) - np.dot(v, np.roll(u, 1)))
+        self.assertAlmostEqual(area, 6.0)
+        self.assertNotIn(1, self.box(mapping=0)[0].maps)
+        self.assertNotIn(1, self.box(uvs=False)[0].maps)
+
+    def test_missing_dimensions_are_refused(self):
+        self.assertFalse(build_box(Mesh3d(), {0: f32(1.0), 1: f32(1.0)}, True))
 
 
 class PrimitivePlacementTests(unittest.TestCase):
@@ -1640,6 +1712,9 @@ class ScriptedMaterialTests(unittest.TestCase):
         loads = []
 
         class Resolver:
+            def resolve(self, texture):
+                return None
+
             def load(self, texture, data=False):
                 loads.append(texture)
                 return None
@@ -1772,6 +1847,95 @@ class PlaceholderTests(unittest.TestCase):
         self.assertEqual(self.create(0x0D38D5D25BBBA049, {'PRIMITIVE'}), [])
 
 
+class ModifiedObjectTests(unittest.TestCase):
+    """Objects that carry modifiers (derived objects) and Booleans."""
+
+    def tearDown(self):
+        import_max.reset_file_state()
+        for obj in list(bpy.data.objects):
+            bpy.data.objects.remove(obj)
+        max_report.clear()
+
+    def box(self, *values):
+        return Node(0x2032, guid=0x10, super_id=0x10, refs=[legacy_block(dict(enumerate(values)))])
+
+    def create(self, creator, obj, *patches):
+        node = Node(0x0001, [Node(0x0962, data="Part")], super_id=0x1)
+        settings = ("scene.max", {'PRIMITIVE', 'UV', 'MATERIAL', 'EMPTY'}, False, None)
+        with ExitStack() as stack:
+            stub_chunk_access(stack)
+            for target, name, value in patches:
+                stack.enter_context(patch.object(target, name, value))
+            return creator(bpy.context, settings, node, obj, None, Node(0x2005, guid=0))
+
+    def shell(self, base, *modifiers):
+        return Node(0x2032, [Node(0x2500) for _ in modifiers], refs=[*modifiers, base])
+
+    def test_box_below_edit_mesh_is_triangulated(self):
+        def face_counts(modifier):
+            created = self.create(import_max.create_shell, self.shell(self.box(4.0, 2.0, 3.0), modifier))
+            return [len(obj.data.polygons) for obj in created]
+
+        self.assertEqual(face_counts(Node(0x01, guid=import_max.EDIT_MESH_MODIFIER)), [12])
+        self.assertEqual(face_counts(Node(0x01, guid=0x1234)), [6])
+
+    def test_failing_modifier_keeps_the_object(self):
+        def fail(*args):
+            raise ValueError("broken")
+
+        created = self.create(import_max.create_shell, self.shell(self.box(4.0, 2.0, 3.0), Node(0x01, guid=0x1234)),
+                              (import_max, "evaluate_stack", fail))
+        self.assertEqual([obj.type for obj in created], ['MESH'])
+        notes = [entry[3] for entry in max_report.entries()]
+        self.assertTrue(any("stopped by an error: ValueError: broken" in text for text in notes), notes)
+        self.assertTrue(any("not applied" in text for text in notes), notes)
+
+    def test_modifiers_on_an_object_without_data(self):
+        helper = Node(0x01, guid=0x0D38D5D25BBBA049, super_id=0x10)
+        created = self.create(import_max.create_shell, self.shell(helper, Node(0x01, guid=0x1234)))
+        self.assertEqual([obj.type for obj in created], ['EMPTY'])
+        self.assertFalse(any("error" in entry[3] for entry in max_report.entries()))
+
+    def test_rebuilt_primitives_do_not_claim_max_order(self):
+        def builder(mesh, parameters, build_uvs):
+            return build_box(mesh, {index: f32(1.0) for index in range(3)}, build_uvs)
+
+        for max_order in (False, True):
+            def create(context, settings, node, obj, mat, mtx):
+                return import_max.create_rebuilt_primitive(context, settings, node, obj, mat, builder, "Test", max_order)
+
+            created = self.create(create, self.box(1.0))
+            self.assertEqual(created[-1].data.as_pointer() in import_max.unordered_meshes, not max_order)
+
+    def test_boolean_imports_every_operand(self):
+        # The second operand has a modifier, so it takes the derived-object path.
+        operands = Node(0x01, refs=[self.box(4.0, 2.0, 3.0), self.shell(self.box(1.0, 1.0, 1.0), None)])
+        created, _uid = self.create(import_max.create_mesh, Node(0x01, guid=import_max.BOOLEAN, refs=[operands]))
+        self.assertEqual([round(max(v.co.z for v in obj.data.vertices), 5) for obj in created], [3.0, 1.0])
+
+
+class PhysicalMaterialTests(unittest.TestCase):
+    def tearDown(self):
+        max_report.clear()
+
+    def test_unreadable_map_keeps_the_others(self):
+        def get_bitmap(reference):
+            if reference == "bad":
+                raise ValueError("no path")
+            return reference
+
+        with (patch.object(import_max, "get_reference", return_value={1: "color.png", 2: "bad", 21: "normal.png"}),
+              patch.object(import_max, "get_bitmap", side_effect=get_bitmap),
+              patch.object(import_max, "get_rgb", return_value=(0.5, 0.25, 0.125)),
+              patch.object(import_max, "get_value", return_value=0.0)):
+            material = import_max.get_physical_material([object()])
+        self.assertEqual(material.get('bitmap'), "color.png")
+        self.assertEqual(material.get('normalmap'), "normal.png")
+        self.assertIsNone(material.get('glossmap'))
+        self.assertEqual(material.get('diffuse'), (0.5, 0.25, 0.125))
+        self.assertTrue(any("map 2 could not be read: no path" in entry[3] for entry in max_report.entries()))
+
+
 class HierarchyTests(unittest.TestCase):
     """Node transforms are local to the parent node; the import matrix applies once."""
 
@@ -1795,14 +1959,16 @@ class HierarchyTests(unittest.TestCase):
             bpy.data.objects.remove(obj)
         max_report.clear()
 
-    def make_scene(self, order, mscale):
+    def make_scene(self, order, mscale, skipped=()):
         def create_object(context, settings, node, transform):
             name = get_node_name(node)
-            obj = bpy.data.objects.new(name, None)
-            context.collection.objects.link(obj)
             parent = self.parents[name]
             import_max.matrix_dict[node] = self.local[name]
             import_max.parent_dict[node] = self.nodes[parent] if parent else None
+            if name in skipped:
+                return name, []
+            obj = bpy.data.objects.new(name, None)
+            context.collection.objects.link(obj)
             return name, [obj]
 
         def get_node_name(node):
@@ -1817,14 +1983,14 @@ class HierarchyTests(unittest.TestCase):
             import_max.make_scene(bpy.context, ("scene.max", {'EMPTY'}, False, None), mscale, True, root,
                                   {"enabled": False})
         bpy.context.view_layer.update()
-        return {name: bpy.data.objects[name] for name in self.local}
+        return {name: bpy.data.objects[name] for name in self.local if name not in skipped}
 
     def assert_world(self, objects, mscale):
         group = mscale @ self.local["Group01"]
         door = group @ self.local["Door"]
         expected = {"Group01": group, "Door": door, "Handle": door @ self.local["Handle"]}
-        for name, matrix in expected.items():
-            for got, want in zip(objects[name].matrix_world, matrix):
+        for name, obj in objects.items():
+            for got, want in zip(obj.matrix_world, expected[name]):
                 for a, b in zip(got, want):
                     self.assertAlmostEqual(a, b, places=5, msg=name)
 
@@ -1847,5 +2013,94 @@ class HierarchyTests(unittest.TestCase):
         mscale = Matrix.Scale(0.0254, 4)
         self.assert_world(self.make_scene(("Handle", "Door", "Group01"), mscale), mscale)
 
+    def test_children_of_a_skipped_node_join_its_nearest_imported_ancestor(self):
+        from mathutils import Matrix
+
+        mscale = Matrix.Scale(0.0254, 4)
+        objects = self.make_scene(("Group01", "Door", "Handle"), mscale, skipped=("Door",))
+        self.assertIs(objects["Handle"].parent, objects["Group01"])
+        self.assert_world(objects, mscale)
+
+    def test_children_of_a_skipped_root_keep_its_transform(self):
+        from mathutils import Matrix
+
+        mscale = Matrix.Scale(0.0254, 4)
+        objects = self.make_scene(("Group01", "Door", "Handle"), mscale, skipped=("Group01",))
+        self.assertIsNone(objects["Door"].parent)
+        self.assert_world(objects, mscale)
+
+
+class SharedMaterialTests(unittest.TestCase):
+    """Blender materials are shared only when name and content agree."""
+
+    def setUp(self):
+        import_max.shared_materials.clear()
+        self.resolver = SimpleNamespace(resolve=lambda path: path, load=lambda path, data=False: None)
+        self.obj = bpy.data.objects.new("obj", bpy.data.meshes.new("mesh"))
+
+    def tearDown(self):
+        import_max.shared_materials.clear()
+        bpy.data.objects.remove(self.obj)
+        for material in list(bpy.data.materials):
+            bpy.data.materials.remove(material)
+
+    def append(self, name, **values):
+        material = import_max.Material()
+        for key, value in values.items():
+            material.set(key, value)
+        import_max.append_material(self.resolver, self.obj, name, material)
+        return self.obj.data.materials[-1]
+
+    def test_equal_materials_are_shared_and_others_stay_apart(self):
+        red = self.append("01 - Default", diffuse=(1.0, 0.0, 0.0))
+        self.assertIs(self.append("01 - Default", diffuse=(1.0, 0.0, 0.0)), red)
+        blue = self.append("01 - Default", diffuse=(0.0, 0.0, 1.0))
+        self.assertIsNot(blue, red)
+        self.assertEqual(tuple(red.diffuse_color)[:3], (1.0, 0.0, 0.0))
+        self.assertEqual(tuple(blue.diffuse_color)[:3], (0.0, 0.0, 1.0))
+
+    def test_materials_already_in_the_file_are_left_alone(self):
+        own = bpy.data.materials.new("Metal")
+        own.diffuse_color = (0.25, 0.5, 0.75, 1.0)
+        imported = self.append("Metal", diffuse=(1.0, 0.0, 0.0))
+        self.assertIsNot(imported, own)
+        self.assertEqual(tuple(own.diffuse_color), (0.25, 0.5, 0.75, 1.0))
+
+
+class LoadTests(unittest.TestCase):
+    """load() over several files."""
+
+    def load(self, names, read):
+        operator = SimpleNamespace(reports=[])
+        operator.report = lambda kind, text: operator.reports.append((next(iter(kind)), text))
+        with patch.object(import_max, "read", side_effect=read), patch.object(import_max.traceback, "print_exc"):
+            result = import_max.load(operator, bpy.context, files=[SimpleNamespace(name=n) for n in names], directory="d")
+        return result, operator.reports
+
+    def tearDown(self):
+        max_report.clear()
+
+    def test_one_bad_file_does_not_stop_the_others(self):
+        seen = []
+
+        def read(context, path, *args, **kwargs):
+            # Tables keyed by one file's chunks must be empty for the next.
+            self.assertEqual(import_max.parent_dict, {})
+            import_max.parent_dict["node"] = path
+            seen.append(Path(path).name)
+            if path.endswith("bad.max"):
+                raise ValueError("broken")
+
+        result, reports = self.load(("a.max", "bad.max", "b.max"), read)
+        self.assertEqual((result, seen), ({'FINISHED'}, ["a.max", "bad.max", "b.max"]))
+        self.assertTrue(any("1 of 3 MAX files failed: broken" in text for _, text in reports))
+        self.assertEqual(import_max.parent_dict, {})
+
+    def test_only_failures_cancel_the_import(self):
+        result, reports = self.load(("bad.max",), ValueError("broken"))
+        self.assertEqual(result, {'CANCELLED'})
+        self.assertEqual(reports[-1], ('ERROR', "MAX import failed: broken"))
+
+
 if __name__ == "__main__":
-    unittest.main(argv=[sys.argv[0]], exit=False)
+    unittest.main(argv=[sys.argv[0]])

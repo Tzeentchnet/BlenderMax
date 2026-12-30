@@ -171,7 +171,6 @@ def main() -> None:
         if "FINISHED" not in result:
             raise RuntimeError("Importer returned %s" % sorted(result))
         report["scene"] = scene_stats(time.perf_counter() - started)
-        report["scene"] = scene_stats(time.perf_counter() - started)
         validate_scene_stats(report["scene"])
 
         args.output.parent.mkdir(parents=True, exist_ok=True)

@@ -285,6 +285,7 @@ class StackTests(unittest.TestCase):
         import_max.material_slot_maps.clear()
         import_max.live_modifiers.clear()
         import_max.edit_mesh_outputs.clear()
+        import_max.mesh_selections.clear()
 
     def tearDown(self):
         self.setUp()
@@ -370,6 +371,112 @@ class StackTests(unittest.TestCase):
             used = evaluate_stack(obj, [edit_poly, self._symmetry()], mod_apps, True, "Strip")
         self.assertEqual(used, {1})
         self.assertTrue(all(abs(vertex.co.z) < 1e-6 for vertex in obj.data.vertices))
+
+    def _mirror(self, axis=0, copy=1, offset=0.0, gizmo=None):
+        return Node(0xB3, guid=max_modifiers.MIRROR, refs=[
+            Node(0x18, matrix=np.eye(4) if gizmo is None else gizmo), legacy_block({0: axis, 1: copy, 2: offset})])
+
+    def test_mirror_appends_a_reflected_copy(self):
+        obj = self._object()
+        positions = np.array([vertex.co for vertex in obj.data.vertices])
+        faces = [tuple(polygon.vertices) for polygon in obj.data.polygons]
+        obj.data.uv_layers.new(name="UVMap")
+        uvs = np.random.default_rng(3).random((len(obj.data.loops), 2)).astype(np.float32)
+        obj.data.uv_layers[0].data.foreach_set("uv", uvs.ravel())
+
+        self.assertEqual(self._evaluate(obj, [self._mirror(axis=1, offset=-3.0)]), {0})
+        mesh = obj.data
+        count = len(positions)
+        result = np.array([vertex.co for vertex in mesh.vertices])
+        np.testing.assert_allclose(result[:count], positions)
+        np.testing.assert_allclose(result[count:], positions * (1, -1, 1) + (0, -3, 0), atol=1e-6)
+        self.assertEqual([tuple(p.vertices) for p in mesh.polygons][:len(faces)], faces)
+        self.assertEqual(len(mesh.polygons), 2 * len(faces))
+        for polygon in mesh.polygons:
+            self.assertGreater(polygon.normal.z, 0.99)  # the copy is not inside out
+        # Every vertex of the copy has the UV its original has in the same face.
+        for index, polygon in enumerate(mesh.polygons):
+            source = mesh.polygons[index % len(faces)]
+            expected = {v % count: tuple(uvs[loop]) for v, loop in zip(source.vertices, source.loop_indices)}
+            for vertex, loop in zip(polygon.vertices, polygon.loop_indices):
+                np.testing.assert_allclose(mesh.uv_layers[0].data[loop].uv, expected[vertex % count])
+        self.assertEqual(import_max.face_sources[mesh.as_pointer()][0], 2 * len(faces))
+
+    def test_mirror_without_copy_reflects_across_its_gizmo(self):
+        obj = self._object()
+        xs = vertex_xs(obj.data)
+        count = len(obj.data.vertices)
+
+        self.assertEqual(self._evaluate(obj, [self._mirror(copy=0, gizmo=translation(2, 0, 0))]), {0})
+        self.assertEqual(len(obj.data.vertices), count)
+        self.assertEqual(vertex_xs(obj.data), sorted(4.0 - x for x in xs))
+        self.assertGreater(min(polygon.normal.z for polygon in obj.data.polygons), 0.99)
+
+    def test_face_selection_limits_the_modifiers_above_it(self):
+        def select(obj, level):
+            count = len(obj.data.polygons)
+            faces = np.arange(count) == 1
+            import_max.mesh_selections[obj.data.as_pointer()] = ('FACE', faces) if level == 'FACE' else (level, None)
+            return count
+
+        material = Node(0x1F, guid=max_modifiers.MATERIAL, refs=[legacy_block({0: 3})])
+        obj = self._object()
+        for name in "ab":
+            obj.data.materials.append(bpy.data.materials.new(name))
+        import_max.material_slot_maps[obj.as_pointer()] = {0: 0, 2: 1}
+        count = select(obj, 'FACE')
+        self.assertEqual(self._evaluate(obj, [material]), {0})
+        self.assertEqual([p.material_index for p in obj.data.polygons], [int(i == 1) for i in range(count)])
+
+        xform = Node(0x22, guid=max_modifiers.XFORM, refs=[Node(0x18, matrix=translation(0, 0, 4))])
+        normal = Node(0x23, guid=max_modifiers.NORMAL, refs=[legacy_block({0: 0, 1: 1})])
+        for level, modifier, used in (('FACE', xform, set()), ('OTHER', xform, set()), ('OBJECT', xform, {0}),
+                                      ('FACE', normal, set()), ('OTHER', normal, {0})):
+            with self.subTest(level=level, modifier=modifier.guid):
+                obj = self._object()
+                select(obj, level)
+                self.assertEqual(self._evaluate(obj, [modifier]), used)
+
+    def test_mirror_across_two_axes_is_not_guessed(self):
+        obj = self._object()
+        self.assertEqual(self._evaluate(obj, [self._mirror(axis=3)]), set())
+
+    def test_mesh_select_changes_nothing_but_limits_what_follows(self):
+        xform = Node(0x22, guid=max_modifiers.XFORM, refs=[Node(0x18, matrix=translation(0, 0, 4))])
+        select = Node(0x24, (Node(0x0100, data=struct.pack("<I", 1)),), guid=max_modifiers.MESH_SELECT, refs=[])
+        obj = self._object()
+        self.assertEqual(self._evaluate(obj, [select, xform]), {0, 1})
+        obj = self._object()
+        self.assertEqual(self._evaluate(obj, [xform, select]), {1})
+        self.assertTrue(all(abs(vertex.co.z) < 1e-6 for vertex in obj.data.vertices))
+
+    def test_stl_check_is_ignored_unless_it_is_on(self):
+        for values, used in (({0: 4, 1: 1, 2: 2, 3: 0, 4: 0}, {0}), ({0: 4, 1: 1, 2: 2, 3: 1, 4: 0}, set())):
+            check = Node(0x25, guid=max_modifiers.STL_CHECK, refs=[legacy_block(values)])
+            self.assertEqual(self._evaluate(self._object(), [check]), used)
+
+    def test_symmetry_above_turbosmooth_becomes_a_mirror_modifier(self):
+        obj = self._object()
+        turbo = Node(0x23, guid=max_modifiers.TURBOSMOOTH, refs=[pb2_block({0: 2})])
+        self.assertEqual(self._evaluate(obj, [self._symmetry(), turbo]), {0, 1})
+        self.assertEqual([modifier.type for modifier in obj.modifiers], ['SUBSURF', 'MIRROR'])
+        mirror = obj.modifiers[1]
+        self.assertEqual((tuple(mirror.use_axis), tuple(mirror.use_bisect_axis)),
+                         ((True, False, False), (True, False, False)))
+
+    def test_creases_follow_a_face_that_runs_the_other_way(self):
+        mesh = quad_mesh([(0, 1, 1, 0)])
+        mesh.update(calc_edges=True)
+        crease = mesh.attributes.new("crease_edge", 'FLOAT', 'EDGE')
+        crease.data[mesh.loops[1].edge_index].value = 0.5
+        new = bpy.data.meshes.new("flipped")
+        corners = np.array([0, 3, 2, 1])
+        vertices = [mesh.loops[int(loop)].vertex_index for loop in corners]
+        new.from_pydata([vertex.co for vertex in mesh.vertices], [], [vertices])
+        max_modifiers.copy_creases(mesh, new, corners)
+        creased = [tuple(sorted(edge.vertices)) for edge, value in zip(new.edges, new.attributes["crease_edge"].data)
+                   if value.value == 0.5]
+        self.assertEqual(creased, [tuple(sorted(mesh.edges[mesh.loops[1].edge_index].vertices))])
 
     def test_meshsmooth_becomes_subdivision_surface(self):
         obj = self._object()
@@ -1123,4 +1230,4 @@ class SeparationTests(CubeImportCase):
 
 
 if __name__ == "__main__":
-    unittest.main(argv=[sys.argv[0]], exit=False)
+    unittest.main(argv=[sys.argv[0]])

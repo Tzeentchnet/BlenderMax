@@ -26,6 +26,7 @@ import traceback
 import mathutils
 import numpy as np
 from pathlib import Path, PureWindowsPath
+from types import SimpleNamespace
 from bpy_extras.node_shader_utils import PrincipledBSDFWrapper
 
 from .max_animation import (
@@ -47,6 +48,7 @@ from .max_primitives import (
     CHAMFER_CYL,
     GEOSPHERE,
     TUBE,
+    build_box,
     build_capsule,
     build_chamfer_box,
     build_chamfer_cylinder,
@@ -135,20 +137,42 @@ EDIT_SPLINE = 0x0000000000000060
 # face creation, map-channel edits). Their presence disables evaluation.
 EDIT_MESH_UNSUPPORTED = {0x2770, 0x2771, 0x2772, 0x2775, 0x2776, 0x2781}
 # Later Edit Mesh local data stores a MeshDelta (ModApp 0x2512 -> 0x4000)
-# instead of the 0x2765 delta. Decoded chunks: input counts, vertex creates,
-# vertex moves and face creates; map-channel counts and selection bit arrays
-# are bookkeeping. Any other chunk (deletes, clones, remaps, map edits)
-# disables evaluation.
-MESH_DELTA_VERTEX_COUNT = 0x0100
-MESH_DELTA_FACE_COUNT = 0x0110
-MESH_DELTA_VERTEX_CREATE = 0x0130  # u32 count, then (u32 original, Point3)
-MESH_DELTA_VERTEX_MOVE = 0x0140  # u32 count, then (u32 vertex, Point3 offset)
-MESH_DELTA_FACE_CREATE = 0x0208  # u32 count, then (u32 original, u32 v[3], u32 smoothing, u32 flags)
-MESH_DELTA_BOOKKEEPING = {
-    0x0300, 0x0320, 0x0324, 0x0328, 0x0340,  # map channel counts and support
-    0x0400, 0x0410, 0x0420, 0x2700,  # vertex, edge and face selection
+# instead of the 0x2765 delta. Each table is a u32 count and that many
+# records; names follow the MeshDelta class of the 3ds Max SDK.
+MESH_DELTA_VERTEX_COUNT = 0x0100  # vnum
+MESH_DELTA_FACE_COUNT = 0x0110  # fnum
+MESH_DELTA_VERTEX_CREATE_OLD = 0x0120  # Point3, before creates and clones shared a table
+MESH_DELTA_VERTEX_CREATE = 0x0130  # vClone: u32 original, Point3 (an offset when there is an original)
+MESH_DELTA_VERTEX_MOVE = 0x0140  # vMove: u32 vertex, Point3 offset
+MESH_DELTA_VERTEX_DELETE = 0x0170  # vDelete: bit array over the input vertices
+MESH_DELTA_FACE_CREATE_OLD = 0x0200  # u32 v[3], u32 smoothing, u32 flags
+MESH_DELTA_FACE_CREATE = 0x0208  # fCreate: u32 original, then as above
+MESH_DELTA_FACE_REMAP = 0x0210  # fRemap: u32 face, u32 corner flags, u32 v[3]
+MESH_DELTA_FACE_CHANGE = 0x0220  # fChange: u32 face, u32 flags, u32 value
+MESH_DELTA_FACE_SMOOTH = 0x0230  # fSmooth: u32 face, u32 mask, u32 value
+MESH_DELTA_FACE_DELETE = 0x0270  # fDelete: bit array over the input faces
+MESH_DELTA_MAP = 0x0300  # one MapDelta per channel, flat: 0x0320 starts each
+MESH_DELTA_MAP_CHANNEL = 0x0320
+MESH_DELTA_MAP_VERTEX_COUNT = 0x0324
+MESH_DELTA_MAP_FACE_COUNT = 0x0328
+MESH_DELTA_MAP_VERTEX_CREATE = 0x0334  # UVVert (3 floats)
+MESH_DELTA_MAP_FACE_CREATE = 0x0338  # u32 map vertex[3] of each created face
+MESH_DELTA_KNOWN = {
+    MESH_DELTA_VERTEX_COUNT, MESH_DELTA_FACE_COUNT, MESH_DELTA_VERTEX_CREATE_OLD, MESH_DELTA_VERTEX_CREATE,
+    MESH_DELTA_VERTEX_MOVE, MESH_DELTA_VERTEX_DELETE, MESH_DELTA_FACE_CREATE_OLD, MESH_DELTA_FACE_CREATE,
+    MESH_DELTA_FACE_REMAP, MESH_DELTA_FACE_CHANGE, MESH_DELTA_FACE_SMOOTH, MESH_DELTA_FACE_DELETE,
+    MESH_DELTA_MAP, MESH_DELTA_MAP_CHANNEL, MESH_DELTA_MAP_VERTEX_COUNT, MESH_DELTA_MAP_FACE_COUNT,
+    MESH_DELTA_MAP_VERTEX_CREATE, MESH_DELTA_MAP_FACE_CREATE,
+    0x0340,  # vertex data support bits
+    0x0400, 0x0410, 0x0420, 0x0430,  # output vertex, edge and face selection, hidden vertices
+}
+MESH_DELTA_OPERATIONS = {
+    MESH_DELTA_VERTEX_CREATE_OLD, MESH_DELTA_VERTEX_CREATE, MESH_DELTA_VERTEX_MOVE, MESH_DELTA_VERTEX_DELETE,
+    MESH_DELTA_FACE_CREATE_OLD, MESH_DELTA_FACE_CREATE, MESH_DELTA_FACE_REMAP, MESH_DELTA_FACE_CHANGE,
+    MESH_DELTA_FACE_SMOOTH, MESH_DELTA_FACE_DELETE,
 }
 MESH_DELTA_NONE = 0xFFFFFFFF  # "original" of a created vertex or face
+FACE_CHANGE_MATERIAL = 0x10  # fChange flag: value bits 5-20 hold the material ID
 UNWRAP_MODIFIERS = {
     0x72BA4E1F02DF2E3A: 'Unwrap UVW',
     0x72BA4F2902DF2E3A: 'UnwrapUVW+',
@@ -205,6 +229,10 @@ xref_meshes = {}  # (source path, object name, offset) -> shared Blender mesh
 xref_stack = []  # source paths being built, to stop XRef cycles
 material_slot_maps = {}  # Blender object pointer -> MAX material ID to slot map
 live_modifiers = {}  # Blender mesh pointer -> Blender modifiers to add to each user
+decoded_materials = {}  # (MAX material, name, fallback maps) -> (MAX material, name, Material)
+shared_materials = {}  # (name, content) -> Blender material built by this import
+unordered_meshes = set()  # pointers of rebuilt primitives whose element order is not MAX's
+mesh_selections = {}  # Blender mesh pointer -> selection saved in an Editable Mesh
 hidden_edges = {}  # Blender mesh pointer -> Editable Mesh triangle sides hidden in MAX
 import_options = {"use_layers": True}
 parent_dict = {}  # MAX node -> parent node
@@ -1680,11 +1708,16 @@ def get_physical_material(phys):
         colors = phys[0]
         material = Material()
         textures = get_reference(colors)
-        bitmap = get_bitmap(textures.get(1))
-        glossmap = get_bitmap(textures.get(2))
-        shinmap = get_bitmap(textures.get(4))
-        normalmap = get_bitmap(textures.get(21))
-        transmap = get_bitmap(textures.get(24))
+
+        def read_map(index):
+            try:
+                return get_bitmap(textures.get(index))
+            except Exception as exc:
+                # The other maps and the colors are still read.
+                note("Material", "PhysicalMtl map %d could not be read: %s" % (index, exc))
+                return None
+
+        bitmap, glossmap, shinmap, normalmap, transmap = map(read_map, (1, 2, 4, 21, 24))
         material.set('diffuse', get_rgb(colors, 0x02))
         material.set('metallic', get_value(colors, 0x05))
         material.set('shinines', 1.0 - get_value(colors, 0x03))
@@ -2235,6 +2268,45 @@ def remember_slot_map(obj, slot_map):
     return slot_map
 
 
+MATERIAL_MAPS = ("bitmap", "shinmap", "glossmap", "transmap", "normalmap", "bumpmap")
+
+
+def material_content(resolver, obj, material):
+    """What makes two materials of one name the same: their decoded values.
+
+    Maps compare by the file they resolve to, and a map on a channel other
+    than 1 also by whether ``obj`` has that channel (see apply_placement).
+    """
+    layers = getattr(getattr(obj, 'data', None), 'uv_layers', None) or ()
+    content = []
+    for key, value in sorted(material.data.items()):
+        if value is None:
+            continue
+        if key in MATERIAL_MAPS:
+            value = str(resolver.resolve(str(value)) or value).casefold()
+        elif isinstance(value, max_texmaps.Placement) and value.channel != 1:
+            value = (value, uv_map_name(value.channel) in layers)
+        content.append((key, repr(value)))
+    return tuple(content)
+
+
+def append_material(resolver, obj, matname, material):
+    """Append the Blender material for a decoded one to ``obj``.
+
+    Equal materials of one name share a Blender material. Materials that only
+    share the name stay apart, and so do those already in the .blend file,
+    which an import must not rewire; Blender numbers the duplicates.
+    """
+    key = (matname, material_content(resolver, obj, material))
+    shared = shared_materials.get(key)
+    if shared is None:
+        shared = shared_materials[key] = bpy.data.materials.new(matname)
+        obj.data.materials.append(shared)
+        build_material(resolver, obj, shared, material)
+    else:
+        obj.data.materials.append(shared)
+
+
 def adjust_material(resolver, obj, mat, name=None, fallback_maps=None, depth=0):
     """Decode ``mat`` and append it to ``obj``.
 
@@ -2242,6 +2314,11 @@ def adjust_material(resolver, obj, mat, name=None, fallback_maps=None, depth=0):
     texture keys it leaves empty; both come from a scripted wrapper.
     """
     material = mtl_id = mtl_name = None
+    cache_key = (id(mat), name, tuple(sorted((fallback_maps or {}).items())))
+    decoded = decoded_materials.get(cache_key)
+    if decoded is not None and obj is not None:
+        append_material(resolver, obj, *decoded[1:])
+        return None
     if (mat is not None):
         uid = get_guid(mat)
         if (uid == 0x0002):  # Standard
@@ -2327,77 +2404,79 @@ def adjust_material(resolver, obj, mat, name=None, fallback_maps=None, depth=0):
             texname = material.get('bitmap', None)
             if texname is not None:
                 matname = f"{matname}_{PureWindowsPath(texname).stem}"
-            objMaterial = bpy.data.materials.get(matname)
-            if objMaterial is None:
-                objMaterial = bpy.data.materials.new(matname)
-            obj.data.materials.append(objMaterial)
-            shader = PrincipledBSDFWrapper(objMaterial, is_readonly=False)
-            max_texmaps.detach_tint(shader)
-            shader.base_color = objMaterial.diffuse_color[:3] = material.get('diffuse', (0.8, 0.8, 0.8))
-            shader.specular_tint = objMaterial.specular_color[:3] = material.get('specular', (1, 1, 1))
-            shader.specular = objMaterial.specular_intensity = material.get('glossines', 0.5)
-            shader.roughness = objMaterial.roughness = 1.0 - material.get('shinines', 0.6)
-            shader.alpha = objMaterial.diffuse_color[3] = material.get('opacity', 1.0)
-            shader.metallic = objMaterial.metallic = material.get('metallic', 0.0)
-            shader.emission_color = material.get('emissive', (0.0, 0.0, 0.0))
-            shader.ior = material.get('refraction', 1.45)
-            texname = material.get('bitmap', None)
-            shinmap = material.get('shinmap', None)
-            glossmap = material.get('glossmap', None)
-            transmap = material.get('transmap', None)
-            normalmap = material.get('normalmap', None)
-            has_base_image = False
-            placed = []  # (Material key, image node) of each loaded map
-            if (texname is not None):
-                image = resolver.load(str(texname))
-                if (image is not None):
-                    if image.depth in {32, 16}:
-                        image.alpha_mode = 'CHANNEL_PACKED'
-                    shader.base_color_texture.image = image
-                    has_base_image = True
-                    placed.append(('bitmap', shader.base_color_texture.node_image))
-            elif material.get('checker', None) is not None:
-                max_texmaps.add_checker(shader, material.get('checker'))
-            if (shinmap is not None):
-                image = resolver.load(str(shinmap), data=True)
-                if (image is not None):
-                    shader.roughness_texture.image = image
-            if (glossmap is not None):
-                image = resolver.load(str(glossmap), data=True)
-                if (image is not None):
-                    shader.specular_tint_texture.image = image
-                    placed.append(('glossmap', shader.specular_tint_texture.node_image))
-            if (normalmap is not None):
-                shader.normalmap_strength = material.get('strength', 0.8)
-                image = resolver.load(str(normalmap), data=True)
-                if (image is not None):
-                    shader.normalmap_texture.image = image
-                    placed.append(('normalmap', shader.normalmap_texture.node_image))
-            bumpmap = material.get('bumpmap', None)
-            if (bumpmap is not None):
-                image = resolver.load(str(bumpmap), data=True)
-                if (image is not None):
-                    image_node = max_texmaps.add_bump(shader, image, material.get('bump_amount', 1.0))
-                    placed.append(('bumpmap', image_node))
-            if (transmap is not None):
-                if (transmap == texname and shader.node_principled_bsdf.inputs[0].is_linked):
-                    imgwrap = shader.base_color_texture.node_image
-                    shader.material.node_tree.links.new(
-                        imgwrap.outputs["Alpha"],
-                        shader.node_principled_bsdf.inputs["Alpha"],
-                    )
-                else:
-                    image = resolver.load(str(transmap), data=True)
-                    if (image is not None):
-                        shader.alpha_texture.image = image
-                        placed.append(('transmap', shader.alpha_texture.node_image))
-            if (transmap or shader.node_principled_bsdf.inputs["Alpha"].default_value < 1.0):
-                shader.material.surface_render_method = 'DITHERED'
-            tint = material.get('tint', None)
-            if has_base_image and tint is not None and tint != max_texmaps.IDENTITY_TINT:
-                max_texmaps.add_tint(shader, tint)
-            for key, image_node in placed:
-                apply_placement(shader, material, key, image_node, obj)
+            # Keeping mat here also keeps its id from being reused.
+            decoded_materials[cache_key] = (mat, matname, material)
+            append_material(resolver, obj, matname, material)
+
+
+def build_material(resolver, obj, objMaterial, material):
+    """Set up the nodes of a new Blender material from a decoded one."""
+    shader = PrincipledBSDFWrapper(objMaterial, is_readonly=False)
+    shader.base_color = objMaterial.diffuse_color[:3] = material.get('diffuse', (0.8, 0.8, 0.8))
+    shader.specular_tint = objMaterial.specular_color[:3] = material.get('specular', (1, 1, 1))
+    shader.specular = objMaterial.specular_intensity = material.get('glossines', 0.5)
+    shader.roughness = objMaterial.roughness = 1.0 - material.get('shinines', 0.6)
+    shader.alpha = objMaterial.diffuse_color[3] = material.get('opacity', 1.0)
+    shader.metallic = objMaterial.metallic = material.get('metallic', 0.0)
+    shader.emission_color = material.get('emissive', (0.0, 0.0, 0.0))
+    shader.ior = material.get('refraction', 1.45)
+    texname = material.get('bitmap', None)
+    shinmap = material.get('shinmap', None)
+    glossmap = material.get('glossmap', None)
+    transmap = material.get('transmap', None)
+    normalmap = material.get('normalmap', None)
+    has_base_image = False
+    placed = []  # (Material key, image node) of each loaded map
+    if (texname is not None):
+        image = resolver.load(str(texname))
+        if (image is not None):
+            if image.depth in {32, 16}:
+                image.alpha_mode = 'CHANNEL_PACKED'
+            shader.base_color_texture.image = image
+            has_base_image = True
+            placed.append(('bitmap', shader.base_color_texture.node_image))
+    elif material.get('checker', None) is not None:
+        max_texmaps.add_checker(shader, material.get('checker'))
+    if (shinmap is not None):
+        image = resolver.load(str(shinmap), data=True)
+        if (image is not None):
+            shader.roughness_texture.image = image
+    if (glossmap is not None):
+        image = resolver.load(str(glossmap), data=True)
+        if (image is not None):
+            shader.specular_tint_texture.image = image
+            placed.append(('glossmap', shader.specular_tint_texture.node_image))
+    if (normalmap is not None):
+        shader.normalmap_strength = material.get('strength', 0.8)
+        image = resolver.load(str(normalmap), data=True)
+        if (image is not None):
+            shader.normalmap_texture.image = image
+            placed.append(('normalmap', shader.normalmap_texture.node_image))
+    bumpmap = material.get('bumpmap', None)
+    if (bumpmap is not None):
+        image = resolver.load(str(bumpmap), data=True)
+        if (image is not None):
+            image_node = max_texmaps.add_bump(shader, image, material.get('bump_amount', 1.0))
+            placed.append(('bumpmap', image_node))
+    if (transmap is not None):
+        if (transmap == texname and shader.node_principled_bsdf.inputs[0].is_linked):
+            imgwrap = shader.base_color_texture.node_image
+            shader.material.node_tree.links.new(
+                imgwrap.outputs["Alpha"],
+                shader.node_principled_bsdf.inputs["Alpha"],
+            )
+        else:
+            image = resolver.load(str(transmap), data=True)
+            if (image is not None):
+                shader.alpha_texture.image = image
+                placed.append(('transmap', shader.alpha_texture.node_image))
+    if (transmap or shader.node_principled_bsdf.inputs["Alpha"].default_value < 1.0):
+        shader.material.surface_render_method = 'DITHERED'
+    tint = material.get('tint', None)
+    if has_base_image and tint is not None and tint != max_texmaps.IDENTITY_TINT:
+        max_texmaps.add_tint(shader, tint)
+    for key, image_node in placed:
+        apply_placement(shader, material, key, image_node, obj)
 
 
 # Phoenix texture labels and the Material keys their paths fill.
@@ -3529,7 +3608,9 @@ def create_editable_mesh(context, settings, node, msh, mat):
             )
             editmesh.maps = read_mesh_map_channels(meshchunk, len(editmesh.faces))
             created += create_shape(context, settings, node, editmesh, mat)
-            hidden_edges[created[-1].data.as_pointer()] = get_hidden_edges(faceid_chunk.data)
+            pointer = created[-1].data.as_pointer()
+            hidden_edges[pointer] = get_hidden_edges(faceid_chunk.data)
+            mesh_selections[pointer] = get_mesh_selection(meshchunk, len(editmesh.faces))
     return created
 
 
@@ -3570,10 +3651,15 @@ def get_uvw_mapping(modifier, mod_app):
 def get_unwrap_uvs(modifier):
     """Decode Unwrap UVW local data: (texture vertices (N, 3), faces (F, 3)).
 
-    Both the 3ds Max 3 Unwrap UVW and UnwrapUVW+ classes store a full copy of
-    the channel: 0x0100 vertex count, 0x0110 Point3 texture vertices,
-    0x0230 face count, and 0x0240 three uint32 vertex indices per face.
+    The 3ds Max 3 Unwrap UVW and UnwrapUVW+ classes store a copy of the
+    channel, limited to the face selection below if there is one: 0x0100
+    vertex count, 0x0110 Point3 texture vertices, 0x0230 face count, and
+    0x0240 three uint32 vertex indices per face. See get_later_unwrap_uvs for
+    the layouts that followed.
     """
+    # 0x0270 beside 0x0110 is a 4-byte setting of UnwrapUVW+.
+    if modifier.get_first(0x0110) is None and modifier.get_first(0x0270) is not None:
+        return get_later_unwrap_uvs(modifier)
     chunks = [modifier.get_first(t) for t in (0x0100, 0x0110, 0x0230, 0x0240)]
     if any(c is None or not isinstance(c.data, bytes) for c in chunks):
         return None
@@ -3593,28 +3679,85 @@ def get_unwrap_uvs(modifier):
     return vertices, faces
 
 
-def apply_unwrap(obj, unwrap):
+UNWRAP_VERTEX = np.dtype([("co", "<f4", 3), ("flags", "<u4"), ("influence", "<u4")])
+UNWRAP_FACE = np.dtype([
+    ("v", "<u4", 4), ("face", "<i4"), ("material", "<i4"), ("flags", "<u4"), ("points", "<f4", (4, 3)),
+])
+
+
+def get_later_unwrap_uvs(modifier):
+    """Unwrap UVW data after 3ds Max 3, as get_unwrap_uvs returns it, or None.
+
+    0x0270 holds 20-byte texture vertices. Faces are 76-byte records with
+    room for quads (0x0280), or variable ones (0x0310): corner count, texture
+    vertices, face index, material ID, flags and geometry vertices.
+    """
+    vertex_chunk, face_chunk = modifier.get_first(0x0270), modifier.get_first(0x0280)
+    count, face_count = _u32(modifier.get_first(0x0100)), _u32(modifier.get_first(0x0230))
+    if count is None or face_count is None or not isinstance(vertex_chunk.data, bytes) or (
+            len(vertex_chunk.data) != count * UNWRAP_VERTEX.itemsize):
+        note("Modifier", "inconsistent Unwrap UVW payload sizes")
+        return None
+    vertices = np.frombuffer(vertex_chunk.data, dtype=UNWRAP_VERTEX)["co"]
+    if face_chunk is not None:
+        if not isinstance(face_chunk.data, bytes) or len(face_chunk.data) != face_count * UNWRAP_FACE.itemsize:
+            note("Modifier", "inconsistent Unwrap UVW payload sizes")
+            return None
+        faces = np.frombuffer(face_chunk.data, dtype=UNWRAP_FACE)["v"][:, :3]
+    else:
+        records = _u32_array(modifier.get_first(0x0310))
+        # Only triangles without curve handles: ten words each.
+        if records is None or len(records) != face_count * 10 or (records[::10] != 3).any():
+            return None
+        faces = records.reshape(-1, 10)[:, 1:4]
+    if len(faces) and faces.max() >= count:
+        note("Modifier", "Unwrap UVW face index out of range")
+        return None
+    if not np.isfinite(vertices[np.unique(faces), :2]).all():
+        note("Modifier", "Unwrap UVW holds non-finite map coordinates")
+        return None
+    return vertices, faces
+
+
+def selected_polygons(mesh, selection):
+    """Mask of the polygons made from MAX faces in ``selection``."""
+    return selection[face_sources[mesh.as_pointer()][1]]
+
+
+def apply_unwrap(obj, unwrap, selection=None):
     """Replace map channel 1 with Unwrap UVW coordinates.
 
-    Unwrap faces pair with the incoming mesh's faces by index, so this only
-    applies when the face count matches the base mesh and every polygon is a
-    triangle. Returns True when applied.
+    Unwrap faces pair with the incoming mesh's faces by index, or with those
+    of ``selection`` (a mask of MAX faces) in order when they are as many, so
+    this only applies when a count matches and every polygon is a triangle.
+    Returns True when applied.
     """
     mesh = obj.data
     source = face_sources.get(mesh.as_pointer())
     vertices, faces = unwrap
-    if obj.type != 'MESH' or source is None or source[0] != len(faces):
+    if obj.type != 'MESH' or source is None:
+        return False
+    partial = source[0] != len(faces)
+    if partial and (selection is None or int(selection.sum()) != len(faces)):
         return False
     kept = source[1]
     loop_total = np.empty(len(mesh.polygons), dtype=np.int32)
     mesh.polygons.foreach_get("loop_total", loop_total)
     if len(kept) != len(mesh.polygons) or (loop_total != 3).any() or has_split_faces(source):
         return False
-    corners = faces[kept].reshape(-1)
     layer = channel_one_layer(mesh)
     if layer is None:
         return False
-    layer.data.foreach_set("uv", vertices[corners, :2].astype(np.float32).ravel())
+    if not partial:
+        layer.data.foreach_set("uv", vertices[faces[kept].reshape(-1), :2].astype(np.float32).ravel())
+        return True
+    mapped = selected_polygons(mesh, selection)
+    order = np.cumsum(selection) - 1
+    uvs = np.empty(len(mesh.loops) * 2, dtype=np.float32)
+    layer.data.foreach_get("uv", uvs)
+    uvs = uvs.reshape(-1, 3, 2)
+    uvs[mapped] = vertices[faces[order[kept[mapped]]], :2]
+    layer.data.foreach_set("uv", uvs.ravel())
     return True
 
 
@@ -3734,99 +3877,177 @@ def get_edit_mesh(mod_app, vertex_count, face_count):
     }
 
 
-def _mesh_delta_records(chunk, record_size):
-    """The u32 count and record bytes of a MeshDelta table, or None."""
-    data = chunk.data if chunk is not None else None
+def _mesh_delta_table(blob, chunk_type, fields):
+    """Records of a MeshDelta table as a structured array, empty when absent.
+
+    Raises ValueError unless the chunk holds exactly the records it counts.
+    """
+    dtype = np.dtype(fields)
+    chunk = blob.get_first(chunk_type)
+    if chunk is None:
+        return np.empty(0, dtype=dtype)
+    data = chunk.data
     if not isinstance(data, bytes) or len(data) < 4:
-        return None
+        raise ValueError("table 0x%04X has no count" % chunk_type)
     count = struct.unpack_from("<I", data)[0]
-    if len(data) != 4 + count * record_size:
-        return None
-    return count, data[4:]
+    if len(data) != 4 + count * dtype.itemsize:
+        raise ValueError("table 0x%04X does not hold %d records" % (chunk_type, count))
+    return np.frombuffer(data, dtype=dtype, offset=4)
+
+
+def _mesh_delta_bits(blob, chunk_type, size):
+    """A MeshDelta bit array (chunk -> 0x2700: u32 bit count, then the bits)."""
+    chunk = blob.get_first(chunk_type)
+    if chunk is None:
+        return np.zeros(size, dtype=np.bool_)
+    bits = chunk.get_first(0x2700)
+    data = bits.data if bits is not None else None
+    if not isinstance(data, bytes) or len(data) < 4 + (size + 7) // 8 or struct.unpack_from("<I", data)[0] != size:
+        raise ValueError("bit array 0x%04X does not cover %d elements" % (chunk_type, size))
+    return np.unpackbits(np.frombuffer(data, dtype=np.uint8, offset=4), count=size, bitorder='little').astype(np.bool_)
+
+
+def _check_indices(indices, limit, what):
+    if len(indices) and int(np.max(indices)) >= limit:
+        raise ValueError("%s index out of range" % what)
+
+
+def _mesh_delta_maps(blob, created_faces):
+    """{channel: (created faces x 3 x 2) UVs} of the faces the delta creates.
+
+    The MapDelta chunks of all channels follow each other in 0x4000. Their
+    map faces index the input channel's vertices, then the created ones.
+    Blender keeps no table of the input map vertices, so a face that uses one
+    gets zero UVs, like a face in a channel without usable map faces.
+    """
+    sections = []
+    for chunk in blob.children:
+        if chunk.types == MESH_DELTA_MAP_CHANNEL:
+            sections.append({})
+        if sections and MESH_DELTA_MAP_CHANNEL <= chunk.types <= MESH_DELTA_MAP_FACE_CREATE:
+            sections[-1].setdefault(chunk.types, chunk)
+    maps = {}
+    for section in sections:
+        channel = _u32(section.get(MESH_DELTA_MAP_CHANNEL))
+        count = _u32(section.get(MESH_DELTA_MAP_VERTEX_COUNT))
+        table = SimpleNamespace(get_first=section.get)
+        coords = _mesh_delta_table(table, MESH_DELTA_MAP_VERTEX_CREATE, [("co", "<f4", 3)])["co"]
+        faces = _mesh_delta_table(table, MESH_DELTA_MAP_FACE_CREATE, [("v", "<u4", 3)])["v"].astype(np.int64)
+        if channel is None or count is None or not created_faces or len(faces) != created_faces:
+            continue
+        faces -= count
+        known = ((faces >= 0) & (faces < len(coords))).all(axis=1)
+        uvs = np.zeros((created_faces, 3, 2), dtype=np.float32)
+        uvs[known] = coords[faces[known]][:, :, :2]
+        maps[channel] = uvs
+    return maps
 
 
 def get_mesh_delta(blob, vertex_count, face_count):
     """Decode MeshDelta Edit Mesh local data (0x2512 -> 0x4000), or None.
 
-    Supports vertex moves and created vertices and faces, which are appended
-    after the input ones. Returns the get_edit_mesh() layout plus
-    ``new_vertices`` (N x 3) and ``new_faces`` (vertex triple, smoothing
-    group, 0-based material ID), or None when the delta holds anything else
-    or its stored input counts do not match (the face count only matters
-    when faces are created).
-    """
-    decoded = {
-        MESH_DELTA_VERTEX_COUNT, MESH_DELTA_FACE_COUNT, MESH_DELTA_VERTEX_CREATE,
-        MESH_DELTA_VERTEX_MOVE, MESH_DELTA_FACE_CREATE,
-    }
-    pending = list(blob.children)
-    while pending:
-        chunk = pending.pop()
-        if chunk.types in MESH_DELTA_BOOKKEEPING:
-            pending.extend(getattr(chunk, "children", None) or ())
-        elif chunk.types not in decoded:
-            return None
-    # Edit Mesh works on a triangle mesh, so above an Editable Poly its stored
-    # face count is the triangle count. Vertex order survives that conversion,
-    # so moves still apply; created faces need the face counts to agree.
-    if _u32(blob.get_first(MESH_DELTA_VERTEX_COUNT)) != vertex_count:
-        return None
-    faces_match = _u32(blob.get_first(MESH_DELTA_FACE_COUNT)) == face_count
+    MAX appends created and cloned vertices to the input ones and moves the
+    input vertices, remaps corners and changes smoothing and materials of
+    input faces, appends created faces, and deletes marked input vertices
+    and faces last; so every index here counts the input elements, then the
+    new ones. Returns the get_edit_mesh() layout plus
 
-    new_vertices = np.empty((0, 3), dtype=np.float64)
-    creates = blob.get_first(MESH_DELTA_VERTEX_CREATE)
-    if creates is not None:
-        table = _mesh_delta_records(creates, 16)
-        if table is None:
+    - ``new_vertices`` (N x 3) and ``vertex_originals`` (N, -1 for none):
+      a clone's position is an offset from its original;
+    - ``corner_changes``: (face, corner, vertex) triples;
+    - ``smoothing_changes`` {face: (mask, groups)};
+    - ``material_changes`` {face: 0-based material ID};
+    - ``new_faces``: (vertex triple, smoothing groups, material ID) each;
+    - ``new_maps``: see _mesh_delta_maps.
+
+    None means the delta holds an unknown chunk or a malformed table, or was
+    made for another mesh. Edit Mesh works on a triangle mesh, so above an
+    Editable Poly its face count is the triangle count. Vertex order survives
+    that conversion, so a delta of moves alone still applies there.
+    """
+    if any(chunk.types not in MESH_DELTA_KNOWN for chunk in blob.children):
+        return None
+    counts = _u32(blob.get_first(MESH_DELTA_VERTEX_COUNT)), _u32(blob.get_first(MESH_DELTA_FACE_COUNT))
+    if counts == (0, 0):
+        # MAX has not evaluated this Edit Mesh yet, so it holds no edit.
+        if any(chunk.types in MESH_DELTA_OPERATIONS for chunk in blob.children):
             return None
-        records = np.frombuffer(table[1], dtype=np.dtype([("original", "<u4"), ("co", "<f4", 3)]))
-        # A clone keeps its original's index; only plain creation is known.
-        if (records["original"] != MESH_DELTA_NONE).any():
-            return None
-        new_vertices = records["co"].astype(np.float64)
+    elif counts[0] != vertex_count:
+        return None
+    try:
+        return _read_mesh_delta(blob, vertex_count, face_count)
+    except ValueError:
+        return None
+
+
+def _read_mesh_delta(blob, vertex_count, face_count):
+    faces_match = _u32(blob.get_first(MESH_DELTA_FACE_COUNT)) == face_count
+    point, triple = ("co", "<f4", 3), ("v", "<u4", 3)
+    old_creates = _mesh_delta_table(blob, MESH_DELTA_VERTEX_CREATE_OLD, [point])
+    creates = _mesh_delta_table(blob, MESH_DELTA_VERTEX_CREATE, [("original", "<u4"), point])
+    originals = creates["original"].astype(np.int64)
+    originals[creates["original"] == MESH_DELTA_NONE] = -1
+    _check_indices(originals, vertex_count, "original vertex")
+    originals = np.concatenate((np.full(len(old_creates), -1, dtype=np.int64), originals))
+    new_vertices = np.vstack((old_creates["co"], creates["co"])).astype(np.float64)
     total = vertex_count + len(new_vertices)
 
+    moves = _mesh_delta_table(blob, MESH_DELTA_VERTEX_MOVE, [("vertex", "<u4"), point])
+    _check_indices(moves["vertex"], total, "vertex")
     offsets = None
-    moves = blob.get_first(MESH_DELTA_VERTEX_MOVE)
-    if moves is not None:
-        table = _mesh_delta_records(moves, 16)
-        if table is None:
-            return None
-        records = np.frombuffer(table[1], dtype=np.dtype([("vertex", "<u4"), ("offset", "<f4", 3)]))
-        if len(records) and int(records["vertex"].max()) >= total:
-            return None
+    if len(moves):
         offsets = np.zeros((total, 3), dtype=np.float64)
-        np.add.at(offsets, records["vertex"].astype(np.int64), records["offset"].astype(np.float64))
+        np.add.at(offsets, moves["vertex"].astype(np.int64), moves["co"].astype(np.float64))
 
+    face_fields = [triple, ("smoothing", "<u4"), ("flags", "<u4")]
+    old_faces = _mesh_delta_table(blob, MESH_DELTA_FACE_CREATE_OLD, face_fields)
+    faces = _mesh_delta_table(blob, MESH_DELTA_FACE_CREATE, [("original", "<u4"), *face_fields])
     new_faces = []
-    faces = blob.get_first(MESH_DELTA_FACE_CREATE)
-    if faces is not None:
-        table = _mesh_delta_records(faces, 24)
-        if table is None or (table[0] and not faces_match):
-            return None
-        records = np.frombuffer(table[1], dtype=np.dtype([
-            ("original", "<u4"), ("v", "<u4", 3), ("smoothing", "<u4"), ("flags", "<u4"),
-        ]))
-        if (records["original"] != MESH_DELTA_NONE).any():
-            return None
-        if len(records) and int(records["v"].max()) >= total:
-            return None
+    for table in (old_faces, faces):
+        _check_indices(table["v"], total, "created face vertex")
         # Face flags keep edge visibility in the low bits, the material ID high.
-        new_faces = [
-            (tuple(int(v) for v in record["v"]), int(record["smoothing"]), int(record["flags"]) >> 16)
-            for record in records
-        ]
+        new_faces.extend(
+            (tuple(vertices), smoothing, flags >> 16) for vertices, smoothing, flags in
+            zip(table["v"].tolist(), table["smoothing"].tolist(), table["flags"].tolist()))
 
+    remaps = _mesh_delta_table(blob, MESH_DELTA_FACE_REMAP, [("face", "<u4"), ("flags", "<u4"), triple])
+    changes = _mesh_delta_table(blob, MESH_DELTA_FACE_CHANGE, [("face", "<u4"), ("flags", "<u4"), ("value", "<u4")])
+    smooths = _mesh_delta_table(blob, MESH_DELTA_FACE_SMOOTH, [("face", "<u4"), ("mask", "<u4"), ("groups", "<u4")])
+    if not faces_match:
+        # Without the faces the delta was made for, only vertex moves mean anything.
+        if len(new_vertices) or new_faces or len(remaps) or len(changes) or len(smooths) or any(
+                blob.get_first(kind) is not None for kind in (MESH_DELTA_VERTEX_DELETE, MESH_DELTA_FACE_DELETE)):
+            return None
+    for table in (remaps, changes, smooths):
+        _check_indices(table["face"], face_count, "face")
+    corner_changes = [
+        (face, corner, vertices[corner])
+        for face, flags, vertices in zip(remaps["face"].tolist(), remaps["flags"].tolist(), remaps["v"].tolist())
+        for corner in range(3) if flags >> corner & 1
+    ]
+    _check_indices([vertex for _, _, vertex in corner_changes], total, "remapped vertex")
+    dead_vertices = _mesh_delta_bits(blob, MESH_DELTA_VERTEX_DELETE, vertex_count)
+    alive_vertices = np.concatenate((np.flatnonzero(~dead_vertices), np.arange(vertex_count, total)))
     return {
         "vertex_count": vertex_count,
         "face_count": face_count,
         "offsets": offsets,
-        "alive_vertices": np.arange(total, dtype=np.int64),
-        "alive_faces": np.arange(face_count, dtype=np.int64),
+        "alive_vertices": alive_vertices.astype(np.int64),
+        "alive_faces": np.flatnonzero(~_mesh_delta_bits(blob, MESH_DELTA_FACE_DELETE, face_count)),
         "faces": None,
         "smoothing": None,
         "new_vertices": new_vertices,
+        "vertex_originals": originals,
+        "corner_changes": corner_changes,
+        "smoothing_changes": {
+            face: (mask, groups) for face, mask, groups in
+            zip(smooths["face"].tolist(), smooths["mask"].tolist(), smooths["groups"].tolist())},
+        "material_changes": {
+            face: value >> 5 & 0xFFFF for face, flags, value in
+            zip(changes["face"].tolist(), changes["flags"].tolist(), changes["value"].tolist())
+            if flags & FACE_CHANGE_MATERIAL},
         "new_faces": new_faces,
+        "new_maps": _mesh_delta_maps(blob, len(new_faces)),
     }
 
 
@@ -3878,13 +4099,30 @@ def copy_corner_data(mesh, new, corner_loops):
             new.color_attributes.render_color_index = found
 
 
+def set_created_uvs(new, created, maps):
+    """Map the faces an Edit Mesh created, the last ones of ``new``.
+
+    ``created`` lists which of the delta's faces were built.
+    """
+    if not created:
+        return
+    for channel, created_uvs in maps.items():
+        layer = new.uv_layers.get(uv_map_name(channel)) if channel > 0 else None
+        if layer is None:
+            continue
+        uvs = np.empty(len(new.loops) * 2, dtype=np.float32)
+        layer.uv.foreach_get("vector", uvs)
+        uvs[-len(created) * 6:] = created_uvs[created].ravel()
+        layer.uv.foreach_set("vector", uvs)
+
+
 def apply_edit_mesh(obj, edit):
     """Rebuild obj's mesh as the Edit Mesh output. Returns True when applied.
 
     Output face i comes from surviving input face i: its material, UVs, and
     (unless the Edit Mesh stores new ones) smoothing groups are carried over.
     Faces a MeshDelta creates follow them, with their stored smoothing group
-    and material ID and zero UVs.
+    and material ID, and the UVs created for them, or zero UVs.
     """
     mesh = obj.data
     source = face_sources.get(mesh.as_pointer()) if obj.type == 'MESH' else None
@@ -3896,14 +4134,23 @@ def apply_edit_mesh(obj, edit):
     ):
         return False
     new_faces = edit.get("new_faces", ())
-    material_slot = edit_poly_material_slot(obj) if new_faces else None
-    if new_faces and len(mesh.materials) > 1 and material_slot(0) is None:
+    corner_changes = {}
+    for face, corner, vertex in edit.get("corner_changes", ()):
+        corner_changes.setdefault(face, []).append((corner, vertex))
+    smoothing_changes = edit.get("smoothing_changes", {})
+    material_changes = edit.get("material_changes", {})
+    material_slot = edit_poly_material_slot(obj)
+    if (new_faces or material_changes) and len(mesh.materials) > 1 and material_slot(0) is None:
         return False
     positions = np.empty(len(mesh.vertices) * 3, dtype=np.float64)
     mesh.vertices.foreach_get("co", positions)
     positions = positions.reshape(-1, 3)
     new_vertices = edit.get("new_vertices")
     if new_vertices is not None and len(new_vertices):
+        originals = edit["vertex_originals"]
+        cloned = originals >= 0
+        new_vertices = new_vertices.copy()
+        new_vertices[cloned] += positions[originals[cloned]]
         positions = np.vstack((positions, new_vertices))
     if edit["offsets"] is not None:
         positions = positions + edit["offsets"]
@@ -3923,9 +4170,10 @@ def apply_edit_mesh(obj, edit):
     old_smoothing = np.zeros(len(mesh.polygons), dtype=np.int32)
     if groups is not None and groups.domain == 'FACE':
         groups.data.foreach_get("value", old_smoothing)
+    old_smoothing = old_smoothing.view(np.uint32)  # group 32 is the attribute's sign bit
     polygon_of = {int(face): index for index, face in enumerate(source[1])}
 
-    faces, face_poly, corner_loops, smoothing, kept = [], [], [], [], []
+    faces, face_materials, corner_loops, smoothing, kept = [], [], [], [], []
     for out_index, in_face in enumerate(edit["alive_faces"]):
         poly = polygon_of.get(int(in_face))
         if poly is None:
@@ -3935,32 +4183,45 @@ def apply_edit_mesh(obj, edit):
         if edit["faces"] is not None:
             face = edit["faces"][out_index]
         else:
-            face = remap[loop_vertices[start:start + total]]
+            face = loop_vertices[start:start + total].astype(np.int64)
+            for corner, vertex in corner_changes.get(int(in_face), ()):
+                if total != 3:
+                    return False
+                face[corner] = vertex
+            face = remap[face]
             if (face < 0).any():
                 return False
         if len(set(face.tolist())) != len(face):
             continue
-        corners = []
-        for vertex in face:
-            match = next((loop for loop in loops if remap[loop_vertices[loop]] == vertex), None)
-            corners.append(start if match is None else match)
+        if edit["faces"] is None:
+            corners = loops  # a remapped corner keeps its map vertex
+        else:
+            corners = []
+            for vertex in face:
+                match = next((loop for loop in loops if remap[loop_vertices[loop]] == vertex), None)
+                corners.append(start if match is None else match)
         faces.append(face)
         kept.append(out_index)
-        face_poly.append(poly)
         corner_loops.extend(corners)
-        smoothing.append(
-            int(edit["smoothing"][out_index]) if edit["smoothing"] is not None else int(old_smoothing[poly])
-        )
-    face_materials = [int(material_index[poly]) for poly in face_poly]
+        groups = int(edit["smoothing"][out_index]) if edit["smoothing"] is not None else int(old_smoothing[poly])
+        mask, value = smoothing_changes.get(int(in_face), (0, 0))
+        smoothing.append(groups & ~mask | value & mask)
+        material_id = material_changes.get(int(in_face))
+        if material_id is None or len(mesh.materials) <= 1:
+            face_materials.append(int(material_index[poly]))
+        else:
+            face_materials.append(material_slot(material_id))
 
-    # MeshDelta-created faces follow the surviving input faces. They carry no
-    # map data, so their corners get zero UVs and colors (source loop -1).
+    # MeshDelta-created faces follow the surviving input faces. Their corners
+    # have no source loop (-1); set_created_uvs maps them.
+    created = []
     for number, (vertices, group, material_id) in enumerate(new_faces):
         face = remap[np.asarray(vertices, dtype=np.int64)]
         if (face < 0).any() or len(set(face.tolist())) != len(face):
             continue
         faces.append(face)
         kept.append(len(edit["alive_faces"]) + number)
+        created.append(number)
         corner_loops.extend((-1,) * len(face))
         smoothing.append(group)
         face_materials.append(material_slot(material_id) if len(mesh.materials) > 1 else 0)
@@ -3970,6 +4231,7 @@ def apply_edit_mesh(obj, edit):
     new = draw_shape(mesh.name, shape, faces)
     corner_loops = np.asarray(corner_loops, dtype=np.int64)
     copy_corner_data(mesh, new, corner_loops)
+    set_created_uvs(new, created, edit.get("new_maps", {}))
     for material in mesh.materials:
         new.materials.append(material)
     new.update(calc_edges=True)
@@ -4111,6 +4373,7 @@ def replace_mesh(obj, new):
         face_sources.pop(mesh.as_pointer(), None)
         live_modifiers.pop(mesh.as_pointer(), None)
         hidden_edges.pop(mesh.as_pointer(), None)
+        mesh_selections.pop(mesh.as_pointer(), None)
         bpy.data.meshes.remove(mesh)
         new.name = name
 
@@ -4138,8 +4401,61 @@ def rebuild_edit_poly_mesh(obj, state):
     replace_mesh(obj, new)
 
 
-def evaluate_stack(obj, stack, mod_apps, uv_enabled, node_name=None, generated=None):
+# What the modifiers above work on, as (kind, mask of MAX faces for 'FACE').
+WHOLE_OBJECT = 'OBJECT', None
+OTHER_SELECTION = 'OTHER', None  # vertices or edges: face operations ignore it
+UNKNOWN_SELECTION = 'UNKNOWN', None
+
+
+def edit_mesh_selection(modifier, mod_app, face_count):
+    """The selection an Edit Mesh hands up its stack.
+
+    Its level is in the modifier (0x2800, a uint16): 0 is the whole object. Faces are
+    level 2 in the 3ds Max 3 layout, where only 0 and 2 were seen, and 3 or
+    above with a MeshDelta (then vertices and edges are 1 and 2).
+    """
+    chunk = modifier.get_first(0x2800)
+    level = struct.unpack("<H", chunk.data[:2])[0] if chunk is not None and isinstance(chunk.data, bytes) and (
+        len(chunk.data) >= 2) else None
+    if level == 0:
+        return WHOLE_OBJECT
+    local = mod_app.get_first(0x2512) if mod_app is not None else None
+    blob = local.get_first(0x4000) if local is not None else None
+    if level is None or local is None:
+        return UNKNOWN_SELECTION
+    if blob is not None and level in (1, 2):
+        return OTHER_SELECTION
+    if blob is None and level != 2:
+        return UNKNOWN_SELECTION
+    owner, chunk_type = (blob, 0x0420) if blob is not None else (local, 0x2755)
+    if owner.get_first(chunk_type) is None:
+        return UNKNOWN_SELECTION
+    try:
+        return 'FACE', _mesh_delta_bits(owner, chunk_type, face_count)
+    except ValueError:
+        return UNKNOWN_SELECTION
+
+
+def get_mesh_selection(meshchunk, face_count):
+    """The selection a saved mesh (0x08FE) hands up its stack: 0x092A is the
+    SDK's MESH_OBJECT, VERTEX, FACE, EDGE flag and 0x092D the face selection.
+    """
+    level = _u32(meshchunk.get_first(0x092A))
+    if level is None or level == 1:
+        return WHOLE_OBJECT
+    if level != 4:
+        return OTHER_SELECTION
+    try:
+        return 'FACE', _mesh_delta_bits(meshchunk, 0x092D, face_count)
+    except ValueError:
+        return UNKNOWN_SELECTION
+
+
+def evaluate_stack(obj, stack, mod_apps, uv_enabled, node_name=None, generated=None, used=None):
     """Evaluate supported modifiers bottom-up; return the stack indices used.
+
+    A caller's ``used`` set is filled as modifiers are applied, so it is right
+    even when a modifier raises.
 
     ``generated`` is the index of a Lathe, Extrude or Bevel that already
     built obj's mesh from a shape: evaluation continues above it, with the
@@ -4155,11 +4471,16 @@ def evaluate_stack(obj, stack, mod_apps, uv_enabled, node_name=None, generated=N
     the order is still MAX's. Once a Blender modifier (TurboSmooth, Shell) is
     added, only further Blender modifiers can follow it.
     """
-    used = set()
+    used = set() if used is None else used
     shaped = ordered = faces_ordered = len(mod_apps) == len(stack)
     live = False
     reordered = False  # vertex or face order no longer MAX's, whatever follows
-    edited = False  # an Edit Mesh below may limit later modifiers to a selection
+    pointer = obj.data.as_pointer() if obj.data is not None else None  # an empty has no data
+    if pointer in unordered_meshes:
+        ordered = faces_ordered = False
+        reordered = True
+    # Sub-object selections limit the modifiers above them.
+    selection = mesh_selections.get(pointer, WHOLE_OBJECT)
     first = len(stack) - 1
     if generated is not None:
         used.add(generated)
@@ -4179,13 +4500,13 @@ def evaluate_stack(obj, stack, mod_apps, uv_enabled, node_name=None, generated=N
             )
             if edit is not None and apply_edit_mesh(obj, edit):
                 used.add(index)
-                edited = True
+                selection = edit_mesh_selection(modifier, mod_app, face_sources[obj.data.as_pointer()][0])
                 continue
         elif uid == max_editpoly.EDIT_POLY and shaped and not live and obj.type == 'MESH':
             result = apply_edit_poly(obj, mod_app, node_name, ordered, faces_ordered)
             if result is not None:
                 used.add(index)
-                edited = True
+                selection = UNKNOWN_SELECTION
                 if result != 'APPLIED':
                     ordered = False
                 if result == 'REORDERED':
@@ -4196,7 +4517,7 @@ def evaluate_stack(obj, stack, mod_apps, uv_enabled, node_name=None, generated=N
                 continue
             mapping = get_uvw_mapping(modifier, mod_app)
             if mapping is not None:
-                apply_uvw_mappings(obj, [mapping])
+                apply_uvw_mappings(obj, [mapping], selection[1])
                 used.add(index)
                 continue
         elif uid in UNWRAP_MODIFIERS:
@@ -4204,21 +4525,32 @@ def evaluate_stack(obj, stack, mod_apps, uv_enabled, node_name=None, generated=N
                 continue
             if not live and not reordered:
                 unwrap = get_unwrap_uvs(modifier)
-                if unwrap is not None and apply_unwrap(obj, unwrap):
+                if unwrap is not None and apply_unwrap(obj, unwrap, selection[1]):
                     used.add(index)
             continue
         elif uid in max_modifiers.BAKED and shaped and not live and obj.type == 'MESH':
-            result = apply_baked_modifier(obj, modifier, mod_app, uid, edited)
+            result = apply_baked_modifier(obj, modifier, mod_app, uid, selection)
             if result is not None:
                 used.add(index)
+                if uid in (max_modifiers.SYMMETRY, max_modifiers.MIRROR) and selection != WHOLE_OBJECT:
+                    selection = UNKNOWN_SELECTION
                 if result != 'APPLIED':
                     ordered = False
                 if result == 'REORDERED':
                     faces_ordered = False
-                if result != 'APPLIED' or uid == max_modifiers.SYMMETRY:
+                if result != 'APPLIED' or uid in (max_modifiers.SYMMETRY, max_modifiers.MIRROR):
                     # Unwrap pairs corners too; a mirrored face's first corner is not known.
                     reordered = True
                 continue
+        elif uid == max_modifiers.MESH_SELECT and _u32(modifier.get_first(0x0100)) in (0, 1):
+            # The mesh itself stays as it is; levels above vertices were not seen.
+            used.add(index)
+            selection = OTHER_SELECTION if _u32(modifier.get_first(0x0100)) else WHOLE_OBJECT
+            continue
+        elif uid == max_modifiers.STL_CHECK and max_modifiers.stl_check_is_off(
+                get_modifier_values(get_references(modifier)[:1])):
+            used.add(index)
+            continue
         elif uid in max_modifiers.LIVE and shaped and obj.type == 'MESH':
             spec = get_live_modifier(obj, modifier, uid)
             if spec is not None:
@@ -4230,7 +4562,17 @@ def evaluate_stack(obj, stack, mod_apps, uv_enabled, node_name=None, generated=N
                 used.add(index)
                 live = reordered = True
                 continue
+        elif uid == max_modifiers.SYMMETRY and live and shaped and obj.type == 'MESH':
+            # The mesh below is only known once Blender subdivides it, so the
+            # Symmetry becomes a Mirror modifier (see place_symmetry_planes).
+            spec = get_live_symmetry(modifier, mod_app)
+            if spec is not None:
+                max_modifiers.add_live(obj, spec)
+                live_modifiers.setdefault(obj.data.as_pointer(), []).append(spec)
+                used.add(index)
+                continue
         shaped = ordered = faces_ordered = False
+        selection = UNKNOWN_SELECTION
     return used
 
 
@@ -4240,6 +4582,33 @@ def merge_hidden_edges(mesh):
     if hidden is not None and max_modifiers.merge_hidden_edges(mesh, hidden):
         face_sources[mesh.as_pointer()] = (len(mesh.polygons), np.arange(len(mesh.polygons)))
         edit_mesh_outputs.add(mesh.as_pointer())
+
+
+def get_live_symmetry(modifier, mod_app):
+    """(class ID, settings) of a Symmetry above a Blender modifier, or None."""
+    settings = max_modifiers.symmetry_settings(get_primitive_parameters(modifier, get_references, get_reference))
+    refs = get_references(modifier)
+    if settings is None or len(refs) < 2:
+        return None
+    gizmo = np.array(create_matrix(refs[1])) if refs[1] is not None else np.eye(4)
+    frame = max_modifiers.symmetry_frame(gizmo, get_context_matrix(mod_app))
+    plane = max_modifiers.symmetry_plane(frame, settings) if frame is not None else None
+    if plane is None:
+        return None
+    return max_modifiers.SYMMETRY, dict(settings, plane=plane)
+
+
+def place_symmetry_planes(imported_nodes):
+    """Give each Mirror modifier its plane, once objects are in their collections."""
+    for node, nodename, objects in imported_nodes:
+        for obj in objects:
+            if obj.type != 'MESH':
+                continue
+            planes = [settings['plane'] for kind, settings in live_modifiers.get(obj.data.as_pointer(), ())
+                      if kind == max_modifiers.SYMMETRY]
+            mirrors = [modifier for modifier in obj.modifiers if modifier.type == 'MIRROR']
+            for modifier, plane in zip(mirrors, planes):
+                max_modifiers.place_symmetry(obj, modifier, plane)
 
 
 def get_live_modifier(obj, modifier, uid):
@@ -4274,20 +4643,47 @@ def get_modifier_values(refs):
     return None
 
 
-def apply_baked_modifier(obj, modifier, mod_app, uid, edited):
-    """Bake XForm, Material, Normal, Smooth or Symmetry into obj's mesh.
+def apply_mirror(obj, matrix, copy):
+    """Reflect obj's mesh by ``matrix``, or add the reflection to it.
+
+    The input vertices and faces come first and their mirrored copies follow
+    in the same order. A reflected face runs the other way round, starting
+    at the same corner; which corner MAX starts it at is not known.
+    """
+    state = edit_poly_state(obj.data)
+    total, kept = face_sources[obj.data.as_pointer()]
+    homogeneous = np.column_stack((state.positions, np.ones(state.vertex_count)))
+    mirrored = (homogeneous @ matrix.T)[:, :3]
+    shift = state.vertex_count if copy else 0
+    faces = [np.roll(face[::-1], 1) + shift for face in state.faces]
+    corners = [np.roll(corner[::-1], 1) for corner in state.corners]
+    if copy:
+        state.positions = np.vstack((state.positions, mirrored))
+        state.faces, state.corners = state.faces + faces, state.corners + corners
+        state.materials = np.tile(state.materials, 2)
+        state.smoothing = np.tile(state.smoothing, 2)
+        total, kept = total * 2, np.concatenate((kept, kept + total))
+    else:
+        state.positions, state.faces, state.corners = mirrored, faces, corners
+    rebuild_edit_poly_mesh(obj, state)
+    face_sources[obj.data.as_pointer()] = (total, kept)
+
+
+def apply_baked_modifier(obj, modifier, mod_app, uid, selection):
+    """Bake XForm, Material, Normal, Smooth, Symmetry or Mirror into obj's mesh.
 
     Returns None when not applied, 'REORDERED' when the mesh no longer has
     MAX's vertex and face order, 'FACES' when only its face order is still
-    MAX's, and 'APPLIED' otherwise. Sub-object
-    selections are not decoded: Material, Normal and Smooth affect every
-    face, and are skipped above an Edit Mesh, whose selection may limit them.
+    MAX's, and 'APPLIED' otherwise. ``selection`` is what the stack below
+    hands up: Material sets only its faces, Normal and Smooth are skipped
+    above a face selection, and XForm and Mirror above any sub-object level.
     """
+    kind, selected = selection
     mesh = obj.data
     refs = get_references(modifier)
     if uid == max_modifiers.MATERIAL:
         values = get_modifier_values(refs)
-        if edited or values is None:
+        if kind == 'UNKNOWN' or values is None:
             return None
         material_id = max_modifiers.material_id(values)
         if material_id is None:
@@ -4297,10 +4693,14 @@ def apply_baked_modifier(obj, modifier, mod_app, uid, edited):
             # A single material: every face already uses it.
             return 'APPLIED' if len(mesh.materials) <= 1 else None
         indices = remap_material_indices(np.full(len(mesh.polygons), material_id), slot_map)
+        if selected is not None:
+            before = np.zeros(len(mesh.polygons), dtype=np.int32)
+            mesh.polygons.foreach_get("material_index", before)
+            indices = np.where(selected_polygons(mesh, selected), indices, before)
         return 'APPLIED' if max_modifiers.apply_material(mesh, indices) else None
     if uid in {max_modifiers.NORMAL, max_modifiers.SMOOTH}:
         values = get_modifier_values(refs)
-        if edited or values is None:
+        if kind in {'UNKNOWN', 'FACE'} or values is None:
             return None
         if uid == max_modifiers.NORMAL:
             settings = max_modifiers.normal_settings(values)
@@ -4315,11 +4715,13 @@ def apply_baked_modifier(obj, modifier, mod_app, uid, edited):
         max_modifiers.apply_smooth(mesh, *settings, apply_smoothing_groups)
         edit_mesh_outputs.add(mesh.as_pointer())
         return 'APPLIED'
-    # XForm and Symmetry move vertices, which only primitives do not store in
-    # object space (their size lives in the object scale).
+    # XForm, Symmetry and Mirror move vertices, which only primitives do not
+    # store in object space (their size lives in the object scale).
     if face_sources.get(mesh.as_pointer()) is None:
         return None
     context = get_context_matrix(mod_app)
+    if uid in {max_modifiers.XFORM, max_modifiers.MIRROR} and kind in {'FACE', 'OTHER'}:
+        return None  # they would only take the selected vertices
     if uid == max_modifiers.XFORM:
         if not refs or refs[0] is None:
             return None
@@ -4330,6 +4732,17 @@ def apply_baked_modifier(obj, modifier, mod_app, uid, edited):
             return None
         max_modifiers.apply_xform(mesh, matrix)
         edit_mesh_outputs.add(mesh.as_pointer())
+        return 'APPLIED'
+    if uid == max_modifiers.MIRROR:
+        values = get_modifier_values(refs[1:])
+        settings = max_modifiers.mirror_settings(values) if values is not None else None
+        if settings is None:
+            return None
+        gizmo = np.array(create_matrix(refs[0])) if refs[0] is not None else np.eye(4)
+        frame = max_modifiers.symmetry_frame(gizmo, context)
+        if frame is None:
+            return None
+        apply_mirror(obj, max_modifiers.mirror_matrix(frame, settings), settings['copy'])
         return 'APPLIED'
     settings = max_modifiers.symmetry_settings(get_primitive_parameters(modifier, get_references, get_reference))
     if settings is None or len(refs) < 2:
@@ -4351,8 +4764,11 @@ def apply_baked_modifier(obj, modifier, mod_app, uid, edited):
     return 'APPLIED' if vertices_ordered else 'FACES'
 
 
-def apply_uvw_mappings(obj, mappings):
-    """Write UVW Map results, bottom of the stack first, to map channel 1."""
+def apply_uvw_mappings(obj, mappings, selection=None):
+    """Write UVW Map results, bottom of the stack first, to map channel 1.
+
+    With a ``selection`` (a mask of MAX faces) the other faces keep theirs.
+    """
     mesh = obj.data
     if obj.type != 'MESH' or not len(mesh.polygons):
         return
@@ -4369,7 +4785,13 @@ def apply_uvw_mappings(obj, mappings):
         layer = channel_one_layer(mesh)
         if layer is None:
             return
-        layer.data.foreach_set("uv", uvw[:, :2].astype(np.float32).ravel())
+        uvs = uvw[:, :2].astype(np.float32)
+        if selection is not None:
+            kept = np.repeat(~selected_polygons(mesh, selection), loop_total)
+            before = np.empty(len(mesh.loops) * 2, dtype=np.float32)
+            layer.data.foreach_get("uv", before)
+            uvs[kept] = before.reshape(-1, 2)[kept]
+        layer.data.foreach_set("uv", uvs.ravel())
 
 
 def create_shell(context, settings, node, shell, mat, mtx):
@@ -4389,12 +4811,23 @@ def create_shell(context, settings, node, shell, mat, mtx):
             if not created:
                 generator = None
         if generator is None:
-            created, uid = create_mesh(context, settings, node, msh, mat, mtx)
+            object_list.clear()
+            if (get_guid(msh) in {0x10, 0x14, 0x19} and 'PRIMITIVE' in settings[1] and not msh.get_first(0x08FE)
+                    and any(get_guid(modifier) in TRIANGLE_MODIFIERS for modifier in stack if modifier is not None)):
+                created, uid = create_box(context, settings, node, msh, mat, mtx, triangles=True), get_guid(msh)
+            else:
+                created, uid = create_mesh(context, settings, node, msh, mat, mtx)
         # Modifiers are stored top of the stack first; evaluate_stack walks
         # them bottom-up and reports which ones it could reproduce.
         applied = None
         for obj in created:
-            used = evaluate_stack(obj, stack, mod_apps, 'UV' in settings[1], get_node_name(node), generator)
+            used = set()
+            try:
+                evaluate_stack(obj, stack, mod_apps, 'UV' in settings[1], get_node_name(node), generator, used)
+            except Exception as exc:
+                # Keep the object, its transform and children: the mesh stays
+                # as the last modifier that succeeded left it.
+                note("Modifier", "stack evaluation stopped by an error: %s: %s" % (type(exc).__name__, exc))
             applied = used if applied is None else applied & used
         applied = applied or set()
         if generator is not None:
@@ -4472,10 +4905,13 @@ def create_plane(context, settings, node, plane, mat, mtx):
     return created
 
 
-def create_box(context, settings, node, box, mat, mtx):
+def create_box(context, settings, node, box, mat, mtx, triangles=False):
     created = []
     name = node.get_first(0x0962)
     filename, obtypes, search, resolver = settings
+    mesh = Mesh3d()
+    if build_box(mesh, get_primitive_parameters(box, get_references, get_reference), 'UV' in obtypes, triangles):
+        return create_shape(context, settings, node, mesh, mat)[-1:]
     parablock = get_references(box)
     if parablock:
         values = parablock[0].children
@@ -4639,13 +5075,17 @@ def create_geosphere(context, settings, node, geosphere, mat):
     return [obj]
 
 
-def create_rebuilt_primitive(context, settings, node, primitive, mat, builder, label):
+def create_rebuilt_primitive(context, settings, node, primitive, mat, builder, label, max_order=False):
+    """Build a primitive's mesh; ``max_order`` tells whether in MAX's vertex and face order."""
     parameters = get_primitive_parameters(primitive, get_references, get_reference)
     mesh = Mesh3d()
     if not builder(mesh, parameters, 'UV' in settings[1]):
         note("Primitive", "%s parameters were not recognized" % label)
         return []
-    return create_shape(context, settings, node, mesh, mat)
+    created = create_shape(context, settings, node, mesh, mat)
+    if not max_order:
+        unordered_meshes.add(created[-1].data.as_pointer())
+    return created
 
 
 def stored_mesh_layout(source):
@@ -4746,10 +5186,10 @@ def create_mesh(context, settings, node, msh, mat, mtx):
                 context, settings, node, msh, mat, build_tube, "Tube")
         elif (uid == CHAMFER_BOX and 'PRIMITIVE' in settings[1]):
             created = create_rebuilt_primitive(
-                context, settings, node, msh, mat, build_chamfer_box, "ChamferBox")
+                context, settings, node, msh, mat, build_chamfer_box, "ChamferBox", max_order=True)
         elif (uid == CHAMFER_CYL and 'PRIMITIVE' in settings[1]):
             created = create_rebuilt_primitive(
-                context, settings, node, msh, mat, build_chamfer_cylinder, "ChamferCyl")
+                context, settings, node, msh, mat, build_chamfer_cylinder, "ChamferCyl", max_order=True)
         elif (uid in {0x2032, 0x2033}):
             created = create_shell(context, settings, node, msh, mat, mtx)
         elif (uid in {DUMMY, MARKER, POINT_HELPER} and 'EMPTY' in settings[1]):
@@ -4771,9 +5211,12 @@ def create_mesh(context, settings, node, msh, mat, mtx):
             if not created and 'SHAPE' in settings[1]:
                 created = create_shape_object(context, node, msh, uid)
         elif (uid == BOOLEAN):
-            boolrefs = get_references(get_references(msh)[0])
-            for ref in boolrefs:
-                created, uid = create_mesh(context, settings, node, ref, mat, mtx)  
+            # Every operand is imported whole; the operation is not evaluated.
+            operands = []
+            for ref in get_references(get_references(msh)[0]):
+                parts, uid = create_mesh(context, settings, node, ref, mat, mtx)
+                operands.extend(parts)
+            created = operands
         else:
             created = create_stored_mesh(context, settings, node, msh, mat)
             skip = SKIPPABLE.get(uid)
@@ -4789,6 +5232,8 @@ def create_mesh(context, settings, node, msh, mat, mtx):
     return created, uid
 
 
+# These save data per triangle, so a Box below them keeps MAX's triangles.
+TRIANGLE_MODIFIERS = {EDIT_MESH_MODIFIER, *UNWRAP_MODIFIERS}
 TOPOLOGY_KEEPING_MODIFIERS = {
     UVW_MAP_MODIFIER, EDIT_NORMALS_MODIFIER, *UNWRAP_MODIFIERS,
 }
@@ -5150,7 +5595,7 @@ def link_shared_mesh(context, nodename, mesh):
 def build_object(context, settings, node, msh, mat, prs, p_mtx, name=None):
     """Blender objects for a node's object, with the object offset applied."""
     created, uid = create_mesh(context, settings, node, msh, mat, prs)
-    created = [idx for ob, idx in enumerate(created) if idx not in created[:ob]]
+    created = [obj for index, obj in enumerate(created) if obj not in created[:index]]
     for obj in created:
         if name is not None:
             obj.name = name
@@ -5159,6 +5604,9 @@ def build_object(context, settings, node, msh, mat, prs, p_mtx, name=None):
                 offset_dict[obj.name] = p_mtx
             else:
                 obj.data.transform(p_mtx)
+                for kind, live in live_modifiers.get(obj.data.as_pointer(), ()) if obj.type == 'MESH' else ():
+                    if kind == max_modifiers.SYMMETRY:
+                        live['plane'] = p_mtx @ live['plane']
         if obj.type == 'MESH' and msh is not None:
             apply_saved_normals(obj, msh, p_mtx)
     return created
@@ -5169,6 +5617,9 @@ def create_object(context, settings, node, transform):
     nodename = get_node_name(node)
     max_report.set_node(nodename)
     prs, msh, mat, lyr = get_matrix_mesh_material(node)
+    # Kept first, so children stay in place even if this object fails.
+    parent_dict[node] = parent
+    matrix_dict[node] = create_matrix(prs)
     p_mtx = object_offset(node) if transform else None
     # Instances reference the same object; with the same material and object
     # offset they share one Blender mesh.
@@ -5185,8 +5636,6 @@ def create_object(context, settings, node, transform):
         created = build_object(context, settings, node, msh, mat, prs, p_mtx)
         if instance_key is not None and len(created) == 1 and created[0].type == 'MESH':
             instance_meshes[instance_key] = created[0].data
-    matrix_dict[node] = create_matrix(prs)
-    parent_dict[node] = parent
     if get_guid(prs) == 0x2006:
         refs = get_references(prs)
         if refs and refs[0] is not None:
@@ -5271,6 +5720,25 @@ def import_animations(context, settings, imported_nodes, animation_options):
     return action
 
 
+def imported_ancestor(node, objects):
+    """(objects of the nearest ancestor that was imported, transform from the node's parent space to it).
+
+    Ancestors without a Blender object (skipped or filtered classes) still
+    place their descendants, so their matrices are accumulated.
+    """
+    matrix = mathutils.Matrix()
+    seen = set()
+    ancestor = parent_dict.get(node)
+    while ancestor is not None and id(ancestor) not in seen:
+        parents = objects.get(ancestor)
+        if parents:
+            return parents, matrix
+        seen.add(id(ancestor))
+        matrix = matrix_dict.get(ancestor, mathutils.Matrix()) @ matrix
+        ancestor = parent_dict.get(ancestor)
+    return None, matrix
+
+
 def make_scene(context, settings, mscale, transform, parent, animation_options):
     imported_nodes = []
     for chunk in parent.children:
@@ -5297,9 +5765,9 @@ def make_scene(context, settings, mscale, transform, parent, animation_options):
     objects = {node: objs for node, nodename, objs in imported_nodes}
     for node, nodename, objs in imported_nodes:
         parent_node = parent_dict.get(node)
-        parents = objects.get(parent_node)
-        obj_mtx = matrix_dict.get(node, mathutils.Matrix())
-        prt_mtx = matrix_dict.get(parent_node, mathutils.Matrix())
+        parents, skipped_mtx = imported_ancestor(node, objects)
+        obj_mtx = skipped_mtx @ matrix_dict.get(node, mathutils.Matrix())
+        prt_mtx = matrix_dict.get(parent_node, mathutils.Matrix()) if objects.get(parent_node) else mathutils.Matrix()
         for obj in objs:
             if parents:
                 try:
@@ -5336,6 +5804,7 @@ def make_scene(context, settings, mscale, transform, parent, animation_options):
             constraint.track_axis = 'TRACK_NEGATIVE_Z'
             constraint.up_axis = 'UP_Y'
     finalize_cameras(objects, mscale)
+    place_symmetry_planes(imported_nodes)
     import_deformers(context, settings, objects, transform, animation_options, mscale)
     import_animations(context, settings, imported_nodes, animation_options)
 
@@ -5442,26 +5911,26 @@ def read(context, filename, mscale, obtypes, search, transform, texture_director
         )
 
 
+def reset_file_state():
+    """Forget everything keyed by the chunks of one .max file.
+
+    Several of these tables use id() of a chunk, which Python reuses once the
+    file is released, so they must not outlive it.
+    """
+    for table in (parent_dict, matrix_dict, target_dict, face_sources, camera_sources, offset_dict,
+                  instance_meshes, edit_mesh_outputs, material_slot_maps, live_modifiers, hidden_edges, mesh_selections, unordered_meshes,
+                  decoded_materials, xref_scenes, xref_meshes, xref_stack):
+        table.clear()
+
+
 def load(operator, context, files=None, directory="", filepath="", scale_objects=1.0, use_collection=False,
          use_image_search=True, texture_directory="", object_filter=None, use_apply_matrix=True,
          use_animation=True, use_scene_fps=True, animation_fps=30.0,
          animation_sampling='BAKE', frame_offset=0.0, global_matrix=None,
          prefer_source_textures=False, use_layers=True):
 
-    parent_dict.clear()
-    matrix_dict.clear()
-    target_dict.clear()
-    face_sources.clear()
-    camera_sources.clear()
-    offset_dict.clear()
-    instance_meshes.clear()
-    edit_mesh_outputs.clear()
-    material_slot_maps.clear()
-    live_modifiers.clear()
-    hidden_edges.clear()
-    xref_scenes.clear()
-    xref_meshes.clear()
-    xref_stack.clear()
+    reset_file_state()
+    shared_materials.clear()
     max_report.clear()
     import_options["use_layers"] = use_layers
 
@@ -5495,6 +5964,7 @@ def load(operator, context, files=None, directory="", filepath="", scale_objects
     if not files:
         files = [Path(filepath)]
         directory = Path(filepath).parent
+    failures = []
 
     try:
         for fl in files:
@@ -5504,17 +5974,26 @@ def load(operator, context, files=None, directory="", filepath="", scale_objects
                 context.view_layer.active_layer_collection = (
                     context.view_layer.layer_collection.children[collection.name]
                 )
-            read(
-                context,
-                os.path.join(directory, fl.name),
-                mscale,
-                obtypes=object_filter,
-                search=use_image_search,
-                transform=use_apply_matrix,
-                texture_directory=texture_directory,
-                animation_options=animation_options,
-                prefer_source_textures=prefer_source_textures,
-            )
+            reset_file_state()
+            try:
+                read(
+                    context,
+                    os.path.join(directory, fl.name),
+                    mscale,
+                    obtypes=object_filter,
+                    search=use_image_search,
+                    transform=use_apply_matrix,
+                    texture_directory=texture_directory,
+                    animation_options=animation_options,
+                    prefer_source_textures=prefer_source_textures,
+                )
+            except Exception as exc:
+                # The other files are still imported.
+                failures.append(exc)
+                traceback.print_exc()
+                note("Error", "import failed: %s" % exc, node="")
+        if len(failures) == len(files):
+            raise failures[0]
         report = max_report.publish()
         if report is not None:
             operator.report(
@@ -5522,28 +6001,20 @@ def load(operator, context, files=None, directory="", filepath="", scale_objects
                 "MAX import finished with %d notes; see the '%s' text"
                 % (len(max_report.entries()), report.name),
             )
+        if failures:
+            # A warning: an error would make scripts treat the other files as failed too.
+            operator.report({'WARNING'}, "%d of %d MAX files failed: %s" % (len(failures), len(files), failures[0]))
         return {'FINISHED'}
     except Exception as exc:
-        traceback.print_exc()
-        note("Error", "import failed: %s" % exc, node="")
+        if exc not in failures:
+            traceback.print_exc()
+            note("Error", "import failed: %s" % exc, node="")
         max_report.publish()
         operator.report({'ERROR'}, "MAX import failed: %s" % exc)
         return {'CANCELLED'}
     finally:
-        parent_dict.clear()
-        matrix_dict.clear()
-        target_dict.clear()
-        face_sources.clear()
-        camera_sources.clear()
-        offset_dict.clear()
-        instance_meshes.clear()
-        edit_mesh_outputs.clear()
-        material_slot_maps.clear()
-        live_modifiers.clear()
-        hidden_edges.clear()
-        xref_scenes.clear()
-        xref_meshes.clear()
-        xref_stack.clear()
+        reset_file_state()
+        shared_materials.clear()
         clear_texture_cache()
         active = context.view_layer.layer_collection.children.get(default_layer.name)
         if active is not None:

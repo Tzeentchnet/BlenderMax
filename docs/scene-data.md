@@ -97,9 +97,9 @@ applied. Box, Cylinder, Cone, Tube and Capsule stand on the pivot: their base
 is at `z = 0` and they extend to `z = height`, below the pivot for a negative
 height. A Cone keeps radius 1 at the pivot either way. Sphere, Torus and Plane
 are centered on the pivot, and GeoSphere is unless its Base To Pivot flag is
-set. Blender's add operators center Box, Cylinder and Cone, so their mesh is
-moved up by half the signed height; the objects are also added at the world
-origin rather than the 3D cursor.
+set. Box is built in MAX's own order (see [Box](#box)). Blender's add operators
+center Cylinder and Cone, so their mesh is moved up by half the signed height;
+these objects are also added at the world origin rather than the 3D cursor.
 
 **Confirmed** on four models: a stand's pole runs from its foot to the head it
 carries, a chaise's crossbars span its legs, a wall lamp's back plate meets the
@@ -306,7 +306,7 @@ these additional records:
 | Format | Chunk | Layout |
 |---|---:|---|
 | Modern mesh delta | `0x0230` | Count followed by 12-byte `(face_index, mask, values)` records |
-| Legacy topology delta | `0x2840` | `uint32` smoothing masks, one per affected face |
+| Legacy topology delta | `0x2840` | `uint32` smoothing masks, one per output face |
 | Legacy compact form | `0x3040` | `int32 count`, `uint32 smoothing_mask` |
 
 The modern update is:
@@ -315,9 +315,11 @@ The modern update is:
 new_group = (old_group & ~mask) | (values & mask)
 ```
 
-In the legacy `0x2830` packed face-attribute stream, bit 28 means to apply
-the corresponding value from `0x2840`. BlenderMax does not yet evaluate Edit
-Mesh deltas, so these modifier-local changes are reported but not applied.
+In the legacy `0x2830` packed face-attribute stream, bit 28 marks a face whose
+value in `0x2840` was edited. Above boxes in 120 scenes, all 494 marked faces
+have other groups than the box gives them, and 7,983 of 8,055 unmarked ones
+have the same. BlenderMax applies `0x0230` and `0x2840` with the rest of the
+[Edit Mesh](#edit-mesh-modifier).
 
 ## Shapes
 
@@ -511,6 +513,9 @@ Relevant modifier class IDs are:
 | `0x00000000000F8613` | Smooth |
 | `0x00000000000F8614` | Normal |
 | `0x0BE41A6E2D7E702B` | Symmetry |
+| `0x511BBE75EF92AA7C` | Mirror |
+| `0x0000000073D8FF93` | Mesh Select |
+| `0x2FB417A142CF5F9D` | STL-Check |
 | `0x491D29A70D727B3E` | TurboSmooth |
 | `0x00007F9E00000032` | MeshSmooth |
 | `0x6D84E8D03B9B1A16` | Shell |
@@ -518,14 +523,51 @@ Relevant modifier class IDs are:
 BlenderMax imports the base object and then evaluates the stack from the
 bottom up. Edit Mesh, Edit Poly and UVW Map are applied while the mesh still equals the
 stack's state at that point, that is, while every modifier below them was
-evaluated. Unwrap UVW replaces the whole channel by face index, so it is
-applied whenever its face count matches the current mesh. Evaluation of
+evaluated. Unwrap UVW replaces the channel by face index, so it is
+applied whenever its face count matches the current mesh or the
+[face selection](#sub-object-selections) below it. Evaluation of
 geometry-dependent modifiers stops at the first modifier that cannot be
 reproduced; every modifier that was not applied is listed in the import
-report. Skin, Morpher, and Edit Normals are handled separately (see below)
+report. A modifier that raises an error ends the evaluation there: the object
+keeps the mesh the modifiers below it made. Skin, Morpher, and Edit Normals are handled separately (see below)
 and do not stop the evaluation. Native Skin and Character Studio Physique use
 different formats and must not share a decoder merely because both represent
 deformation weights.
+
+MAX saves `0x2511` as the bounds of the modifier's **input**, in the context
+space of `0x2510`. The box of the modifier above therefore shows what a modifier
+did, which is an independent check of an evaluated stack that needs no exported
+file. A modifier that was applied to several nodes at once has the bounds of all
+of them.
+
+### Sub-object selections
+
+A mesh hands its selection level and selection up the stack, and the modifiers
+above act on that part of the mesh only.
+
+| Where | Level | Face selection |
+|---|---|---|
+| Editable Mesh `0x08FE` | `0x092A` `uint32`, the SDK's flags: 1 object, 2 vertex, 4 face, 8 edge | `0x092D` -> `0x2700` |
+| Edit Mesh, 3ds Max 3 layout | `0x2800` `uint16` in the modifier itself: 0 object, 2 face | `0x2755` -> `0x2700` in its ModApp's `0x2512` |
+| Edit Mesh, MeshDelta layout | `0x2800` in the modifier: 0 object, 1 vertex, 2 edge, 3 and above face, polygon and element | `0x0420` -> `0x2700` in `0x4000` |
+
+Selection arrays are saved whatever the level is, so the level decides whether
+one applies. The ModApp's `0x2740` is not that level.
+
+**Corroborated** against meshes that MAX exported from the same scenes: five
+objects with a level-2 Edit Mesh match better once the UVW Map or Unwrap above
+is limited to the selected faces, and four with a level-0 one that also hold a
+partial `0x2755` array are right only without the limit. Over 1,571 compared
+objects, UVs improved on six and became worse on none. In 415 cases MAX also
+saved the bounds of a UVW Map or Unwrap directly above a partial face selection:
+every one equals the bounds of the selected faces of the evaluated mesh.
+
+What BlenderMax does with it: UVW Map, Unwrap UVW and Material change the
+selected faces only. Normal and Smooth are skipped above a face selection, and
+XForm and Mirror above any sub-object level. Mesh Select (`0x0100` in the
+modifier: 0 object, 1 vertex) and an STL-Check with parameters 3 and 4 off
+leave the mesh as it is. An Edit Poly's selection is not read, so Material,
+Normal and Smooth above one are not applied.
 
 ### Native Skin
 
@@ -664,9 +706,8 @@ error. Spherical, shrink-wrap, and face mapping, cylinder caps, and the
 16-parameter variant's extra fields are **Tentative** or **Unknown** and are
 not evaluated, except that cylinder caps are applied as planar projections.
 
-BlenderMax evaluates only the contiguous UVW Maps immediately above the base
-object. A UVW Map above an Edit Mesh or other modifier can depend on that
-modifier's sub-object selection, which is not decoded.
+A UVW Map above an Edit Mesh, or on an Editable Mesh saved in a face level,
+maps the [selected faces](#sub-object-selections) only.
 
 ### Edit Mesh modifier
 
@@ -677,8 +718,8 @@ but the result relative to the incoming mesh:
 
 | Chunk | Content |
 |---:|---|
-| `0x2740` | `uint32` sub-object level |
-| `0x2750` / `0x2755` / `0x2756` -> `0x2700` | Selection bit arrays (vertex / face / edge); **Tentative** |
+| `0x2740` | `uint32`; **Unknown** (not the level that limits the modifiers above, see [Sub-object selections](#sub-object-selections)) |
+| `0x2750` / `0x2755` / `0x2756` -> `0x2700` | Selection bit arrays (vertex / face / edge); the face array is **Corroborated**, the others **Tentative** |
 | `0x2760` | One object-space Point3 offset per incoming vertex |
 | `0x3000` | `uint32` output vertex count |
 | `0x2765` | Mesh-delta container (below) |
@@ -692,7 +733,7 @@ Inside `0x2765`:
 | `0x2800` | Face deletions |
 | `0x2780` | Output faces: three `uint32` output-vertex indices each |
 | `0x2840` | `uint32` smoothing groups per output face |
-| `0x2830` | `uint32` face flags; **Unknown** |
+| `0x2830` | `uint32` per output face: **Observed** to hold the 0-based material ID from bit 5 up; bit 28 marks faces whose smoothing was edited. Not read, because it can be stale |
 | `0x3010`-`0x3040` | Further counts; **Unknown** |
 | `0x2770`-`0x2776`, `0x2781` | Vertex/face creation and map edits; **Unknown** |
 
@@ -703,48 +744,52 @@ gives its corners in the renumbered vertex list. Output vertex `j` is the
 `j`-th surviving input vertex plus its `0x2760` offset.
 
 A later layout stores the edit as a MeshDelta: `0x2512` holds `0x2740` and a
-`0x4000` container instead of `0x2765`. It occurs in a small number of files.
-**Observed** in 9 of 10,962 scenes from a commercial model library:
+`0x4000` container instead of `0x2765`. The chunks match the tables of the
+SDK's `MeshDelta` and `MapDelta` classes (names in brackets), each a `uint32`
+count followed by its records:
 
 | Chunk | Content |
 |---:|---|
-| `0x0100` / `0x0110` | `uint32` incoming vertex / face count; above an Editable Poly the face count is its triangle count |
-| `0x0130` | Vertex creates: `uint32` count, then `(uint32 original, Point3)` per vertex; original `0xFFFFFFFF` for a new vertex |
-| `0x0140` | Vertex moves: `uint32` count, then `(uint32 vertex, Point3 offset)` |
-| `0x0208` | Face creates: `uint32` count, then `(uint32 original, uint32 v[3], uint32 smoothing, uint32 flags)` per face; flags hold edge visibility in the low bits and the 0-based material ID in the high 16 bits |
-| `0x0300` -> `0x0320` / `0x0324` / `0x0328` / `0x0340` | Map-channel counts and support bits |
-| `0x0400` / `0x0410` / `0x0420` -> `0x2700` | Vertex / edge / face selection bit arrays |
+| `0x0100` / `0x0110` | `uint32` incoming vertex / face count (`vnum`, `fnum`); above an Editable Poly the face count is its triangle count. Both are 0, with no operation, when MAX had not evaluated the modifier yet |
+| `0x0120` | Vertex creates of an older layout: Point3 |
+| `0x0130` | Created and cloned vertices (`vClone`): `(uint32 original, Point3)`; original `0xFFFFFFFF` for a new vertex. For a clone the Point3 is an offset from its original, before that one is moved |
+| `0x0140` | Vertex moves (`vMove`): `(uint32 vertex, Point3 offset)`. A vertex can occur more than once; the offsets add up |
+| `0x0170` -> `0x2700` | Vertex deletions (`vDelete`): bit array over the incoming vertices |
+| `0x0200` | Face creates of an older layout: `(uint32 v[3], uint32 smoothing, uint32 flags)` |
+| `0x0208` | Face creates (`fCreate`): `(uint32 original, uint32 v[3], uint32 smoothing, uint32 flags)`; flags hold edge visibility in the low bits and the 0-based material ID in the high 16 bits |
+| `0x0210` | Corner remaps (`fRemap`): `(uint32 face, uint32 flags, uint32 v[3])`; flag bits 0-2 say which corners move to another vertex |
+| `0x0220` | Face changes (`fChange`): `(uint32 face, uint32 flags, uint32 value)`; with flag `0x10`, value bits 5-20 hold the new 0-based material ID |
+| `0x0230` | Smoothing changes (`fSmooth`): `(uint32 face, uint32 mask, uint32 groups)`; only the bits in the mask change |
+| `0x0270` -> `0x2700` | Face deletions (`fDelete`): bit array over the incoming faces |
+| `0x0300` | Start of the map channels. They follow flat: every `0x0320` (channel) opens one with `0x0324` / `0x0328` (vertex / face count), `0x0334` (created map vertices, Point3) and `0x0338` (map face of each created face, `uint32[3]`) |
+| `0x0400` / `0x0410` / `0x0420` -> `0x2700` | Vertex / edge / face selection of the output |
 
-Created vertices follow the incoming ones and created faces follow the
-incoming faces; created faces index the output vertex list, and so do vertex
-moves. In the observed files no face creates referenced incoming vertices and
-no move targeted a created vertex, so the output order is inferred from the
-counts, not confirmed. Created faces store no map data. Other chunks (deletes,
-clones with an original index, remaps, map edits) are not decoded.
+The tables use the numbering of the incoming elements followed by the created
+ones; the marked elements are deleted last. A remapped corner keeps its map
+vertex. Created map faces index the incoming map vertices and then the created
+ones; the importer keeps no list of the incoming ones, so a created face that
+uses one gets zero UVs.
 
-Evidence: in the 6 scenes where it changed geometry, the result matched the
-reference renders or the evidently intended model: a window's right
-sash width, a chair frame's legs, an armchair's seat and arms (also in a scene
-that contains it), three stockings hung overlapping, and three tealights added
-to a candle holder (the only scene with creates). The other 3 scenes hold the
-layout under stacks that are not evaluated or with no moves.
+Evidence: the saved output selections have exactly the predicted number of
+vertices and faces in every sample; a part moved by several overlapping moves
+keeps its edge lengths only when the offsets add up. In a commercial model
+library the results matched the reference renders or the evidently intended
+model in the 6 scenes where the delta changed geometry.
 
 Evidence: across 338 scenes with matching exporter output, objects whose
 Edit Mesh was applied matched the exported geometry exactly for 99% of
-objects (2,232 of 2,265), and the UVs of 92.7% of textured ones. Remaining
-UV differences concentrate on UVW Maps above an Edit Mesh, which can be
-limited to the Edit Mesh's face selection; selections are not yet applied.
+objects (2,232 of 2,265), and the UVs of 92.7% of textured ones, measured
+before selections were decoded.
 
 BlenderMax applies an Edit Mesh only when the stored incoming counts equal
-the actual incoming mesh, the base is an Editable Mesh, and the delta uses no
-unknown operation chunk. A `0x2760` array shorter than the vertex count also
+the actual incoming mesh, the base is an Editable Mesh or a [Box](#box), and
+the delta uses no unknown operation chunk. A `0x2760` array shorter than the vertex count also
 occurs; padding it with zero offsets was wrong for most checked objects, so
 such data is rejected. The stored counts are compared before any array is
 sized from them, because corrupt counts occur. A MeshDelta is applied under
 the same rule, except that vertex moves alone also apply above an Editable
 Poly: its stored face count is the triangle count, and its vertex order
-survives the conversion. Created faces get zero texture coordinates and the
-material of their ID.
+survives the conversion.
 
 ### Edit Poly modifier
 
@@ -846,14 +891,30 @@ of map channel 1:
 UnwrapUVW+ also references one Point3 controller per texture vertex. In the
 observed files the controller values equal the `0x0110` vertices.
 
+Later releases replace `0x0110` and `0x0240` (an UnwrapUVW+ that still has them
+can hold a 4-byte `0x0270` with another, **Unknown** meaning):
+
+| Chunk | Content |
+|---:|---|
+| `0x0270` | `N` 20-byte texture vertices: Point3, `uint32` flags, 4 further bytes |
+| `0x0280` | `F` 76-byte faces: `uint32` texture vertices[4], `int32` face index, `int32` material ID, `uint32` flags, and four Point3 geometry points |
+| `0x0310` | Instead of `0x0280`: variable records of `uint32` corner count, texture vertices, face index, material ID, flags and geometry vertices; ten words for a triangle |
+
+**Observed**: the geometry points of `0x0280` coincide with the mesh corners in
+both distinct samples. Only triangles are read from either form. One widely
+copied character holds `NaN` coordinates in the file itself; such an Unwrap is
+left out and reported.
+
 Unwrap face `i` supplies the corners of incoming mesh face `i`, so the data
 only applies while the modifiers below it keep the face list. BlenderMax uses
-it when `F` equals the base mesh's face count and every face is a triangle,
+it when `F` equals the incoming mesh's face count and every face is a triangle,
 pairing faces by their original index even when degenerate faces were
 dropped on import. Across the ENV-paired scenes, every Unwrap-sourced object
 whose positions matched the export (84 objects, 3,051 corners) matched
-exactly. An Unwrap with fewer faces than the base mesh usually follows an
-Edit Mesh that deleted faces, and is skipped.
+exactly. An Unwrap with fewer faces than the mesh holds the faces of the
+[selection](#sub-object-selections) below it, in order: in all 37 such cases
+`F` equals the size of the nearest saved face selection. The other faces keep
+their coordinates.
 
 ### Object-space modifiers with parameter blocks
 
@@ -873,6 +934,8 @@ controllers act in the ModApp `0x2510` modifier-context space, so a point
 | Smooth | legacy or ParamBlock2 | 0: auto smooth, 1: threshold in radians, 2: smoothing-group bits, 3: prevent indirect smoothing | — |
 | XForm | — | — | 0: gizmo PRS controller, 1: center Position controller |
 | Symmetry | ParamBlock2 | 0: axis (X, Y, Z), 1: slice, 2: weld seam, 3: weld threshold, 4: flip | 1: mirror gizmo PRS controller |
+| Mirror | legacy | 0: axis (0 X, 1 Y, 2 Z, 3 XY, 4 YZ, 5 ZX), 1: copy, 2: offset | 0: gizmo PRS controller; the block is reference 1 |
+| STL-Check | legacy or ParamBlock2 | 3 and 4: Change Mat-ID and Check (order **Unknown**); others unmapped | — |
 | TurboSmooth | ParamBlock2 | 0: iterations, 1: use render iterations, 2: render iterations, 3: isoline display, 4: smooth result, 5: separate by materials, 6: separate by smoothing groups, 7: update mode | — |
 | MeshSmooth | ParamBlock2 | observed: 0: strength (0.5), 1: relax (0.0), 2: smoothness (1.0), 3: operate on (0 triangles, 1 polygons), 4: iterations, 9: subdivision method (2 on high-poly bake meshes, read as NURMS), 13: use render iterations, 14: render iterations, 22: soft-selection falloff (20.0), 31-32: cage colors; others unmapped | — |
 | Shell | ParamBlock2 | 0: inner amount, 1: outer amount, 3: segments; 2 and 4-20 are material, smoothing, and edge-mapping options | — |
@@ -901,9 +964,20 @@ but the order of slice points and which vertex of a welded seam pair
 survives are **Unknown**: in two scenes, three and four seam vertices of the
 kept half are dropped in favour of their mirrored copies. MAX also leaves
 some seams partly unwelded where every seam vertex lies on the plane (16
-vertices in one observed modifier); the cause is **Unknown**. In every observed XForm the center was zero; a moved
-center is not applied. Mirror (`0x511BBE75EF92AA7C`, PRS gizmo, parameters
-not inline) is not yet decoded.
+vertices in one observed modifier); the cause is **Unknown**. Above a
+TurboSmooth or MeshSmooth, a Symmetry becomes a Mirror modifier, because the
+mesh it cuts exists only once Blender has subdivided it.
+
+In every observed XForm the center was zero; a moved center is not applied.
+
+Mirror reflects the mesh across the gizmo plane of its axis and then shifts it
+by the offset along that axis. With copy on, the incoming vertices and faces
+come first and their copies follow in the same order (**Corroborated**: the
+bounds MAX saved for the modifier above fit the reflection and the offset, and
+an Edit Mesh above that moves the copied half places it exactly on a sibling
+part). Which corner a reflected face starts at is **Unknown**, so an Unwrap
+above a Mirror is not applied. Axes 3-5 reflect twice and were not seen; they
+are **Inferred** from the UI order and not applied.
 
 The MeshSmooth mapping is **observed** on 49 modifiers in 8 Halo scenes and 543
 in 510 Archmodels scenes, not confirmed with synthetic files. Parameter 4 is
@@ -1176,6 +1250,31 @@ modifiers, reference an `IParamBlock` (class `0x0008`). Its children are:
 ```
 
 **Confirmed** for float, int, and colour parameters.
+
+### Box
+
+A Box stores its settings only: 0 length (y), 1 width (x), 2 height, 3-5 width,
+length and height segments, 6 generate mapping coordinates. An Edit Mesh above
+it refers to the vertices and faces MAX generates, so the importer builds them
+in the same order:
+
+- Vertices: the grid at the pivot (rows from -y up, x ascending), the grid at
+  the height, then the rings between them from the bottom up. A ring starts at
+  the (-x, -y) corner and runs counter-clockwise.
+- Faces: bottom, top, front (-y), right (+x), back (+y), left (-x). Each quad
+  is split into corners 0, 1, 2 and 2, 3, 0.
+- Material IDs (0-based) in that face order: 1, 0, 4, 3, 5, 2. Smoothing masks:
+  2, 4, 32, 16, 32, 64.
+- A negative height puts the second grid below the pivot. The faces run the
+  other way round, and the grid at the pivot has ID 0, the other one 1.
+
+**Corroborated** by the counts, faces, smoothing masks and material IDs that
+Edit Mesh modifiers saved above boxes in 120 scenes, and by exported meshes:
+with this order, the UVs of 104 more objects match MAX's export and none match
+worse. Two Edit Poly modifiers whose vertex moves are replayed on a box shift
+whole sides and give a symmetric taper. The quads are kept unless an Edit Mesh or
+Unwrap UVW in the stack needs the triangles. Smoothing masks and IDs saved for a negative height come from two
+objects only.
 
 ### ChamferBox and ChamferCyl
 
@@ -1484,15 +1583,18 @@ the holes' to within 1%.
   Poly `0x011A` variants.
 - N-gon boundary and hidden-edge semantics in every Editable Poly version.
 - More than one unnumbered `0x2394` channel group in one Editable Mesh.
-- Edit Mesh vertex/face creation and map-channel edits in the 3ds Max 3
-  `0x2765` delta, MeshDelta deletes, clones and map edits, texture
-  coordinates of MeshDelta-created faces, and Edit Mesh on primitive bases
-  or (beyond MeshDelta vertex moves) Editable Poly bases.
-- Sub-object selections that limit a UVW Map, Material, Normal, or Smooth
-  modifier, and Unwrap UVW data on stacks whose face list changes below the
-  Unwrap without being evaluated.
-- Mirror; Edit Poly modeling operations other than vertex moves, deletions,
-  material IDs and smoothing groups; XForm with a moved center.
+- Edit Mesh vertex/face creation, map-channel edits and per-face material IDs
+  in the 3ds Max 3 `0x2765` delta; MeshDelta map edits of incoming faces, and
+  Edit Mesh on primitives other than Box or (beyond MeshDelta vertex moves) on
+  Editable Poly bases.
+- Normal and Smooth above a face selection, XForm and Mirror above any
+  sub-object selection, and the selections of Edit Poly and of Mesh Select's
+  edge and face levels.
+- Unwrap UVW faces with more than three corners, and Unwrap UVW data on stacks
+  whose face list changes below the Unwrap without being evaluated.
+- Mirror across two axes; Edit Poly modeling operations other than vertex
+  moves, deletions, flips, connects, material IDs and smoothing groups; XForm
+  with a moved center.
 - Lathe, Extrude and Bevel mapping coordinates, shape material IDs, Bevel's
   curved sides and keep-lines-from-crossing, and MAX's exact patch
   tessellation; Sweep sections other than an unrotated built-in Cylinder;
@@ -1502,4 +1604,5 @@ the holes' to within 1%.
 - Exact renderer-material parity.
 - Procedural textures other than Checker, Bitmap U/V angles and
   environment or planar Bitmap mapping, and renderer plug-in objects.
-- Robust Boolean operand/reference variants.
+- Boolean evaluation (every operand is imported whole) and robust Boolean
+  operand/reference variants.

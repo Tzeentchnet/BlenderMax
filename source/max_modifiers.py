@@ -15,6 +15,7 @@ import math
 import struct
 
 import bmesh
+import bpy
 import mathutils
 import numpy as np
 
@@ -26,8 +27,11 @@ SYMMETRY = 0x0BE41A6E2D7E702B
 TURBOSMOOTH = 0x491D29A70D727B3E
 SHELL = 0x6D84E8D03B9B1A16
 MESHSMOOTH = 0x00007F9E00000032
+MIRROR = 0x511BBE75EF92AA7C
+MESH_SELECT = 0x73D8FF93
+STL_CHECK = 0x2FB417A142CF5F9D
 
-BAKED = {MATERIAL, SMOOTH, NORMAL, XFORM, SYMMETRY}
+BAKED = {MATERIAL, SMOOTH, NORMAL, XFORM, SYMMETRY, MIRROR}
 LIVE = {TURBOSMOOTH, MESHSMOOTH, SHELL}
 NURMS = 'NURMS'  # an Editable Poly setting, not a modifier class
 
@@ -110,6 +114,31 @@ def symmetry_settings(params):
         'threshold': threshold,
         'flip': bool(_int(params.get(4, b'\0\0\0\0'))),
     }
+
+
+def mirror_settings(values):
+    """Decode Mirror's parameter block, or None. Axes 3-5 are plane pairs (XY, YZ, ZX)."""
+    axis, copy, offset = values.get(0), values.get(1), values.get(2)
+    if axis not in (0, 1, 2) or not isinstance(offset, (int, float)) or not np.isfinite(offset):
+        return None
+    return {'axis': axis, 'copy': bool(copy), 'offset': float(offset)}
+
+
+def mirror_matrix(frame, settings):
+    """Object-space matrix of a Mirror: a reflection, then a shift along its axis."""
+    reflect = np.eye(4)
+    reflect[settings['axis'], settings['axis']] = -1.0
+    reflect[settings['axis'], 3] = settings['offset']
+    return np.linalg.inv(frame) @ reflect @ frame
+
+
+def stl_check_is_off(values):
+    """Whether STL-Check leaves the mesh and its selection alone.
+
+    Values 3 and 4 are its check boxes (Change Mat-ID and Check, order
+    unknown); only with one of them on can it select or mark faces.
+    """
+    return values is not None and not values.get(3) and not values.get(4)
 
 
 def turbosmooth_settings(params):
@@ -207,6 +236,26 @@ def symmetry_frame(gizmo, context):
     if not np.isfinite(frame).all() or abs(np.linalg.det(frame[:3, :3])) < 1e-12:
         return None
     return frame
+
+
+def symmetry_plane(frame, settings):
+    """Object-space matrix of a mirror plane: X axis its normal, on the kept side.
+
+    ``frame`` maps object space to mirror-gizmo space (see symmetry_frame).
+    The origin is the point of the plane nearest the object's, and the other
+    axes are arbitrary. Returns None for a degenerate gizmo.
+    """
+    row = np.asarray(frame, dtype=np.float64)[settings['axis']]
+    length = float(np.linalg.norm(row[:3]))
+    if length < 1e-12:
+        return None
+    normal = mathutils.Vector((row[:3] / length).tolist())
+    point = normal * (-float(row[3]) / length)
+    if settings['flip']:
+        normal.negate()
+    matrix = normal.to_track_quat('X', 'Z').to_matrix().to_4x4()
+    matrix.translation = point
+    return matrix
 
 
 # Baked modifiers ----------------------------------------------------------
@@ -440,9 +489,14 @@ def copy_creases(mesh, new, corner_loops):
         return
     old = np.empty(len(mesh.edges), dtype=np.float32)
     attribute.data.foreach_get("value", old)
-    # A side of a new face is an old side when both its corners were neighbours there.
-    kept = _next_loops(mesh)[corner_loops] == corner_loops[_next_loops(new)]
-    sources, targets = _loop_edges(mesh)[corner_loops[kept]], _loop_edges(new)[kept]
+    # A side of a new face is an old side when both its corners were neighbours
+    # there, in either direction (a mirrored face runs the other way).
+    old_next, following = _next_loops(mesh), corner_loops[_next_loops(new)]
+    kept = old_next[corner_loops] == following
+    flipped = (old_next[following] == corner_loops) & ~kept
+    sides = np.where(flipped, following, corner_loops)
+    kept = (kept | flipped) & (corner_loops >= 0) & (following >= 0)
+    sources, targets = _loop_edges(mesh)[sides[kept]], _loop_edges(new)[kept]
     creases = np.zeros(len(new.edges), dtype=np.float32)
     np.maximum.at(creases, targets, old[sources])
     _set_creases(new, creases)
@@ -562,6 +616,44 @@ def smooth_result(mesh, apply_smoothing_groups, separated=()):
     mesh.update()
 
 
+def add_symmetry(obj, settings):
+    """A Mirror modifier that cuts, mirrors and welds like a Symmetry."""
+    modifier = obj.modifiers.new(name="MAX Symmetry", type='MIRROR')
+    modifier.use_axis = (True, False, False)
+    modifier.use_bisect_axis = (settings['slice'], False, False)
+    modifier.use_mirror_merge = settings['weld']
+    modifier.merge_threshold = settings['threshold']
+    modifier.use_mirror_vertex_groups = False
+    return []
+
+
+def place_symmetry(obj, modifier, plane):
+    """Move a Mirror modifier from the object's YZ plane to ``plane``.
+
+    ``plane`` is an object-space matrix as symmetry_plane returns it. The
+    object's own planes need nothing more; any other is carried by an empty
+    parented to the object, which Blender mirrors about instead.
+    """
+    normal = plane.col[0].xyz.normalized()
+    axis = max(range(3), key=lambda index: abs(normal[index]))
+    size = max((max(abs(value) for value in corner) for corner in obj.bound_box), default=1.0)
+    if abs(normal[axis]) > 1.0 - 1e-9 and abs(plane.translation[axis]) <= 1e-6 * max(size, 1.0):
+        flags = [index == axis for index in range(3)]
+        modifier.use_bisect_axis = [flag and modifier.use_bisect_axis[0] for flag in flags]
+        modifier.use_bisect_flip_axis = [flag and normal[axis] < 0.0 for flag in flags]
+        modifier.use_axis = flags
+        return
+    empty = bpy.data.objects.new("%s Symmetry" % obj.name, None)
+    empty.empty_display_type = 'PLAIN_AXES'
+    empty.empty_display_size = 0.1 * size
+    empty.hide_render = True
+    for collection in obj.users_collection:
+        collection.objects.link(empty)
+    empty.parent = obj
+    empty.matrix_local = plane
+    modifier.mirror_object = empty
+
+
 def add_shell(obj, settings):
     modifier = obj.modifiers.new(name="MAX Shell", type='SOLIDIFY')
     thickness = settings['inner'] + settings['outer']
@@ -581,4 +673,6 @@ def add_live(obj, spec):
         return add_nurms(obj, settings)
     if kind == SHELL:
         return add_shell(obj, settings)
+    if kind == SYMMETRY:
+        return add_symmetry(obj, settings)
     return []

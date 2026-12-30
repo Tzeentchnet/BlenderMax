@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
 import json
 import subprocess
 import sys
@@ -14,6 +15,29 @@ from pathlib import Path
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_BLENDER = Path(r"D:\Blender Foundation\Blender 5.2\blender.exe")
+
+
+class ProcessMemoryCounters(ctypes.Structure):
+    """PROCESS_MEMORY_COUNTERS of the Windows API."""
+
+    _fields_ = [("cb", ctypes.c_uint32), ("PageFaultCount", ctypes.c_uint32)] + [
+        (name, ctypes.c_size_t) for name in (
+            "PeakWorkingSetSize", "WorkingSetSize", "QuotaPeakPagedPoolUsage", "QuotaPagedPoolUsage",
+            "QuotaPeakNonPagedPoolUsage", "QuotaNonPagedPoolUsage", "PagefileUsage", "PeakPagefileUsage")
+    ]
+
+
+def memory_bytes(process: subprocess.Popen) -> int:
+    """Memory a running child uses, or 0 when it cannot be read."""
+    if sys.platform == "win32":
+        counters = ProcessMemoryCounters(cb=ctypes.sizeof(ProcessMemoryCounters))
+        read = ctypes.windll.psapi.GetProcessMemoryInfo
+        read.argtypes = (ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32)
+        if not read(int(process._handle), ctypes.byref(counters), counters.cb):
+            return 0
+        return max(counters.WorkingSetSize, counters.PagefileUsage)
+    result = subprocess.run(("ps", "-o", "rss=", "-p", str(process.pid)), capture_output=True, text=True, check=False)
+    return int(result.stdout.strip() or 0) * 1024
 
 
 def parse_args() -> argparse.Namespace:
@@ -30,6 +54,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--all", action="store_true")
     parser.add_argument("--skip-existing", action="store_true")
     parser.add_argument("--timeout", type=int, default=300)
+    parser.add_argument(
+        "--memory-limit",
+        type=float,
+        default=4.0,
+        metavar="GB",
+        help="Stop an import that uses more memory than this (0: no limit)",
+    )
     parser.add_argument("--animation-fps", type=float, default=30.0)
     parser.add_argument("--no-scene-fps", action="store_true")
     parser.add_argument(
@@ -112,30 +143,25 @@ def run_import(args: argparse.Namespace, source: Path) -> dict:
         command.append("--no-scene-fps")
 
     started = time.perf_counter()
-    try:
-        process = subprocess.run(
-            command,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=args.timeout,
-            check=False,
-        )
-        output = process.stdout + process.stderr
-        status = "pending"
-        error = (
-            None
-            if process.returncode == 0
-            else "Blender exited with code %d" % process.returncode
-        )
-    except subprocess.TimeoutExpired as exc:
-        output = (exc.stdout or "") + (exc.stderr or "")
-        status = "timeout"
-        error = "Import exceeded %d seconds" % args.timeout
-
+    status, error = "pending", None
     log.parent.mkdir(parents=True, exist_ok=True)
-    log.write_text(output, encoding="utf-8")
+    with log.open("wb") as stream:
+        process = subprocess.Popen(command, stdout=stream, stderr=subprocess.STDOUT)
+        try:
+            while process.poll() is None:
+                if time.perf_counter() - started > args.timeout:
+                    status, error = "timeout", "Import exceeded %d seconds" % args.timeout
+                    break
+                if args.memory_limit and memory_bytes(process) > args.memory_limit * 1e9:
+                    status, error = "memory", "Import exceeded %g GB of memory" % args.memory_limit
+                    break
+                time.sleep(0.2)
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+    if status == "pending" and process.returncode != 0:
+        error = "Blender exited with code %d" % process.returncode
 
     if report.is_file():
         result = json.loads(report.read_text(encoding="utf-8"))
@@ -146,7 +172,7 @@ def run_import(args: argparse.Namespace, source: Path) -> dict:
         }
         error = error or "Blender did not write an import report"
 
-    if status != "timeout":
+    if status == "pending":
         status = (
             "passed"
             if process.returncode == 0 and result.get("status") == "passed"
@@ -191,6 +217,7 @@ def main() -> int:
         "passed": sum(result["status"] == "passed" for result in results),
         "failed": sum(result["status"] == "failed" for result in results),
         "timeouts": sum(result["status"] == "timeout" for result in results),
+        "out_of_memory": sum(result["status"] == "memory" for result in results),
         "results": results,
     }
     summary_path = args.output / "summary.json"
@@ -199,7 +226,7 @@ def main() -> int:
         encoding="utf-8",
     )
     print("Summary: %s" % summary_path)
-    return 0 if summary["failed"] == 0 and summary["timeouts"] == 0 else 1
+    return 0 if summary["passed"] == len(results) else 1
 
 
 if __name__ == "__main__":

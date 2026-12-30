@@ -387,4 +387,4 @@ class StackTests(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main(argv=[sys.argv[0]], exit=False)
+    unittest.main(argv=[sys.argv[0]])
