@@ -182,7 +182,7 @@ class ResolveTests(unittest.TestCase):
             self.assertEqual(resolve(bitmap).mono, expected)
             # A tint gives the brightness of its color.
             self.assertEqual(resolve(self.tint(((1.0, 0.0, 0.0),), inner=bitmap)).mono, max_texmaps.BRIGHTNESS)
-        self.assertEqual(resolve(self.bitmap).mono, max_texmaps.BRIGHTNESS)
+        self.assertIsNone(resolve(self.bitmap).mono)
 
     def test_bitmap_placement_survives_a_tint(self):
         bitmap = chunk(BITMAP, [uvgen({**DEFAULT_UVGEN, 2: 10.0, 3: 10.0})])

@@ -1745,24 +1745,19 @@ def get_standard_material(refs):
             slots = SHADER_SLOTS.get(get_guid(colors), MapSlots())
             diffuse = set_texmap_extras(material, texmap_info(get_texmap_slot(texmaps, slots.diffuse)))
             bitmap = texmap_path(diffuse)
-            trans = texmap_info(get_texmap_slot(texmaps, slots.opacity))
-            transmap = texmap_path(trans)
-            for key, info in (('bitmap', diffuse), ('transmap', trans)):
-                set_placement(material, key, info)
+            set_placement(material, 'bitmap', diffuse)
             set_bump(material, texmaps, slots.bump)
             material.set('ambient', get_color(parameter, 0x00))
             material.set('diffuse', get_color(parameter, 0x01))
             material.set('specular', get_color(parameter, 0x02))
             set_standard_gloss(material, colors, parameter)
-            set_highlight_maps(material, texmaps, slots)
             set_standard_self_illumination(material, texmaps, slots, colors, parameter)
             parablock = refs[4]  # ParameterBlock2
             material.set('refraction', get_value(parablock, 0x06))
             material.set('opacity', get_value(parablock, 0x01))
+            set_number_maps(material, texmaps, slots)
             if (bitmap is not None):
                 material.set('bitmap', bitmap)
-            if (transmap is not None):
-                material.set('transmap', transmap)
     except Exception as exc:
         note("Material", "StandardMtl could not be read: %s" % exc)
     return material
@@ -1932,7 +1927,8 @@ def get_physical_material(phys):
         if (shinmap is not None):
             material.set('shinmap', shinmap)
         if (transmap is not None):
-            material.set('transmap', transmap)
+            cutout = texmap_info(textures.get(24))
+            set_number_map(material, 'transmap', transmap, cutout and cutout.mono)
         if (normalmap is not None):
             material.set('normalmap', normalmap)
     except Exception as exc:
@@ -2293,13 +2289,33 @@ def get_texmap_amount(texmaps, slot):
     return 1.0
 
 
-def set_highlight_maps(material, texmaps, slots):
-    """Keep the maps of the specular level and the glossiness.
+# Maps that replace a number: the MapSlots field, the Material keys of the map and
+# of the number, the number's default, and its name in notes.
+NUMBER_MAPS = (
+    ('level', 'levelmap', 'glossines', 0.0, "specular level"),
+    ('gloss', 'shinmap', 'shinines', DEFAULT_GLOSSINESS, "glossiness"),
+    ('opacity', 'transmap', 'opacity', 1.0, "opacity"),
+)
 
-    A map replaces the value by the amount of its slot, all of it at 100%.
+
+def set_number_map(material, key, path, mono):
+    """Keep map ``key`` and the channel its Bitmap gives; False when that is always 1."""
+    if mono == max_texmaps.OPAQUE:
+        return False
+    material.set(key, path)
+    if mono is not None:
+        material.set(key + '_alpha', mono == max_texmaps.ALPHA)
+    return True
+
+
+def set_number_maps(material, texmaps, slots):
+    """Keep the maps of the specular level, the glossiness and the opacity.
+
+    A map replaces the value by the amount of its slot, all of it at 100%. Call
+    it when the values are set.
     """
-    for slot, key, value_key, label in ((slots.level, 'levelmap', 'glossines', "specular level"),
-                                        (slots.gloss, 'shinmap', 'shinines', "glossiness")):
+    for field, key, value_key, default, label in NUMBER_MAPS:
+        slot = getattr(slots, field)
         texmap = get_texmap_slot(texmaps, slot)
         if texmap is None:
             continue
@@ -2308,18 +2324,19 @@ def set_highlight_maps(material, texmaps, slots):
             continue
         info = texmap_info(texmap)
         path = texmap_path(info)
-        if path is None:
+        if path is None and key == 'transmap' and material.get(value_key) == 0.0:
+            # The map replaces this 0, which would hide the object without it.
+            material.set(value_key, 1.0)
+            note("Material", "opacity map is not imported; the material is opaque")
+        elif path is None:
             note("Material", "%s map is not imported; the value is used" % label)
-            continue
-        if info.mono == max_texmaps.OPAQUE:
-            value = material.get(value_key, 0.0)
+        elif set_number_map(material, key, path, info.mono):
+            material.set(key + '_amount', amount)
+            material.set(key + '_inverted', key == 'shinmap')
+            set_placement(material, key, info)
+        else:
+            value = material.get(value_key, default)
             material.set(value_key, value + (1.0 - value) * amount)
-            continue
-        material.set(key, path)
-        material.set(key + '_alpha', info.mono == max_texmaps.ALPHA)
-        material.set(key + '_amount', amount)
-        material.set(key + '_inverted', key == 'shinmap')
-        set_placement(material, key, info)
 
 
 def set_bump(material, texmaps, slot):
@@ -2374,12 +2391,7 @@ def get_legacy_standard_material(refs):
     if bitmap:
         material.set('bitmap', bitmap)
         set_placement(material, 'bitmap', diffuse)
-    trans = texmap_info(get_texmap_slot(texmaps, LEGACY_SLOTS.opacity))
-    transmap = texmap_path(trans)
-    if transmap:
-        material.set('transmap', transmap)
-        set_placement(material, 'transmap', trans)
-    set_highlight_maps(material, texmaps, LEGACY_SLOTS)
+    set_number_maps(material, texmaps, LEGACY_SLOTS)
     set_bump(material, texmaps, LEGACY_SLOTS.bump)
     return material
 
@@ -2666,14 +2678,20 @@ def link_number_map(resolver, shader, material, key, name, value, placed):
     path = material.get(key)
     if path is None:
         return
-    alpha = material.get(key + '_alpha', False)
-    same_file = path == material.get('bitmap') and material.get(key + '_placement') == material.get('bitmap_placement')
-    if alpha and same_file and any(kept == 'bitmap' for kept, _ in placed):
+    same_file = path == material.get('bitmap')
+    alpha = material.get(key + '_alpha')
+    if alpha is None and key == 'transmap' and same_file:
+        alpha = True  # the colors of the base color image are hardly its opacity
+    same_place = material.get(key + '_placement') == material.get('bitmap_placement')
+    if alpha and same_file and same_place and any(kept == 'bitmap' for kept, _ in placed):
         image_node = shader.base_color_texture.node_image
     else:
         image = resolver.load(str(path), data=not alpha)
         if image is None:
             return
+        if alpha is None:
+            # The channel is not known: an opacity image with an alpha most likely means that.
+            alpha = key == 'transmap' and image.channels == 4 and image.depth not in {8, 24}
         image_node = max_texmaps.add_number_image(shader, name, image)
         placed.append((key, image_node))
     factor = material.get(key + '_amount', 1.0)
@@ -2690,7 +2708,12 @@ def build_material(resolver, obj, objMaterial, material):
     shader.specular_tint = objMaterial.specular_color[:3] = material.get('specular', (1, 1, 1))
     shader.specular = objMaterial.specular_intensity = material.get('glossines', 0.5)
     shader.roughness = objMaterial.roughness = 1.0 - material.get('shinines', 0.6)
-    shader.alpha = objMaterial.diffuse_color[3] = material.get('opacity', 1.0)
+    opacity = material.get('opacity', 1.0)
+    if opacity <= 0.0 and material.get('transmap') is not None:
+        # The map replaces the value; with its image missing, or in Solid view,
+        # a leftover 0 would only hide the object.
+        opacity = 1.0
+    shader.alpha = objMaterial.diffuse_color[3] = opacity
     shader.metallic = objMaterial.metallic = material.get('metallic', 0.0)
     shader.transmission = material.get('transmission', 0.0)
     shader.emission_color = material.get('emissive', (0.0, 0.0, 0.0))
@@ -2731,18 +2754,7 @@ def build_material(resolver, obj, objMaterial, material):
         if (image is not None):
             image_node = max_texmaps.add_bump(shader, image, material.get('bump_amount', 1.0))
             placed.append(('bumpmap', image_node))
-    if (transmap is not None):
-        if (transmap == texname and shader.node_principled_bsdf.inputs[0].is_linked):
-            imgwrap = shader.base_color_texture.node_image
-            shader.material.node_tree.links.new(
-                imgwrap.outputs["Alpha"],
-                shader.node_principled_bsdf.inputs["Alpha"],
-            )
-        else:
-            image = resolver.load(str(transmap), data=True)
-            if (image is not None):
-                shader.alpha_texture.image = image
-                placed.append(('transmap', shader.alpha_texture.node_image))
+    link_number_map(resolver, shader, material, 'transmap', "Alpha", material.get('opacity', 1.0), placed)
     if (transmap or shader.node_principled_bsdf.inputs["Alpha"].default_value < 1.0):
         shader.material.surface_render_method = 'DITHERED'
     tint = material.get('tint', None)

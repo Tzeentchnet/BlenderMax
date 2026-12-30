@@ -146,9 +146,9 @@ Highlights, roughness and metalness have these limits:
 - An animated specular level or glossiness of a Standard material is not
   imported. The material gets the default, a level of 0 or a glossiness of 0.1,
   and the report says so.
-- A map of the specular level or the glossiness replaces the value by its amount.
-  The alpha of the image is used where the Bitmap is set to it. A map other than
-  a Bitmap is left out, and the report says so.
+- A map of the specular level, the glossiness or the opacity replaces the value by
+  its amount. The alpha of the image is used where the Bitmap is set to it. A map
+  other than a Bitmap is left out, and the report says so.
 - A metalness map of a Physical material is not imported, which the report also
   says. The metalness value is used.
 - When a Physical material has its roughness switched to glossiness, the value and
@@ -160,6 +160,11 @@ Highlights, roughness and metalness have these limits:
   refracts and keeps its reflections. Only the cutout map makes a surface vanish.
 - Glossiness is taken as one minus roughness. The look of a highlight has not
   been compared with a 3ds Max render.
+- The channel of an opacity map is not known for 3ds Max 3 Bitmaps and Phoenix
+  materials, and not read for V-Ray, Corona and Arnold. The alpha is used there if
+  the image is also the base color or has an alpha, and otherwise the brightness.
+- An opacity of 0 does not count where a map replaces it. If the map is not read or
+  its image is missing, the material is opaque and not invisible.
 - The Multi-Layer shader gets the default glossiness and Blender's default
   Specular of 0.5, without a note, and its maps are read in Blinn's order, which
   is not its own. Strauss has no specular level and gets 0.5 too. The map of its
@@ -184,7 +189,7 @@ scene can look brighter than in 3ds Max.
 
 | Texture | Status | Details |
 |---|---|---|
-| Bitmap | Yes | Including UDIM sets and paths from the asset table. Cropping and output settings are ignored. The mono channel and alpha source count for the specular level and glossiness of Standard materials only |
+| Bitmap | Yes | Including UDIM sets and paths from the asset table. Cropping and output settings are ignored. The mono channel and alpha source count for the specular level, glossiness and opacity of Standard materials and the cutout of Physical ones only |
 | Slots of a Standard material | Partly | Diffuse, specular level, glossiness, opacity and bump, in the order of each shader. Not ambient, specular color, self-illumination, filter, reflection, refraction and displacement |
 | Tiling, offset, W angle, mirror, mapping channel | Partly | Standard materials only. Not U and V angles, environment or planar mapping. Tiling or mirroring on one axis is applied to both |
 | RGB Tint, Normal Bump | Partly | Standard materials only. No channel mixing, flips or second bump map |

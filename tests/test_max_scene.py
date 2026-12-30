@@ -1982,11 +1982,11 @@ class SurfaceTests(unittest.TestCase):
     def notes(self):
         return [entry[3] for entry in max_report.entries()]
 
-    def standard(self, shader, *parameters, texmaps=None):
+    def standard(self, shader, *parameters, texmaps=None, opacity=0.75):
         level = import_max.SPECULAR_LEVEL_IDS.get(shader)
         if level is not None and level not in {parameter[0] for parameter in parameters}:
             parameters = (*parameters, (level, 6, 0.0))
-        extended = pblock2((1, 6, 0.75), (2, 2, self.GRAY), (5, 6, 1.0), (6, 0, 1.5))
+        extended = pblock2((1, 6, opacity), (2, 2, self.GRAY), (5, 6, 1.0), (6, 0, 1.5))
         refs = [None, texmaps or Node(0x0005, guid=import_max.LEGACY_TEXMAPS),
                 Node(0x0006, guid=shader, refs=[pblock2(*parameters)]), None, extended]
         with ExitStack() as stack:
@@ -2024,7 +2024,7 @@ class SurfaceTests(unittest.TestCase):
         self.assertEqual(animated.get('glossines'), import_max.DEFAULT_SPECULAR_LEVEL)
         self.assertEqual(self.notes(), ["animated specular level is not imported; the default is used"])
 
-    def with_maps(self, shader, maps, *parameters, enabled=~0, amounts=None, mono="BRIGHTNESS"):
+    def with_maps(self, shader, maps, *parameters, enabled=~0, amounts=None, mono="BRIGHTNESS", opacity=0.75):
         """A material whose Texmaps slots hold ``maps``: {slot: file, or None for an unread map}."""
         info = import_max.max_texmaps.TexmapInfo
         texmaps = Node(0x0005, [Node(import_max.TEXMAP_ENABLED, data=u32(enabled & 0xFFFFFFFF))] + [
@@ -2038,7 +2038,7 @@ class SurfaceTests(unittest.TestCase):
                 with ExitStack() as stack:
                     stub_chunk_access(stack)
                     return import_max.get_legacy_standard_material([values, texmaps])
-            return self.standard(shader, (1, 2, self.GRAY), *parameters, texmaps=texmaps)
+            return self.standard(shader, (1, 2, self.GRAY), *parameters, texmaps=texmaps, opacity=opacity)
 
     def test_every_shader_orders_its_maps(self):
         blinn = dict(bitmap=1, levelmap=3, shinmap=4, transmap=6, bumpmap=8)
@@ -2078,10 +2078,47 @@ class SurfaceTests(unittest.TestCase):
         opaque = self.with_maps(blinn, both, *values, amounts={4: 0.5}, mono="OPAQUE")
         self.assertEqual([opaque.get(key) for key in ('levelmap', 'shinmap', 'glossines', 'shinines')], [None, None, 1.0, 0.75])
         self.assertEqual(self.notes(), [])
-        other = self.with_maps(blinn, {3: None, 4: None}, *values)
+        other = self.with_maps(blinn, {3: None, 4: None, 6: None}, *values)
         self.assertEqual((other.get('levelmap'), other.get('glossines'), other.get('shinines')), (None, 0.25, 0.5))
+        self.assertEqual((other.get('transmap'), other.get('opacity')), (None, 0.75))
         self.assertEqual(self.notes(), ["specular level map is not imported; the value is used",
-                                        "glossiness map is not imported; the value is used"])
+                                        "glossiness map is not imported; the value is used",
+                                        "opacity map is not imported; the value is used"])
+
+    def test_opacity_map(self):
+        def opacity(shader=import_max.SHADER_BLINN, **settings):
+            material = self.with_maps(shader, {6: "leaf.tga"}, (9, 6, 0.0), (10, 6, 0.1), **settings)
+            return [material.get(key) for key in ('transmap', 'transmap_alpha', 'transmap_amount', 'opacity')]
+
+        # The value of the material is 0.75.
+        self.assertEqual(opacity(mono="ALPHA"), ["leaf.tga", True, 1.0, 0.75])
+        self.assertEqual(opacity(mono="BRIGHTNESS", amounts={6: 0.5}), ["leaf.tga", False, 0.5, 0.75])
+        self.assertEqual(opacity(mono="OPAQUE"), [None, None, None, 1.0])
+        self.assertEqual(opacity(amounts={6: 0.0}), [None, None, None, 0.75])
+        # An older Bitmap does not tell its channel.
+        self.assertEqual(opacity(mono=None), ["leaf.tga", None, 1.0, 0.75])
+        self.assertEqual(opacity(shader=None, mono=None), ["leaf.tga", None, 1.0, None])
+        self.assertEqual(self.notes(), [])
+        # A map that is not read leaves no invisible material behind.
+        hidden = self.with_maps(import_max.SHADER_BLINN, {6: None}, (9, 6, 0.0), (10, 6, 0.1), opacity=0.0)
+        self.assertEqual((hidden.get('transmap'), hidden.get('opacity')), (None, 1.0))
+        self.assertEqual(self.notes(), ["opacity map is not imported; the material is opaque"])
+        self.assertEqual(self.standard(import_max.SHADER_BLINN, (10, 6, 0.1), opacity=0.0).get('opacity'), 0.0)
+
+    def test_physical_cutout_map(self):
+        info = import_max.max_texmaps.TexmapInfo
+        for found, expected in ((info(mono="ALPHA"), ["leaf.tga", True]), (info(mono="BRIGHTNESS"), ["leaf.tga", False]),
+                                (info(mono="OPAQUE"), [None, None]), (None, ["leaf.tga", None])):
+            block = pblock2((2, 23, (0.25, 0.5, 0.75, 1.0)), (10, 23, (1.0, 1.0, 1.0, 1.0)))
+            block.keyed = {24: Node(0x0007)}
+            with ExitStack() as stack:
+                stub_chunk_access(stack)
+                stack.enter_context(patch.object(import_max, "get_bitmap",
+                                                 side_effect=lambda chunk: None if chunk is None else "leaf.tga"))
+                stack.enter_context(patch.object(import_max, "texmap_info", return_value=found))
+                material = import_max.get_physical_material([block])
+            self.assertEqual([material.get('transmap'), material.get('transmap_alpha')], expected)
+            self.assertEqual(material.get('opacity', 1.0), 1.0)
 
     def test_only_strauss_is_metallic(self):
         # Parameter 5 of the extended block is the opacity falloff.
@@ -2197,6 +2234,8 @@ class SurfaceTests(unittest.TestCase):
             loads.append((texture, data))
             return images.get(texture)
 
+        built = []
+
         def build(**values):
             loads.clear()
             material = import_max.Material()
@@ -2205,6 +2244,7 @@ class SurfaceTests(unittest.TestCase):
             target = bpy.data.materials.new("ball")
             self.addCleanup(bpy.data.materials.remove, target)
             import_max.build_material(SimpleNamespace(load=load), obj, target, material)
+            built.append(target)
             nodes = target.node_tree.nodes
             return next(node for node in nodes if node.type == 'BSDF_PRINCIPLED').inputs, nodes
 
@@ -2221,6 +2261,33 @@ class SurfaceTests(unittest.TestCase):
         self.assertEqual((scale.inputs[0].links[0].from_node.image, scale.inputs[0].links[0].from_socket.name),
                          (images["gloss.tga"], "Color"))
         self.assertEqual(loads, [("wall.tga", False), ("gloss.tga", True)])
+        # The opacity takes the channel its Bitmap is set to.
+        for channel, socket in ((True, "Alpha"), (False, "Color")):
+            for name in ("wall.tga", "gloss.tga"):
+                inputs, nodes = build(transmap=name, transmap_alpha=channel)
+                link = inputs['Alpha'].links[0]
+                self.assertEqual((link.from_socket.name, link.from_node.image), (socket, images[name]))
+                self.assertEqual(link.from_node == inputs['Base Color'].links[0].from_node, channel and name == "wall.tga")
+                self.assertEqual(loads[1:], [] if channel and name == "wall.tga" else [(name, not channel)])
+        # An unused value of 0 does not hide the object when the image is missing, or in Solid view.
+        for name, value, expected in (("missing.tga", 0.0, 1.0), ("gloss.tga", 0.0, 1.0), ("missing.tga", 0.5, 0.5),
+                                      (None, 0.0, 0.0)):
+            inputs, nodes = build(transmap=name, opacity=value)
+            self.assertEqual((inputs['Alpha'].is_linked, inputs['Alpha'].default_value), (name == "gloss.tga", expected))
+            self.assertEqual(built[-1].diffuse_color[3], expected)
+        inputs, nodes = build(transmap="gloss.tga", transmap_alpha=False, transmap_amount=0.25, opacity=0.0)
+        self.assertEqual([number.default_value for number in inputs['Alpha'].links[0].from_node.inputs][1:], [0.25, 0.0])
+        # Where that is not known, it is the alpha of the base color image, or of an image that has one.
+        inputs, nodes = build(transmap="wall.tga")
+        self.assertEqual(inputs['Alpha'].links[0].from_socket.name, "Alpha")
+        for depth, socket in ((32, "Alpha"), (24, "Color")):
+            stand_in = SimpleNamespace(channels=4, depth=depth)
+            with patch.object(import_max.max_texmaps, "add_number_image") as add, \
+                    patch.object(import_max.max_texmaps, "link_number") as link_number:
+                import_max.link_number_map(SimpleNamespace(load=lambda path, data: stand_in), None,
+                                           SimpleNamespace(get={'transmap': "leaf.tga"}.get), 'transmap', "Alpha", 1.0, [])
+            self.assertIs(add.call_args[0][2], stand_in)
+            self.assertEqual(link_number.call_args[0][3], socket == "Alpha")
         # A roughness map drives the input as it is, and a missing one leaves the value.
         inputs, nodes = build(shinmap="gloss.tga")
         self.assertEqual(inputs['Roughness'].links[0].from_node.type, 'TEX_IMAGE')

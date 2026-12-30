@@ -52,8 +52,9 @@ class TexmapInfo:
     checker: tuple = None
     # The Bitmap's placement (StdUVGen), or None.
     placement: object = None
-    # Its value in a number slot: BRIGHTNESS, ALPHA, or OPAQUE (always 1).
-    mono: str = BRIGHTNESS
+    # Its value in a number slot: BRIGHTNESS, ALPHA or OPAQUE (always 1), or None
+    # for a Bitmap without a ParamBlock2, whose setting is not known.
+    mono: str = None
 
 
 def paramblock2_params(block):
@@ -226,8 +227,9 @@ def resolve(texmap, get_guid, get_super_id, get_references, legacy_values, depth
         placement = read_placement(refs[0] if refs else None, get_guid, get_super_id, get_references,
                                    legacy_values)
         block = refs[1] if len(refs) > 1 else None
-        values = paramblock2_params(block) if block is not None and get_guid(block) == PARAMBLOCK2 else {}
-        return TexmapInfo(bitmap=texmap, placement=placement, mono=mono_output(values))
+        known = block is not None and get_guid(block) == PARAMBLOCK2
+        return TexmapInfo(bitmap=texmap, placement=placement,
+                          mono=mono_output(paramblock2_params(block)) if known else None)
 
     def inner(chunk):
         return resolve(chunk, get_guid, get_super_id, get_references, legacy_values, depth + 1)
@@ -429,12 +431,15 @@ def add_bump(shader, image, amount):
     return texture
 
 
+# Height of the nodes of a number input, relative to the Principled BSDF.
+NUMBER_ROWS = {"Alpha": 250, "Roughness": -250, "Specular IOR Level": -500}
+
+
 def add_number_image(shader, name, image):
     """An image node for the number input ``name``, to link with ``link_number``."""
     bsdf = shader.node_principled_bsdf
-    row = {"Roughness": -250, "Specular IOR Level": -500}.get(name, 0)
     node = _node(shader.material.node_tree.nodes, "MAX %s Map" % name, 'ShaderNodeTexImage',
-                 (bsdf.location.x - 600, bsdf.location.y + row))
+                 (bsdf.location.x - 600, bsdf.location.y + NUMBER_ROWS[name]))
     node.image = image
     return node
 
@@ -448,8 +453,8 @@ def link_number(shader, name, image_node, alpha=False, factor=1.0, offset=0.0):
     bsdf = shader.node_principled_bsdf
     socket = image_node.outputs['Alpha' if alpha else 'Color']
     if (factor, offset) != (1.0, 0.0):
-        row = {"Roughness": -250, "Specular IOR Level": -500}.get(name, 0)
-        scale = _node(tree.nodes, "MAX " + name, 'ShaderNodeMath', (bsdf.location.x - 250, bsdf.location.y + row))
+        scale = _node(tree.nodes, "MAX " + name, 'ShaderNodeMath',
+                      (bsdf.location.x - 250, bsdf.location.y + NUMBER_ROWS[name]))
         scale.operation = 'MULTIPLY_ADD'
         scale.use_clamp = True
         scale.inputs[1].default_value = factor

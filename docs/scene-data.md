@@ -1479,7 +1479,12 @@ Bitmap. The ParamBlock2 of the Bitmap tells which one:
 
 The values are those of the documented properties. The parameter IDs are
 **observed**: 792 of 1,058 specular level Bitmaps output their alpha, mostly that
-of the diffuse image. With an alpha source of none the alpha is 1 everywhere.
+of the diffuse image. Of 471 opacity maps in use, at least 182 are the diffuse image
+again: 133 of them output the alpha and 49 the brightness. With an alpha source
+of none the alpha is 1 everywhere.
+
+A Bitmap of the 3ds Max 3 layout has no ParamBlock2, and where it keeps this
+setting is **unknown**.
 
 ### Self-illumination
 
