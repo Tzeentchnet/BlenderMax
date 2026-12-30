@@ -100,6 +100,7 @@ double as executable layout examples:
 | [`test_max_scene.py`](../tests/test_max_scene.py) | Report, primitives, shapes, cameras, lights, saved normals, Skin, Physique, Morpher, asset paths, XRefs, scripted materials, emission, hierarchy, missing streams |
 | [`test_max_sweep.py`](../tests/test_max_sweep.py) | Sweep |
 | [`test_max_texmaps.py`](../tests/test_max_texmaps.py) | RGB Tint, Normal Bump, Checker, bitmap placement, bump |
+| [`test_registration.py`](../tests/test_registration.py) | File handler, reloading, version number |
 
 ### Scope and responsible use
 

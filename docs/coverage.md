@@ -1,7 +1,7 @@
 # What is and is not imported
 
 This page lists what BlenderMax reads from a `.max` file, what it reads only in
-part, and what it does not cover yet. It describes version 2.3.0. How the import
+part, and what it does not cover yet. It describes version 2.4.0. How the import
 works is explained in [how BlenderMax imports a `.max` file](how-import-works.md).
 
 **Yes** means the feature is imported as 3ds Max has it, apart from anything the

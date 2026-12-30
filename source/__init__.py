@@ -4,8 +4,8 @@
 
 
 __author__ = "BlenderMax contributors; Sebastian Sille; Jens M. Plonka; Philippe Lagadec"
-__version__ = "2.3.0"
-__date__ = "3 Dec 2026"
+__version__ = "2.4.0"
+__date__ = "29 Dec 2026"
 
 
 _needs_reload = "bpy" in locals()
@@ -32,22 +32,36 @@ from . import (
     max_normals,
     max_rig,
     max_uvwmap,
+    max_texmaps,
     max_materials,
     max_animation,
+    max_splines,
+    max_spline_render,
+    max_sweep,
+    max_editpoly,
+    max_modifiers,
+    max_xref,
     import_max,
 )
 
 if _needs_reload:
     import importlib
-    # Reload dependencies before import_max, which imports from them.
+    # Reload every module, and each one after those it imports from.
     max_report = importlib.reload(max_report)
     max_primitives = importlib.reload(max_primitives)
     max_scene_objects = importlib.reload(max_scene_objects)
     max_normals = importlib.reload(max_normals)
     max_rig = importlib.reload(max_rig)
     max_uvwmap = importlib.reload(max_uvwmap)
+    max_texmaps = importlib.reload(max_texmaps)
     max_materials = importlib.reload(max_materials)
     max_animation = importlib.reload(max_animation)
+    max_splines = importlib.reload(max_splines)
+    max_spline_render = importlib.reload(max_spline_render)
+    max_sweep = importlib.reload(max_sweep)
+    max_editpoly = importlib.reload(max_editpoly)
+    max_modifiers = importlib.reload(max_modifiers)
+    max_xref = importlib.reload(max_xref)
     import_max = importlib.reload(import_max)
     print("Add-on Reloaded")
 
@@ -235,7 +249,6 @@ class IO_FH_max(bpy.types.FileHandler):
     bl_idname = "IO_FH_blender_max"
     bl_label = "BlenderMax"
     bl_import_operator = "import_scene.blender_max"
-    bl_export_operator = "export_scene.max"
     bl_file_extensions = ".max"
 
     @classmethod

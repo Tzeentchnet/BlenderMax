@@ -201,7 +201,7 @@ import is in [docs/how-import-works.md](docs/how-import-works.md).
    ```
 
 2. In Blender 5.2, open **Edit > Preferences > Get Extensions**, use
-   **Install from Disk**, and select `dist\blender_3dsmax-2.3.0.zip`.
+   **Install from Disk**, and select `dist\blender_3dsmax-2.4.0.zip`.
    Up to version 2.0.4 the extension ID was `blender_max`. Blender keeps such a
    copy beside the new one, and both register the same operator, so remove it.
 3. Import a file with **File > Import > BlenderMax / Autodesk MAX (.max)**.
@@ -252,7 +252,7 @@ Get-ChildItem tests\test_*.py | ForEach-Object {
 & "D:\Blender Foundation\Blender 5.2\blender.exe" -c extension build `
   --source-dir=source --output-dir=dist
 & "D:\Blender Foundation\Blender 5.2\blender.exe" -c extension validate `
-  dist\blender_3dsmax-2.3.0.zip
+  dist\blender_3dsmax-2.4.0.zip
 ```
 
 `tools\inspect_max.py` can dump bounded scene-node, geometry, modifier, and
