@@ -3466,7 +3466,8 @@ def subdivide_editable_poly(created, source):
         return
     spec = (max_modifiers.NURMS, settings)
     for obj in dict.fromkeys(created):
-        max_modifiers.smooth_result(obj.data, apply_smoothing_groups)
+        separated = max_modifiers.separate_faces(obj.data, settings)
+        max_modifiers.smooth_result(obj.data, apply_smoothing_groups, separated)
         edit_mesh_outputs.add(obj.data.as_pointer())
         for message in max_modifiers.add_live(obj, spec):
             note("Object", message)
@@ -3976,6 +3977,7 @@ def apply_edit_mesh(obj, edit):
         new.polygons.foreach_set("material_index", np.asarray(face_materials, dtype=np.int32))
     apply_smoothing_groups(new, np.asarray(smoothing, dtype=np.uint32))
     new.update()
+    max_modifiers.copy_creases(mesh, new, corner_loops)
     face_sources[new.as_pointer()] = (
         len(edit["alive_faces"]) + len(new_faces), np.asarray(kept, dtype=np.int64)
     )
@@ -4130,6 +4132,7 @@ def rebuild_edit_poly_mesh(obj, state):
     if state.has_smoothing:
         apply_smoothing_groups(new, state.smoothing)
     new.update()
+    max_modifiers.copy_creases(mesh, new, corner_loops)
     face_sources[new.as_pointer()] = (state.face_count, np.arange(state.face_count))
     edit_mesh_outputs.add(new.as_pointer())
     replace_mesh(obj, new)
@@ -4242,17 +4245,17 @@ def merge_hidden_edges(mesh):
 def get_live_modifier(obj, modifier, uid):
     """(class ID, settings) of a TurboSmooth, MeshSmooth or Shell, or None."""
     params = get_primitive_parameters(modifier, get_references, get_reference)
-    if uid == max_modifiers.TURBOSMOOTH:
-        settings = max_modifiers.turbosmooth_settings(params)
+    if uid in (max_modifiers.TURBOSMOOTH, max_modifiers.MESHSMOOTH):
+        decode = (max_modifiers.turbosmooth_settings if uid == max_modifiers.TURBOSMOOTH
+                  else max_modifiers.meshsmooth_settings)
+        settings = decode(params)
         if settings is None:
             return None
-        if settings['smooth_result']:
-            max_modifiers.smooth_result(obj.data, apply_smoothing_groups)
+        separated = max_modifiers.separate_faces(obj.data, settings)
+        # Without iterations there is no result to smooth.
+        if settings['smooth_result'] and (settings['iterations'] or settings['render_iterations']):
+            max_modifiers.smooth_result(obj.data, apply_smoothing_groups, separated)
             edit_mesh_outputs.add(obj.data.as_pointer())
-    elif uid == max_modifiers.MESHSMOOTH:
-        settings = max_modifiers.meshsmooth_settings(params)
-        if settings is None:
-            return None
     else:
         settings = max_modifiers.shell_settings(params)
         if settings is None or face_sources.get(obj.data.as_pointer()) is None:

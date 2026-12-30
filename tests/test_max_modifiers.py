@@ -165,6 +165,13 @@ class DecoderTests(unittest.TestCase):
         self.assertEqual(max_modifiers.meshsmooth_settings(raw_params({}))['iterations'], 1)
         self.assertIsNone(max_modifiers.meshsmooth_settings(raw_params({4: -1})))
 
+    def test_meshsmooth_render_iterations_need_their_switch(self):
+        settings = max_modifiers.meshsmooth_settings(raw_params({4: 0, 13: 1, 14: 2}))
+        self.assertEqual((settings['iterations'], settings['render_iterations']), (0, 2))
+        settings = max_modifiers.meshsmooth_settings(raw_params({4: 2, 13: 0, 14: 1}))
+        self.assertEqual(settings['render_iterations'], 2)
+        self.assertIsNone(max_modifiers.meshsmooth_settings(raw_params({4: 1, 13: 1, 14: 99})))
+
     def test_nurms_needs_the_switch_and_an_iteration(self):
         self.assertIsNone(max_modifiers.nurms_settings({23: 0, 25: 2}))
         self.assertIsNone(max_modifiers.nurms_settings({25: 2}))
@@ -834,7 +841,7 @@ def poly_record(corners, group):
 class CubeImportCase(unittest.TestCase):
     """Imports a cube, optionally below a modifier stack."""
 
-    CUBE = [(0, 2, 3, 1), (4, 5, 7, 6), (0, 1, 5, 4), (2, 6, 7, 3), (0, 4, 6, 2), (1, 3, 7, 5)]
+    CUBE = ((0, 2, 3, 1), (4, 5, 7, 6), (0, 1, 5, 4), (2, 6, 7, 3), (0, 4, 6, 2), (1, 3, 7, 5))
 
     def setUp(self):
         import_max.face_sources.clear()
@@ -974,6 +981,145 @@ class HiddenEdgeTests(CubeImportCase):
         spokes = np.asarray([(0, 1), (1, 0), (0, 2), (2, 0), (0, 3), (3, 0)])
         self.assertEqual(max_modifiers.merge_hidden_edges(mesh, spokes), 0)
         self.assertEqual(len(mesh.polygons), 3)
+
+
+class SeparationTests(CubeImportCase):
+    """Separate by Smoothing Groups / Materials keeps the border edges sharp."""
+
+    def _poly_cube(self, params, groups=(1, 2, 4, 8, 16, 32), materials=(0,) * 6):
+        points = [(x, y, z) for x in (0.0, 1.0) for y in (0.0, 1.0) for z in (0.0, 1.0)]
+        vertices = struct.pack("<I", 8) + b"".join(struct.pack("<I3f", 0, *point) for point in points)
+        faces = struct.pack("<I", 6) + b"".join(
+            struct.pack("<I4I2HI", 4, *corners, 0x18, material, group)
+            for corners, group, material in zip(self.CUBE, groups, materials))
+        geometry = Node(0x08FE, [Node(0x0100, data=vertices), Node(0x011A, data=faces)])
+        return Node(0x30, [geometry], guid=import_max.EDIT_POLY, refs=[pb2_block(params), None])
+
+    def _turbo(self, **extra):
+        values = {0: 1, 4: 1, **{int(key[1:]): value for key, value in extra.items()}}
+        return Node(0x23, guid=max_modifiers.TURBOSMOOTH, refs=[pb2_block(values)])
+
+    def _creased(self, mesh):
+        attribute = mesh.attributes.get("crease_edge")
+        if attribute is None:
+            return 0
+        return sum(item.value == 1.0 for item in attribute.data)
+
+    def _smallest_corner(self, obj):
+        evaluated = obj.evaluated_get(bpy.context.evaluated_depsgraph_get()).to_mesh()
+        return min(vertex.co.length for vertex in evaluated.vertices)
+
+    def test_edges_between_groups_that_share_nothing_stay_sharp(self):
+        obj = self._import(self._poly_cube({23: 1, 25: 2, 31: 1}))
+        self.assertEqual(self._creased(obj.data), 12)
+        self.assertTrue(obj.modifiers[0].use_creases)
+        self.assertAlmostEqual(self._smallest_corner(obj), 0.0, places=5)
+
+    def test_a_shared_group_is_smoothed(self):
+        # CUBE's first two faces are opposite sides; the others share group 1.
+        obj = self._import(self._poly_cube({23: 1, 25: 2, 31: 1}, groups=(2, 4, 1, 1, 9, 17)))
+        self.assertEqual(self._creased(obj.data), 8)
+
+    def test_faces_without_a_group_share_nothing(self):
+        obj = self._import(self._poly_cube({23: 1, 25: 2, 31: 1}, groups=(0,) * 6))
+        self.assertEqual(self._creased(obj.data), 12)
+
+    def test_without_the_switch_everything_is_smoothed(self):
+        obj = self._import(self._poly_cube({23: 1, 25: 1}))
+        self.assertEqual(self._creased(obj.data), 0)
+        self.assertGreater(self._smallest_corner(obj), 0.3)
+
+    def test_turbosmooth_reads_the_groups_before_smooth_result(self):
+        obj = self._import(self._poly_cube({}), [self._turbo(_6=1)])
+        self.assertEqual(self._creased(obj.data), 12)
+        self.assertEqual({item.value for item in obj.data.attributes["max_smoothing_group"].data}, {1})
+
+    def _sharp(self, mesh):
+        return sum(edge.use_edge_sharp for edge in mesh.edges)
+
+    def test_separated_faces_are_shaded_apart(self):
+        # Flat panes would otherwise shade like lenses.
+        nurms = self._import(self._poly_cube({23: 1, 25: 1, 31: 1}))
+        turbo = self._import(self._poly_cube({}), [self._turbo(_6=1)])
+        for obj in (nurms, turbo):
+            self.assertEqual(self._sharp(obj.data), 12)
+            evaluated = obj.evaluated_get(bpy.context.evaluated_depsgraph_get()).to_mesh()
+            for polygon in evaluated.polygons:
+                for loop in polygon.loop_indices:
+                    self.assertGreater(evaluated.corner_normals[loop].vector.dot(polygon.normal), 0.999)
+
+    def test_smooth_result_still_shades_everything_else_as_one(self):
+        obj = self._import(self._poly_cube({23: 1, 25: 1, 31: 1}, groups=(2, 4, 1, 1, 9, 17)))
+        self.assertEqual(self._sharp(obj.data), 8)
+        self.assertEqual(self._sharp(self._import(self._poly_cube({23: 1, 25: 1})).data), 0)
+
+    def test_turbosmooth_without_iterations_keeps_the_groups(self):
+        obj = self._import(self._poly_cube({}), [self._turbo(_0=0)])
+        self.assertEqual(self._sharp(obj.data), 12)
+        # Render iterations of their own still smooth the result.
+        obj = self._import(self._poly_cube({}), [self._turbo(_0=0, _1=1, _2=2)])
+        self.assertEqual(self._sharp(obj.data), 0)
+
+    def _mesh_smooth(self, **values):
+        params = {4: 1, 9: 2, **{int(key[1:]): value for key, value in values.items()}}
+        return Node(0x24, guid=max_modifiers.MESHSMOOTH, refs=[pb2_block(params)])
+
+    def test_meshsmooth_smooths_its_result(self):
+        # Without it the faces outside every smoothing group keep their facets.
+        obj = self._import(self._poly_cube({}, groups=(0,) * 6), [self._mesh_smooth()])
+        self.assertEqual(self._sharp(obj.data), 0)
+        self.assertTrue(all(polygon.use_smooth for polygon in obj.data.polygons))
+        self.assertEqual({item.value for item in obj.data.attributes["max_smoothing_group"].data}, {1})
+
+    def test_meshsmooth_without_iterations_keeps_the_groups(self):
+        obj = self._import(self._poly_cube({}), [self._mesh_smooth(_4=0)])
+        self.assertEqual(self._sharp(obj.data), 12)
+        obj = self._import(self._poly_cube({}), [self._mesh_smooth(_4=0, _13=1, _14=2)])
+        self.assertEqual(self._sharp(obj.data), 0)
+        self.assertEqual([(m.levels, m.render_levels) for m in obj.modifiers], [(0, 2)])
+
+    def test_only_the_modifier_that_separates_uses_the_creases(self):
+        obj = self._import(self._poly_cube({23: 1, 25: 1, 31: 1}), [self._turbo()])
+        self.assertEqual([(m.name, m.use_creases) for m in obj.modifiers],
+                         [("MAX NURMS", True), ("MAX TurboSmooth", False)])
+
+    def test_separation_by_material(self):
+        mesh = bpy.data.meshes.new("Cube")
+        points = [(x, y, z) for x in (0.0, 1.0) for y in (0.0, 1.0) for z in (0.0, 1.0)]
+        mesh.from_pydata(points, [], self.CUBE)
+        mesh.polygons[0].material_index = 1
+        settings = {'separate_smoothing': False, 'separate_materials': True}
+        self.assertEqual(len(max_modifiers.separate_faces(mesh, settings)), 4)
+        self.assertEqual(self._creased(mesh), 4)
+
+    def test_instances_keep_the_separation(self):
+        obj = self._import(self._poly_cube({23: 1, 25: 2, 31: 1}))
+        twin = import_max.link_shared_mesh(bpy.context, "Twin", obj.data)
+        self.assertEqual(self._creased(twin.data), 12)
+        self.assertTrue(twin.modifiers[0].use_creases)
+
+    def test_a_rebuilt_mesh_keeps_the_separation(self):
+        delete = local_data([operation(ep.OP_DELETE_FACE, [True] + [False] * 5,
+                                       {ep.PARAM_DELETE_ISOLATED: 1})], (8, 12, 5))
+        obj = self._import(self._poly_cube({23: 1, 25: 2, 31: 1}, groups=(1, 1, 1, 1, 2, 1)),
+                           [Node(0x31, guid=ep.EDIT_POLY)], delete)
+        self.assertEqual(len(obj.data.polygons), 5)
+        # Three of the four edges around the face in group 2 still have two faces;
+        # the fourth lost its neighbour but keeps its place.
+        self.assertEqual(self._creased(obj.data), 4)
+        self.assertEqual(self._sharp(obj.data), 4)
+
+    def test_joined_triangles_keep_the_separation(self):
+        points = [(x, y, z) for x in (0.0, 1.0) for y in (0.0, 1.0) for z in (0.0, 1.0)]
+        vertices = struct.pack("<I", 8) + b"".join(struct.pack("<3f", *point) for point in points)
+        records = b"".join(struct.pack("<4I2H", *corners, 1 << index, 3, 0)
+                           for index, (a, b, c, d) in enumerate(self.CUBE) for corners in ((a, b, c), (c, d, a)))
+        geometry = Node(0x08FE, [Node(0x0914, data=vertices), Node(0x0912, data=struct.pack("<I", 12) + records)])
+        source = Node(0x30, [geometry], guid=import_max.EDIT_MESH, refs=[None])
+        obj = self._import(source, [self._turbo(_6=1)])
+        self.assertEqual(len(obj.data.polygons), 6)
+        self.assertEqual(self._creased(obj.data), 12)
+        self.assertEqual(self._sharp(obj.data), 12)
 
 
 if __name__ == "__main__":
