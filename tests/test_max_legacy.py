@@ -168,7 +168,7 @@ class LegacyMaterialTests(unittest.TestCase):
             patch.object(import_max, "get_color", return_value=(1.0, 1.0, 1.0)),
             patch.object(import_max, "get_value", return_value=0.5),
         ):
-            return import_max.get_standard_material([None, texmaps, "colors", None, "pblock"])
+            return import_max.get_standard_material([None, texmaps, Node(0, guid=0x38), None, "pblock"])
 
     def test_standard_material_keeps_stored_texture_paths(self):
         # The directories let the resolver re-root textures whose tree moved.

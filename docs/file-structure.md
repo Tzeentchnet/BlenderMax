@@ -47,9 +47,7 @@ The following streams have been observed and are read by the importer:
 | `ClassDirectory2` | The same table in older files | Confirmed | One of the three |
 | `ClassDirectory` | The same table in the oldest files | Confirmed | One of the three |
 | `Scene` | Serialized object graph | Confirmed in part | Yes |
-| `Config` | Scene timing and other global configuration; see [scene timing](animation.md#scene-timing) | Confirmed in part | Yes |
-| `ClassData` | Additional serialized class data | Tentative | Yes, but its content is not used |
-| `VideoPostQueue` | Video-post configuration | Parsed, semantics mostly unknown | Yes, but its content is not used |
+| `Config` | Scene timing and other global configuration; see [scene timing](animation.md#scene-timing) | Confirmed in part | No |
 | `DllDirectory` | Plug-in/DLL names referenced by class entries | Confirmed in part | No |
 | `FileAssetMetaData2`, `FileAssetMetaData3` | Asset GUID to path table (3ds Max 2010 and later); see [texture paths](scene-data.md#texture-paths) | Confirmed | No |
 
@@ -57,6 +55,8 @@ These streams have been seen too, but are not read:
 
 | Stream | Content |
 |---|---|
+| `ClassData` | Additional serialized class data (**tentative**) |
+| `VideoPostQueue` | Video-post configuration; its meaning is mostly unknown |
 | `\x05SummaryInformation`, `\x05DocumentSummaryInformation` | Standard OLE document properties; the second one names the [release that saved the file](#which-release-saved-a-file) |
 | `ScriptedCustAttribDefs` | Custom attribute definitions, going by its name; **unverified** |
 | `SaveConfigData` | **Unknown** |

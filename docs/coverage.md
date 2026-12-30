@@ -34,7 +34,7 @@ last column says. **Partly** means you get something usable that differs from
 | Scenes from before 3ds Max 3 up to 2019 | Yes | Most test scenes come from 3ds Max 3 to 2011 |
 | Scenes from releases after 2019 | Untested | Nothing blocks them, but no such scene was available |
 | Scenes saved with compression | Yes | Recognized by the gzip header 3ds Max writes. Another header would not be recognized |
-| Damaged scenes | Partly | Damaged Editable Poly faces, a cut-off directory and zero-filled parts are survived: the rest of the damaged chunk or stream is skipped, and the report names the loss. A file without a readable header or `Scene` stream is refused |
+| Damaged scenes | Partly | Damaged Editable Poly faces, a cut-off directory and zero-filled parts are survived: the rest of the damaged chunk or stream is skipped, and the report names the loss. A file without a readable header, class directory or `Scene` stream is refused |
 | `.3ds`, `.fbx`, `.chr`, `.mat` | No | |
 | Writing `.max` files | No | BlenderMax only imports |
 
@@ -137,8 +137,22 @@ vertices, edges or faces.
 | Scripted materials (such as Halo's `BM!` and `!Phoenix Material`) | Partly | The standard material inside them |
 | Shell Material, Blend, Composite, Advanced Lighting Override, mental ray, DirectX Shader and others | No | The object gets no material. Inside a Multi/Sub-Object the slot holds a `BlenderMax Missing Material` |
 
-Self-illumination sets the Emission Color, but the Emission Strength stays 0.
-Raise it in the material to make it glow.
+Self-illumination becomes emission:
+
+| Material | Status | Details |
+|---|---|---|
+| Standard | Yes | A self-illumination color, or an amount of the diffuse color and its map. Not for the Multi-Layer shader. Strauss has none |
+| Raytrace | Partly | Luminosity color or amount, without a note for a map. Every local sample has it off, so this is not checked against a glowing material |
+| Physical | Partly | Weight, color and luminance, where 1500 cd/m² is a strength of 1. The color temperature is reported, but not applied |
+| V-Ray | Partly | Color and multiplier. Every local sample has it off, so this is not checked against a glowing material |
+| Arnold Standard Surface | Partly | Weight and color. Not checked against a scene |
+| Corona | No | The color is set, but the strength stays 0: where Corona saves the level is not known |
+
+A self-illumination map is not imported. Such a material does not glow, and the
+report says so for Standard, Physical, V-Ray and Arnold materials. Animated
+self-illumination is left out and reported too. Blender adds the emission to the
+light the surface reflects, while 3ds Max replaces shading with it, so a lit
+scene can look brighter than in 3ds Max.
 
 | Texture | Status | Details |
 |---|---|---|

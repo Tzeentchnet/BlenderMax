@@ -37,8 +37,7 @@ also use. It holds named streams, much like files in a folder:
 |---|---|---|
 | `ClassDirectory3`, `ClassDirectory2` or `ClassDirectory` | Which 3ds Max class each object in the scene belongs to | The import fails |
 | `Scene` | Every node, mesh, modifier, material and controller | The import fails: "MAX file has no Scene stream" |
-| `Config` | Frame rate, active frame range, current time | The import fails |
-| `ClassData`, `VideoPostQueue` | Read, but not used | The import fails |
+| `Config` | Frame rate, active frame range, current time | The import continues with the chosen frame rate, with a note. Animated nodes can be slightly off, because the time their pose was saved at is unknown |
 | `DllDirectory` | Names of the plug-ins that own the classes | The import continues, with a note |
 | `FileAssetMetaData2` or `FileAssetMetaData3` | Texture and XRef paths (3ds Max 2010 and later) | Paths come from the objects themselves |
 
@@ -197,7 +196,7 @@ of values, and `build_material()` sets up a Principled BSDF from them:
 | Opacity, and its map | Alpha |
 | Metalness | Metallic |
 | Index of refraction | IOR |
-| Self-illumination color | Emission Color (strength stays 0) |
+| Self-illumination color, or amount of the diffuse color and its map | Emission Color and Emission Strength |
 | Normal map, or bump map | Normal, through a Normal Map or Bump node |
 
 A Multi/Sub-Object material becomes one slot per sub-material. Material names get

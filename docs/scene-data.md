@@ -1438,6 +1438,41 @@ Normal Bump strength x amount; Bump strength = min(amount, 1) and distance =
 max(amount, 1), inverted for a negative amount. How the amount compares with
 Blender's Bump distance is unverified (no render ground truth).
 
+### Self-illumination
+
+A **Standard** material keeps a switch, an amount and a color. With the switch on,
+3ds Max uses the color and ignores the amount. With it off, the material shines
+in its diffuse color, map included, by the amount, and a leftover color is
+ignored: 521 of 51,714 materials have one. The parameter IDs depend on the shader:
+
+| Shader | Class ID | Use color | Amount | Color | Status |
+|---|---|---:|---:|---:|---|
+| Phong, Blinn, Metal | `0x37`, `0x38`, `0x39` | 6 | 7 | 8 | **Confirmed** on 51,636 materials: types, defaults and the documented properties agree |
+| Oren-Nayar-Blinn | `0x2857F421` | 13 | 4 | 3 | **Confirmed** by the parameter enum in the SDK's `shaders.h` |
+| Anisotropic | `0x2857F460` | 14 | 6 | 3 | **Confirmed** by the same header |
+| Translucent | `0x2857F480` | 13 | 4 | 3 | **Observed**; the switch is off in every sample |
+| Multi-Layer | | | | | **Unknown**; no sample |
+
+Parameter 8 is the diffuse level in Oren-Nayar-Blinn, the anisotropy in
+Anisotropic and a gray color in Translucent, so reading Blinn's IDs there gives
+a wrong glow. The older layout has only an amount, in
+[parameter 5](#3ds-max-3-standard-material). An enabled map in Texmaps slot 5
+replaces the values.
+
+The other materials:
+
+| Material | Parameters | Status |
+|---|---|---|
+| Physical | 50 weight, 51 color (fRGBA), 52 luminance in cd/m², 54 temperature in K; maps in references 16 (weight) and 17 (color) | **Confirmed** on 162 materials: the defaults 0, white, 1500 and 6500 are those of the documented properties. Parameter 31 is the transparency color |
+| Raytrace | Legacy block: 7 color, 8 amount, 9 use color (value chunk `0x0104`) | **Observed**; the defaults agree, but all 64 samples are black |
+| VRayMtl | First ParamBlock2: `0x51` color, `0x52` GI, `0x53` multiplier; map in reference 24 | **Observed**; the types and the order match the material's settings, but all 62 samples are black |
+| Arnold Standard Surface | Sockets `emission` and `emission_color` | **Unverified**; no sample |
+| CoronaMtl | Child 8 of the first block: color. The level is **unknown** | **Unverified**; no sample |
+
+BlenderMax divides the Physical luminance by 1500, the default Physical Scale of
+3ds Max's exposure controls, which is the luminance of 100% self-illumination.
+The result has not been compared with a 3ds Max render.
+
 ### Texmap wrappers and Checker
 
 **Confirmed** on 174 Halo scenes (1,172 RGB Tint, 68 Normal Bump, 403

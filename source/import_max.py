@@ -218,10 +218,8 @@ SKIPPABLE = {
 }
 
 CONFIG = []
-CLS_DATA = []
 DLL_DIR_LIST = []
 CLS_DIR3_LIST = []
-VID_PST_QUE = []
 SCENE_LIST = []
 
 object_list = []
@@ -1183,11 +1181,6 @@ def read_chunks(maxfile, name, conReader=ContainerChunk, primReader=ByteArrayChu
         return reader.get_chunks(superId, scene, 0, conReader, primReader)
 
 
-def read_class_data(maxfile, filename):
-    global CLS_DATA
-    CLS_DATA = read_chunks(maxfile, 'ClassData', superId=6)
-
-
 def read_class_directory(maxfile, filename):
     global CLS_DIR3_LIST
     for stream_name in ('ClassDirectory3', 'ClassDirectory2', 'ClassDirectory'):
@@ -1210,8 +1203,13 @@ def read_class_directory(maxfile, filename):
 
 
 def read_config(maxfile, filename):
+    """Scene timing (see get_scene_timing). Every intact file has the stream."""
     global CONFIG
-    CONFIG = read_chunks(maxfile, 'Config', superId=7)
+    try:
+        CONFIG = read_chunks(maxfile, 'Config', superId=7)
+    except FileNotFoundError:
+        note("File", "Config stream missing; the scene's frame rate, range and current time are unknown", node="")
+        CONFIG = []
 
 
 def get_scene_timing():
@@ -1257,11 +1255,6 @@ def read_directory(maxfile, filename):
         chunks = []
     # Class entries index the DLL entries only, not the 0x21C0 version header.
     DLL_DIR_LIST = [chunk for chunk in chunks if chunk.types == 0x2038]
-
-
-def read_video_postqueue(maxfile, filename):
-    global VID_PST_QUE
-    VID_PST_QUE = read_chunks(maxfile, 'VideoPostQueue', superId=8)
 
 
 MN_DEAD = 0x2  # MNVert flag of a deleted vertex
@@ -1613,6 +1606,56 @@ def get_parameter(values, fmt):
     return para
 
 
+# Parameter IDs of (use color, amount, color) for the self-illumination in the
+# block of each Standard shader. Strauss has none, and no Multi-Layer sample was
+# available.
+SELF_ILLUM_IDS = {
+    0x37: (6, 7, 8),  # Phong
+    0x38: (6, 7, 8),  # Blinn
+    0x39: (6, 7, 8),  # Metal
+    0x2857F421: (13, 4, 3),  # Oren-Nayar-Blinn
+    0x2857F460: (14, 6, 3),  # Anisotropic
+    0x2857F480: (13, 4, 3),  # Translucent
+}
+
+
+def set_self_illumination(material, use_color, amount, color):
+    """Emission of a material with a self-illumination color or amount.
+
+    With "use color" on, 3ds Max adds ``color`` and ignores the amount. With
+    it off, the material shines in its diffuse color, map included, by
+    ``amount`` (1.0 = 100%), and a leftover color is ignored.
+    """
+    if use_color:
+        if color is not None and any(value > 0.0 for value in color):
+            material.set('emissive', color)
+            material.set('emission_strength', 1.0)
+    elif amount is not None and amount > 0.0:
+        material.set('emissive', material.get('diffuse', (0.8, 0.8, 0.8)))
+        material.set('emission_strength', amount)
+        material.set('emission_from_base', True)
+
+
+def set_standard_self_illumination(material, texmaps, shader, parameter):
+    """Self-illumination of a Standard material with a ParamBlock2 shader."""
+    ids = SELF_ILLUM_IDS.get(get_guid(shader))
+    if ids is None or skip_self_illumination_map(texmaps):
+        return
+    values = max_texmaps.paramblock2_params(parameter)
+    use_color, amount, color = (values.get(index) for index in ids)
+    if use_color is not None and (color if use_color else amount) is None:
+        note("Material", "animated self-illumination is not imported")
+    set_self_illumination(material, use_color, amount, color)
+
+
+def skip_self_illumination_map(texmaps):
+    """True, with a note, when a map replaces the self-illumination values."""
+    if get_texmap_slot(texmaps, TEXMAP_SELF_ILLUM) is None:
+        return False
+    note("Material", "self-illumination map is not imported; the material does not glow")
+    return True
+
+
 def get_standard_material(refs):
     material = None
     try:
@@ -1634,7 +1677,7 @@ def get_standard_material(refs):
             material.set('diffuse', get_color(parameter, 0x01))
             material.set('specular', get_color(parameter, 0x02))
             material.set('shinines', get_value(parameter, 0x0B))
-            material.set('emissive', get_color(parameter, 0x08))
+            set_standard_self_illumination(material, texmaps, colors, parameter)
             parablock = refs[4]  # ParameterBlock2
             material.set('glossines', get_value(parablock, 0x02))
             material.set('metallic', get_value(parablock, 0x05))
@@ -1658,6 +1701,7 @@ def get_standard_surface(arnold):
             shader = arnold[1]
             material = Material()
             shadertree = get_references(shader)
+            emission_map = False
             for shade in shadertree:
                 socket_name = next(
                     (sk.data.decode("UTF-16", "ignore") for sk in shade.children if sk.types == 1), None)
@@ -1673,6 +1717,11 @@ def get_standard_surface(arnold):
                     socket_color = next(
                         (get_parameter(sk, 1) for sk in shade.children if sk.types == 3), (0.0, 0.0, 0.0))
                     material.set("emissive", socket_color)
+                elif socket_name == "emission":  # the weight, 0 by default
+                    material.set("emission_strength", next(
+                        (get_parameter(sk, 2) for sk in shade.children if sk.types == 3), 0.0))
+                elif socket_name in {"emission.shader", "emission_color.shader"}:
+                    emission_map = emission_map or any(ref is not None for ref in get_references(shade))
                 elif socket_name == "diffuse_roughness":
                     socket_value = next(
                         (get_parameter(sk, 2) for sk in shade.children if sk.types == 3), 0.0)
@@ -1723,9 +1772,40 @@ def get_standard_surface(arnold):
                         normalmap = get_texmap(mtldata[0])
                         if normalmap:
                             material.set('normalmap', normalmap)
+            if emission_map and material.get("emission_strength"):
+                note("Material", "emission map is not imported; the material does not glow")
+                material.set("emission_strength", 0.0)
     except Exception as exc:
         note("Material", "StandardSurface could not be read: %s" % exc)
     return material
+
+
+# Physical Material: emission weight, color, luminance in cd/m2 and temperature,
+# and the map slots of the weight and the color.
+PHYS_EMISSION, PHYS_EMIT_COLOR, PHYS_EMIT_LUMINANCE, PHYS_EMIT_KELVIN = 50, 51, 52, 54
+PHYS_EMISSION_MAPS = (16, 17)
+# The default luminance, which is also the luminance 3ds Max gives to 100%
+# self-illumination (the "Physical Scale" of its exposure controls).
+PHYS_UNIT_LUMINANCE = 1500.0
+
+
+def set_physical_emission(material, block, textures):
+    """Emission of a Physical Material; its weight is 0 and its color white by default."""
+    values = max_texmaps.paramblock2_params(block)
+    weight_map, color_map = (textures.get(index) for index in PHYS_EMISSION_MAPS)
+    weight = values.get(PHYS_EMISSION, 0.0) if weight_map is None else 1.0
+    strength = weight * values.get(PHYS_EMIT_LUMINANCE, PHYS_UNIT_LUMINANCE) / PHYS_UNIT_LUMINANCE
+    color = values.get(PHYS_EMIT_COLOR, (1.0, 1.0, 1.0))
+    if strength <= 0.0 or (color_map is None and not any(color)):
+        return
+    if weight_map is not None or color_map is not None:
+        note("Material", "emission map is not imported; the material does not glow")
+        return
+    kelvin = values.get(PHYS_EMIT_KELVIN, 6500.0)
+    if abs(kelvin - 6500.0) > 1.0:
+        note("Material", "emission color temperature of %d K is not applied" % kelvin)
+    material.set('emissive', color)
+    material.set('emission_strength', strength)
 
 
 def get_physical_material(phys):
@@ -1750,7 +1830,7 @@ def get_physical_material(phys):
         material.set('glossines', 1.0 - get_value(colors, 0x04))
         material.set('opacity', 1.0 - get_value(colors, 0x06))
         material.set('specular', get_rgb(colors, 0x0A))
-        material.set('emissive', get_rgb(colors, 0x1F))
+        set_physical_emission(material, colors, textures)
         if (bitmap is not None):
             material.set('bitmap', bitmap)
         if (glossmap is not None):
@@ -1764,6 +1844,17 @@ def get_physical_material(phys):
     except Exception as exc:
         note("Material", "PhysicalMtl could not be read: %s" % exc)
     return material
+
+
+def set_raytrace_luminosity(material, block):
+    """Luminosity of a Raytrace material: 7 color, 8 amount, 9 "use color" (0x0104)."""
+    values = get_paramblock_values(block)
+    use_color = True
+    for entry in block.children:
+        flag = entry.get_first(0x0104) if entry.types == 0x0002 else None
+        if flag is not None and entry.get_first(0x0003).data == struct.pack("<i", 9):
+            use_color = any(flag.data)
+    set_self_illumination(material, use_color, values.get(8), values.get(7))
 
 
 def get_raytrace_material(rays):
@@ -1782,10 +1873,9 @@ def get_raytrace_material(rays):
                     material.set('ambient', color.get_first(0x102).data)
                 if (color.types == 0x2) and color.get_first(0x3).data[0] == 3:
                     material.set('diffuse', color.get_first(0x102).data)
-                if (color.types == 0x2) and color.get_first(0x3).data[0] == 7:
-                    material.set('emissive', color.get_first(0x102).data)
                 if (color.types == 0x2) and color.get_first(0x3).data[0] == 14:
                     material.set('specular', color.get_first(0x102).data)
+            set_raytrace_luminosity(material, colors)
             material.set('shinines', get_value(values, 0x01))
             material.set('metallic', get_value(values, 0x02))
             material.set('glossines', get_value(values, 0x03))
@@ -1793,6 +1883,17 @@ def get_raytrace_material(rays):
     except Exception as exc:
         note("Material", "RaytraceMtl could not be read: %s" % exc)
     return material
+
+
+def set_vray_self_illumination(material, vray):
+    """Self-illumination of a VRayMtl: 0x51 color, 0x53 multiplier; reference 24 is its map."""
+    if vray.get(24) is not None:
+        note("Material", "self-illumination map is not imported; the material does not glow")
+        return
+    values = max_texmaps.paramblock2_params(vray.get(1))
+    set_self_illumination(material, True, None, values.get(0x51))
+    if material.get('emission_strength') is not None:
+        material.set('emission_strength', values.get(0x53, 1.0))
 
 
 def get_vray_material(vray):
@@ -1807,7 +1908,7 @@ def get_vray_material(vray):
         material.set('diffuse', get_color(parameter, 0x01))
         material.set('specular', get_color(parameter, 0x02))
         material.set('shinines', get_value(parameter, 0x03))
-        material.set('emissive', get_color(parameter, 0x33))
+        set_vray_self_illumination(material, vray)
         material.set('glossines', get_value(parameter, 0x06))
         material.set('metallic', get_value(parameter, 0x19))
         material.set('refraction', get_value(parameter, 0x09))
@@ -1983,6 +2084,7 @@ LEGACY_TEXMAPS = 0x1200  # StdMtl Texmaps container
 # chunk 0x5100 + slot caches the amount and is saved only when it is not 1.0.
 TEXMAP_DIFFUSE = 1
 TEXMAP_GLOSS = 3
+TEXMAP_SELF_ILLUM = 5
 TEXMAP_OPACITY = 6
 TEXMAP_BUMP = 8
 TEXMAP_ENABLED = 0x5003
@@ -2141,9 +2243,8 @@ def get_legacy_standard_material(refs):
     opacity = values.get(6)
     if opacity is not None:
         material.set('opacity', min(max(opacity, 0.0), 1.0))
-    self_illum = values.get(5)
-    if self_illum and diffuse is not None and isinstance(self_illum, float):
-        material.set('emissive', tuple(c * self_illum for c in diffuse))
+    if not skip_self_illumination_map(texmaps):
+        set_self_illumination(material, False, values.get(5), None)
     ior = values.get(10)
     if ior is not None and ior > 0.0:
         material.set('refraction', ior)
@@ -2445,6 +2546,7 @@ def build_material(resolver, obj, objMaterial, material):
     shader.alpha = objMaterial.diffuse_color[3] = material.get('opacity', 1.0)
     shader.metallic = objMaterial.metallic = material.get('metallic', 0.0)
     shader.emission_color = material.get('emissive', (0.0, 0.0, 0.0))
+    shader.emission_strength = material.get('emission_strength', 0.0)
     shader.ior = material.get('refraction', 1.45)
     texname = material.get('bitmap', None)
     shinmap = material.get('shinmap', None)
@@ -2501,6 +2603,10 @@ def build_material(resolver, obj, objMaterial, material):
     tint = material.get('tint', None)
     if has_base_image and tint is not None and tint != max_texmaps.IDENTITY_TINT:
         max_texmaps.add_tint(shader, tint)
+    if material.get('emission_from_base'):
+        inputs = shader.node_principled_bsdf.inputs
+        if inputs['Base Color'].is_linked:
+            objMaterial.node_tree.links.new(inputs['Base Color'].links[0].from_socket, inputs['Emission Color'])
     for key, image_node in placed:
         apply_placement(shader, material, key, image_node, obj)
 
@@ -5462,7 +5568,7 @@ def hide_hidden_nodes(context, imported_nodes):
                 obj.hide_render = True
 
 
-_SCENE_STATE = ("CONFIG", "CLS_DATA", "DLL_DIR_LIST", "CLS_DIR3_LIST", "VID_PST_QUE", "SCENE_LIST", "META_DATA")
+_SCENE_STATE = ("CONFIG", "DLL_DIR_LIST", "CLS_DIR3_LIST", "SCENE_LIST", "META_DATA")
 
 
 def scene_state():
@@ -5490,7 +5596,6 @@ def read_xref_scene(path):
         if not is_maxfile(filename):
             raise ValueError("not a 3ds Max scene")
         with ImportMaxFile(filename) as maxfile:
-            read_class_data(maxfile, filename)
             read_config(maxfile, filename)
             read_directory(maxfile, filename)
             read_class_directory(maxfile, filename)
@@ -5970,7 +6075,6 @@ def read(context, filename, mscale, obtypes, search, transform, texture_director
     with ImportMaxFile(filename) as maxfile:
         if not any(entry is not None and entry.name == 'Scene' for entry in maxfile.direntries):
             raise ValueError("MAX file has no Scene stream; it is empty or damaged: %s" % filename)
-        read_class_data(maxfile, filename)
         read_config(maxfile, filename)
         file_animation_options = animation_options.copy()
         timing = get_scene_timing()
@@ -5981,7 +6085,6 @@ def read(context, filename, mscale, obtypes, search, transform, texture_director
         file_animation_options["current_tick"] = timing["current_tick"]
         read_directory(maxfile, filename)
         read_class_directory(maxfile, filename)
-        read_video_postqueue(maxfile, filename)
         read_scene(
             context,
             maxfile,

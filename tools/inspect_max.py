@@ -155,11 +155,9 @@ def derived_stack_summaries(
 
 def inspect_scene(path: Path, max_depth: int) -> dict[str, Any]:
     with import_max.ImportMaxFile(path) as maxfile:
-        import_max.read_class_data(maxfile, str(path))
         import_max.read_config(maxfile, str(path))
         import_max.read_directory(maxfile, str(path))
         import_max.read_class_directory(maxfile, str(path))
-        import_max.read_video_postqueue(maxfile, str(path))
         import_max.SCENE_LIST = import_max.read_chunks(
             maxfile,
             "Scene",

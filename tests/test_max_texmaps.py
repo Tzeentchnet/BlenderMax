@@ -35,7 +35,7 @@ def record(index, kind, value, chunk_type=0x000E):
     header = struct.pack('<HI', index, kind)
     header += b'\x01\x00\x82\x00\x00\x00\x00\x00\xc0' if chunk_type == 0x000E else b'\x00\x00\x00\x00\x40'
     if isinstance(value, tuple):
-        payload = struct.pack('<3f', *value)
+        payload = struct.pack('<%df' % len(value), *value)
     elif isinstance(value, float):
         payload = struct.pack('<f', value)
     else:
@@ -70,6 +70,10 @@ class ParamBlockTests(unittest.TestCase):
         self.assertEqual(values[1], 0.75)
         self.assertEqual(values[4], 1)
         self.assertEqual(values[3], -1)
+
+    def test_color_with_alpha_keeps_its_color(self):
+        block = chunk(PARAMBLOCK2, children=[record(51, 23, (0.25, 0.5, 1.0, 1.0)), record(52, 0, 1500.0)])
+        self.assertEqual(max_texmaps.paramblock2_params(block), {51: (0.25, 0.5, 1.0), 52: 1500.0})
 
 
 def uvgen(values, flags=0x50000003, channel=None, channel_chunk=0x900B):

@@ -11,6 +11,7 @@ Run with:
 from __future__ import annotations
 
 import collections
+import io
 import math
 import struct
 import sys
@@ -1936,6 +1937,181 @@ class PhysicalMaterialTests(unittest.TestCase):
         self.assertTrue(any("map 2 could not be read: no path" in entry[3] for entry in max_report.entries()))
 
 
+def pblock2(*parameters):
+    """A ParamBlock2 of (ID, type, value) records; without a value a controller drives it."""
+    records = []
+    for index, kind, *value in parameters:
+        value = value[0] if value else ()
+        if not isinstance(value, tuple):
+            value = (value,)
+        form = "<%d%s" % (len(value), "f" if kind in {0, 2, 6, 23} else "i")
+        records.append(Node(0x100E, data=struct.pack("<HI", index, kind) + bytes(9) + struct.pack(form, *value)))
+    return Node(0x0001, records, guid=0x82, super_id=0x82)
+
+
+class EmissionTests(unittest.TestCase):
+    """Self-illumination needs its switch, amount and color, not the color alone."""
+
+    BLUE = (0.0, 0.25, 1.0)
+    GRAY = (0.5, 0.5, 0.5)
+
+    def setUp(self):
+        max_report.clear()
+
+    def tearDown(self):
+        max_report.clear()
+
+    def notes(self):
+        return [entry[3] for entry in max_report.entries()]
+
+    def emission(self, material):
+        return material.get('emissive'), material.get('emission_strength'), bool(material.get('emission_from_base'))
+
+    def standard(self, shader, parameters, mask=0, maps=None):
+        texmaps = Node(0x0005, [Node(import_max.TEXMAP_ENABLED, data=u32(mask))], guid=import_max.LEGACY_TEXMAPS,
+                       keyed=maps or {})
+        extended = pblock2((1, 6, 1.0), (2, 2, self.GRAY), (5, 6, 0.0), (6, 0, 1.5))
+        refs = [None, texmaps, Node(0x0006, guid=shader, refs=[pblock2(*parameters)]), None, extended]
+        with ExitStack() as stack:
+            stub_chunk_access(stack)
+            return import_max.get_standard_material(refs)
+
+    def blinn(self, use_color, amount, color, **kwargs):
+        return self.standard(0x38, ((1, 2, self.GRAY), (6, 4, use_color), (7, 6, amount), (8, 2, color)), **kwargs)
+
+    def test_amount_shines_in_the_diffuse_color(self):
+        self.assertEqual(self.emission(self.blinn(0, 0.75, (0.0, 0.0, 0.0))), (self.GRAY, 0.75, True))
+        # 3ds Max ignores the color while its switch is off.
+        self.assertEqual(self.emission(self.blinn(0, 0.75, self.BLUE)), (self.GRAY, 0.75, True))
+        self.assertEqual(self.emission(self.blinn(0, 0.0, self.BLUE)), (None, None, False))
+
+    def test_color_ignores_the_amount(self):
+        self.assertEqual(self.emission(self.blinn(1, 0.0, self.BLUE)), (self.BLUE, 1.0, False))
+        self.assertEqual(self.emission(self.blinn(1, 1.0, self.BLUE)), (self.BLUE, 1.0, False))
+        self.assertEqual(self.emission(self.blinn(1, 1.0, (0.0, 0.0, 0.0))), (None, None, False))
+
+    def test_other_shaders_keep_the_values_elsewhere(self):
+        # Parameter 8 is Blinn's color, but a diffuse level or a translucent color here.
+        oren = ((1, 2, self.GRAY), (3, 2, self.BLUE), (4, 6, 0.5), (8, 6, 1.0))
+        self.assertEqual(self.emission(self.standard(0x2857F421, oren + ((13, 4, 1),))), (self.BLUE, 1.0, False))
+        self.assertEqual(self.emission(self.standard(0x2857F421, oren + ((13, 4, 0),))), (self.GRAY, 0.5, True))
+        anisotropic = ((1, 2, self.GRAY), (3, 2, self.BLUE), (6, 6, 0.0), (8, 6, 0.5), (14, 4, 0))
+        self.assertEqual(self.emission(self.standard(0x2857F460, anisotropic)), (None, None, False))
+        translucent = ((1, 2, self.GRAY), (3, 2, (0.0, 0.0, 0.0)), (4, 6, 0.0), (8, 2, self.GRAY), (13, 4, 0))
+        self.assertEqual(self.emission(self.standard(0x2857F480, translucent)), (None, None, False))
+        self.assertEqual(self.emission(self.standard(0x2857F450, ((0, 2, self.GRAY), (1, 6, 0.5)))), (None, None, False))
+        self.assertEqual(self.notes(), [])
+
+    def test_map_and_animated_amount_are_reported(self):
+        glow = Node(0x0007, guid=0x240, super_id=0xC10)
+        material = self.blinn(0, 1.0, (0.0, 0.0, 0.0), mask=1 << 5, maps={11: glow})
+        self.assertEqual(self.emission(material), (None, None, False))
+        self.assertTrue(any("self-illumination map is not imported" in text for text in self.notes()))
+        max_report.clear()
+        # A map that is switched off changes nothing.
+        self.assertEqual(self.emission(self.blinn(0, 1.0, (0.0, 0.0, 0.0), maps={11: glow})), (self.GRAY, 1.0, True))
+        self.assertEqual(self.notes(), [])
+        animated = self.standard(0x38, ((1, 2, self.GRAY), (6, 4, 0), (7, 6), (8, 2)))
+        self.assertEqual(self.emission(animated), (None, None, False))
+        self.assertEqual(self.notes(), ["animated self-illumination is not imported"])
+
+    def physical(self, weight, color, luminance=1500.0, kelvin=6500.0, maps=None):
+        material = import_max.Material()
+        # 31 is the transparency color, white by default.
+        block = pblock2((31, 23, (1.0, 1.0, 1.0, 1.0)), (50, 0, weight), (51, 23, (*color, 1.0)),
+                        (52, 0, luminance), (54, 0, kelvin))
+        import_max.set_physical_emission(material, block, maps or {})
+        return self.emission(material)
+
+    def test_physical_material(self):
+        self.assertEqual(self.physical(0.0, (1.0, 1.0, 1.0)), (None, None, False))
+        self.assertEqual(self.physical(1.0, (0.0, 0.0, 0.0)), (None, None, False))
+        self.assertEqual(self.physical(1.0, self.BLUE), (self.BLUE, 1.0, False))
+        self.assertEqual(self.physical(0.5, self.BLUE, luminance=3000.0), (self.BLUE, 1.0, False))
+        self.assertEqual(self.notes(), [])
+        self.assertEqual(self.physical(1.0, self.BLUE, kelvin=10000.0)[1], 1.0)
+        self.assertEqual(self.physical(0.0, self.BLUE, maps={16: "map"}), (None, None, False))
+        self.assertEqual(self.physical(0.0, self.BLUE, maps={17: "map"}), (None, None, False))
+        self.assertEqual(self.notes(), ["emission color temperature of 10000 K is not applied",
+                                        "emission map is not imported; the material does not glow"])
+
+    def raytrace(self, use_color, amount, color):
+        def entry(index, kind, data):
+            return Node(0x0002, [Node(0x0003, data=u32(index)), Node(kind, data=data)])
+
+        material = import_max.Material()
+        material.set('diffuse', self.GRAY)
+        import_max.set_raytrace_luminosity(material, Node(0x0001, [
+            Node(0x0001, data=u32(82)), entry(7, 0x0102, color), entry(8, 0x0100, struct.pack("<f", amount)),
+            entry(9, 0x0104, u32(use_color))]))
+        return self.emission(material)
+
+    def test_raytrace_material(self):
+        self.assertEqual(self.raytrace(1, 0.5, self.BLUE), (self.BLUE, 1.0, False))
+        self.assertEqual(self.raytrace(1, 0.5, (0.0, 0.0, 0.0)), (None, None, False))
+        self.assertEqual(self.raytrace(0, 0.5, self.BLUE), (self.GRAY, 0.5, True))
+
+    def test_vray_material(self):
+        def vray(color, multiplier, **maps):
+            material = import_max.Material()
+            block = pblock2((0x33, 2, (1.0, 1.0, 1.0)), (0x51, 2, color), (0x52, 4, 1), (0x53, 0, multiplier))
+            import_max.set_vray_self_illumination(material, {1: block, **({24: "map"} if maps else {})})
+            return self.emission(material)
+
+        self.assertEqual(vray((0.0, 0.0, 0.0), 1.0), (None, None, False))
+        self.assertEqual(vray(self.BLUE, 2.5), (self.BLUE, 2.5, False))
+        self.assertEqual(vray(self.BLUE, 2.5, map=True), (None, None, False))
+
+    def arnold(self, **sockets):
+        tree = []
+        for name, value in sockets.items():
+            linked = isinstance(value, Node)
+            data = b"" if linked else struct.pack("<%df" % len(value), *value)
+            tree.append(Node(0x0001, [Node(1, data=name.replace("__", ".").encode("UTF-16-LE")),
+                                      Node(3, data=bytes(6) + data)], refs=[value] if linked else []))
+        with ExitStack() as stack:
+            stub_chunk_access(stack)
+            return self.emission(import_max.get_standard_surface([None, Node(0x0002, refs=tree)]))
+
+    def test_arnold_weight_is_the_strength(self):
+        white = (1.0, 1.0, 1.0)
+        self.assertEqual(self.arnold(emission=(0.0,), emission_color=white), (white, 0.0, False))
+        self.assertEqual(self.arnold(emission=(2.0,), emission_color=self.BLUE), (self.BLUE, 2.0, False))
+        self.assertEqual(self.arnold(emission=(2.0,), emission_color__shader=Node(0x0009))[1], 0.0)
+
+    def build(self, resolver=None, **values):
+        material = import_max.Material()
+        for key, value in values.items():
+            material.set(key, value)
+        obj = bpy.data.objects.new("lamp", bpy.data.meshes.new("lamp"))
+        self.addCleanup(bpy.data.meshes.remove, obj.data)
+        target = bpy.data.materials.new("lamp")
+        self.addCleanup(bpy.data.materials.remove, target)
+        import_max.build_material(resolver, obj, target, material)
+        return next(node for node in target.node_tree.nodes if node.type == 'BSDF_PRINCIPLED').inputs
+
+    def test_nodes_glow_with_the_strength(self):
+        plain = self.build(diffuse=self.GRAY)
+        self.assertEqual(plain['Emission Strength'].default_value, 0.0)
+        lamp = self.build(diffuse=self.GRAY, emissive=self.BLUE, emission_strength=2.5)
+        self.assertEqual(lamp['Emission Strength'].default_value, 2.5)
+        self.assertEqual(tuple(lamp['Emission Color'].default_value), (*self.BLUE, 1.0))
+        self.assertFalse(lamp['Emission Color'].is_linked)
+
+    def test_amount_uses_the_diffuse_map(self):
+        image = bpy.data.images.new("sign", 4, 4)
+        self.addCleanup(bpy.data.images.remove, image)
+        resolver = SimpleNamespace(load=lambda path, data=False: image)
+        sign = dict(diffuse=self.GRAY, bitmap="sign.tga", emissive=self.GRAY, emission_strength=0.75)
+        for tint, source in ((None, 'TEX_IMAGE'), (((0.5, 0.0, 0.0), (0.0, 0.5, 0.0), (0.0, 0.0, 0.5)), 'MIX')):
+            inputs = self.build(resolver, emission_from_base=True, tint=tint, **sign)
+            self.assertEqual(inputs['Emission Color'].links[0].from_socket, inputs['Base Color'].links[0].from_socket)
+            self.assertEqual(inputs['Emission Color'].links[0].from_node.type, source)
+            self.assertEqual(inputs['Emission Strength'].default_value, 0.75)
+        # A self-illumination color of its own does not take the map.
+        self.assertFalse(self.build(resolver, **sign)['Emission Color'].is_linked)
+
+
 class HierarchyTests(unittest.TestCase):
     """Node transforms are local to the parent node; the import matrix applies once."""
 
@@ -2212,6 +2388,57 @@ class SharedMaterialTests(unittest.TestCase):
         imported = self.append("Metal", diffuse=(1.0, 0.0, 0.0))
         self.assertIsNot(imported, own)
         self.assertEqual(tuple(own.diffuse_color), (0.25, 0.5, 0.75, 1.0))
+
+
+class MissingStreamTests(unittest.TestCase):
+    """A damaged or stripped file may lack streams the import can do without."""
+
+    class File:
+        def __init__(self, *names):
+            self.direntries = [SimpleNamespace(name=name) for name in names]
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def openstream(self, name):
+            if name not in {entry.name for entry in self.direntries}:
+                raise FileNotFoundError("MAX stream not found: %s" % name)
+            return io.BytesIO(b"")
+
+    def setUp(self):
+        max_report.clear()
+
+    def tearDown(self):
+        max_report.clear()
+
+    def read(self, *names):
+        """The animation options read_scene() gets for a file with these streams."""
+        options = {"use_scene_fps": True, "fps": 24.0}
+        with (patch.object(import_max, "is_maxfile", return_value=True),
+              patch.object(import_max, "ImportMaxFile", return_value=self.File(*names)),
+              patch.object(import_max, "read_scene") as read_scene):
+            import_max.read(bpy.context, "scene.max", None, set(), False, True, "", options)
+        read_scene.assert_called_once()
+        return read_scene.call_args.args[-1]
+
+    def notes(self):
+        return [entry[3] for entry in max_report.entries()]
+
+    def test_unused_streams_may_be_missing(self):
+        self.read("Scene", "Config", "DllDirectory", "ClassDirectory3")
+        self.assertEqual(self.notes(), [])
+
+    def test_missing_config_keeps_the_chosen_frame_rate(self):
+        options = self.read("Scene", "DllDirectory", "ClassDirectory3")
+        self.assertEqual((options["fps"], options["start_tick"], options["current_tick"]), (24.0, None, None))
+        self.assertEqual(self.notes(), ["Config stream missing; the scene's frame rate, range and current time are unknown"])
+
+    def test_class_directory_is_still_required(self):
+        with self.assertRaisesRegex(FileNotFoundError, "class directory"):
+            self.read("Scene", "Config", "DllDirectory")
 
 
 class LoadTests(unittest.TestCase):

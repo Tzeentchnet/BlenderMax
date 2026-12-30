@@ -30,7 +30,8 @@ LEGACY_PARAMBLOCK = 0x0008
 _RECORD_HEADER = {0x000A: 11, 0x000E: 15, 0x100E: 15}
 # ParamBlock2 types stored as floats: float, angle, percent, world, color channel.
 _FLOAT_TYPES = {0, 5, 6, 7, 11}
-_COLOR_TYPES = {2, 3}  # RGBA, Point3
+# Color types and their size: RGBA, Point3, and fRGBA, which ends with an alpha.
+_COLOR_SIZES = {2: 12, 3: 12, 23: 16}
 
 IDENTITY_TINT = ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
 MAX_DEPTH = 8
@@ -60,7 +61,7 @@ def paramblock2_params(block):
             continue
         index, kind = struct.unpack_from('<HI', raw)
         size = len(raw) - header
-        if kind in _COLOR_TYPES and size == 12:
+        if kind in _COLOR_SIZES and size == _COLOR_SIZES[kind]:
             color = struct.unpack_from('<3f', raw, header)
             if all(math.isfinite(c) for c in color):
                 values[index] = color

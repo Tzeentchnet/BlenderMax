@@ -97,7 +97,7 @@ double as executable layout examples:
 | [`test_max_legacy.py`](../tests/test_max_legacy.py) | 3ds Max 3 materials and parameter blocks, damaged files, Editable Poly records, Unwrap UVW, Edit Mesh, mapping channels, UVW Map |
 | [`test_max_materials.py`](../tests/test_max_materials.py) | Texture search |
 | [`test_max_modifiers.py`](../tests/test_max_modifiers.py) | Object-space modifiers, stack evaluation, splines, Lathe, Extrude, Bevel, subdivision |
-| [`test_max_scene.py`](../tests/test_max_scene.py) | Report, primitives, shapes, cameras, lights, saved normals, Skin, Physique, Morpher, asset paths, XRefs, scripted materials, hierarchy |
+| [`test_max_scene.py`](../tests/test_max_scene.py) | Report, primitives, shapes, cameras, lights, saved normals, Skin, Physique, Morpher, asset paths, XRefs, scripted materials, emission, hierarchy, missing streams |
 | [`test_max_sweep.py`](../tests/test_max_sweep.py) | Sweep |
 | [`test_max_texmaps.py`](../tests/test_max_texmaps.py) | RGB Tint, Normal Bump, Checker, bitmap placement, bump |
 
