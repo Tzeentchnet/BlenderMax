@@ -1473,6 +1473,35 @@ BlenderMax divides the Physical luminance by 1500, the default Physical Scale of
 3ds Max's exposure controls, which is the luminance of 100% self-illumination.
 The result has not been compared with a 3ds Max render.
 
+### Glossiness, roughness and metalness
+
+The glossiness of a **Standard** material is a fraction (0.25 is 25 in the
+interface) in the ParamBlock2 of its shader. As for self-illumination, the ID
+depends on the shader:
+
+| Shader | Glossiness | Specular level | Other | Status |
+|---|---:|---:|---|---|
+| Phong, Blinn, Metal | 10 | 9 | 11 soften | **Confirmed**: across 12,615 used materials parameter 10 has 53 different values, and parameter 11 is the default 0.1 in 12,321 |
+| Oren-Nayar-Blinn | 5 | 6 | 7 soften, 8 diffuse level | **Confirmed** by the parameter enum in the SDK's `shaders.h` |
+| Anisotropic | 7 | 5 | 4 diffuse level, 8 anisotropy | **Confirmed** by the same header |
+| Strauss (`0x2857F450`) | 1 | | 0 color, 2 metalness | **Confirmed** by the same header |
+| Translucent | 5 | 6 | 7 diffuse level | **Observed** |
+| Multi-Layer | | | | **Unknown**; no sample |
+
+BlenderMax does not read the specular level. Parameter 5 of the extended
+block in reference 4 of the material is the opacity falloff, not a metalness.
+
+The other materials:
+
+| Material | Parameters | Status |
+|---|---|---|
+| Physical | 3 reflectivity, 4 roughness, 5 "roughness is glossiness" switch, 6 metalness, 30 transparency; maps in references 2 (reflectivity), 4 (roughness), 5 (metalness), 9 (transparency) and 24 (cutout) | **Confirmed** on 162 materials: 31 have a metalness of 1, 5 a transparency of 1 and 8 the switch on. The types and the order are those of the documented properties |
+| Raytrace | Legacy block: 14 specular color, 15 specular level, 16 glossiness, 17 soften | **Observed** on 64 materials |
+| Arnold Standard Surface | Sockets `specular_roughness` and `metalness`; `diffuse_roughness` is the roughness of the diffuse part | **Unverified**; no sample |
+
+The ParamBlock2 in reference 5 of a Raytrace material holds its antialiasing, not
+its surface.
+
 ### Texmap wrappers and Checker
 
 **Confirmed** on 174 Halo scenes (1,172 RGB Tint, 68 Normal Bump, 403

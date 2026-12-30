@@ -135,8 +135,8 @@ texture discovery, and researcher-facing format documentation.
 - Asset paths read from `FileAssetMetaData2` and `FileAssetMetaData3`
   (UTF-16, including non-Latin paths), and UDIM tile sets loaded as tiled
   images.
-- Base-color, roughness, specular, opacity, normal, metallic, and refraction
-  inputs mapped to Blender's Principled BSDF where available.
+- Base-color, roughness, specular, opacity, normal, metallic, transmission, and
+  refraction inputs mapped to Blender's Principled BSDF where available.
 - Self-illumination of Standard, Raytrace, Physical, V-Ray, and Arnold
   materials as emission color and strength, without its maps.
 

@@ -1606,17 +1606,52 @@ def get_parameter(values, fmt):
     return para
 
 
-# Parameter IDs of (use color, amount, color) for the self-illumination in the
-# block of each Standard shader. Strauss has none, and no Multi-Layer sample was
-# available.
-SELF_ILLUM_IDS = {
-    0x37: (6, 7, 8),  # Phong
-    0x38: (6, 7, 8),  # Blinn
-    0x39: (6, 7, 8),  # Metal
-    0x2857F421: (13, 4, 3),  # Oren-Nayar-Blinn
-    0x2857F460: (14, 6, 3),  # Anisotropic
-    0x2857F480: (13, 4, 3),  # Translucent
+# Shaders of the Standard material. Each keeps its parameters under IDs of its
+# own; no Multi-Layer sample was available.
+SHADER_PHONG, SHADER_BLINN, SHADER_METAL = 0x37, 0x38, 0x39
+SHADER_OREN_NAYAR_BLINN = 0x2857F421
+SHADER_STRAUSS = 0x2857F450
+SHADER_ANISOTROPIC = 0x2857F460
+SHADER_TRANSLUCENT = 0x2857F480
+
+GLOSSINESS_IDS = {
+    SHADER_PHONG: 10,
+    SHADER_BLINN: 10,
+    SHADER_METAL: 10,
+    SHADER_OREN_NAYAR_BLINN: 5,
+    SHADER_STRAUSS: 1,
+    SHADER_ANISOTROPIC: 7,
+    SHADER_TRANSLUCENT: 5,
 }
+DEFAULT_GLOSSINESS = 0.1
+
+# Self-illumination: (use color, amount, color). Strauss has none.
+SELF_ILLUM_IDS = {
+    SHADER_PHONG: (6, 7, 8),
+    SHADER_BLINN: (6, 7, 8),
+    SHADER_METAL: (6, 7, 8),
+    SHADER_OREN_NAYAR_BLINN: (13, 4, 3),
+    SHADER_ANISOTROPIC: (14, 6, 3),
+    SHADER_TRANSLUCENT: (13, 4, 3),
+}
+
+
+def set_standard_gloss(material, shader, parameter):
+    """Glossiness of a Standard material, and the color and metalness of Strauss."""
+    uid = get_guid(shader)
+    values = max_texmaps.paramblock2_params(parameter)
+    glossiness = values.get(GLOSSINESS_IDS.get(uid))
+    if glossiness is None:
+        if uid in GLOSSINESS_IDS:
+            note("Material", "animated glossiness is not imported; the default is used")
+        glossiness = DEFAULT_GLOSSINESS
+    material.set('shinines', min(max(glossiness, 0.0), 1.0))
+    if uid == SHADER_STRAUSS:
+        # 0 color, 1 glossiness, 2 metalness; it has no ambient or specular color.
+        material.set('diffuse', values.get(0))
+        material.set('metallic', values.get(2))
+        material.set('ambient', None)
+        material.set('specular', None)
 
 
 def set_self_illumination(material, use_color, amount, color):
@@ -1676,11 +1711,10 @@ def get_standard_material(refs):
             material.set('ambient', get_color(parameter, 0x00))
             material.set('diffuse', get_color(parameter, 0x01))
             material.set('specular', get_color(parameter, 0x02))
-            material.set('shinines', get_value(parameter, 0x0B))
+            set_standard_gloss(material, colors, parameter)
             set_standard_self_illumination(material, texmaps, colors, parameter)
             parablock = refs[4]  # ParameterBlock2
             material.set('glossines', get_value(parablock, 0x02))
-            material.set('metallic', get_value(parablock, 0x05))
             material.set('refraction', get_value(parablock, 0x06))
             material.set('opacity', get_value(parablock, 0x01))
             if (bitmap is not None):
@@ -1722,10 +1756,10 @@ def get_standard_surface(arnold):
                         (get_parameter(sk, 2) for sk in shade.children if sk.types == 3), 0.0))
                 elif socket_name in {"emission.shader", "emission_color.shader"}:
                     emission_map = emission_map or any(ref is not None for ref in get_references(shade))
-                elif socket_name == "diffuse_roughness":
+                elif socket_name == "specular_roughness":
                     socket_value = next(
-                        (get_parameter(sk, 2) for sk in shade.children if sk.types == 3), 0.0)
-                    material.set("shinines", socket_value)
+                        (get_parameter(sk, 2) for sk in shade.children if sk.types == 3), 0.2)
+                    material.set("shinines", 1.0 - socket_value)
                 elif socket_name == "specular":
                     socket_color = next(
                         (get_parameter(sk, 2) for sk in shade.children if sk.types == 3), 0.0)
@@ -1754,7 +1788,7 @@ def get_standard_surface(arnold):
                         specmap = get_texmap(mtldata[0])
                         if specmap:
                             material.set('glossmap', specmap)
-                elif socket_name == "diffuse_roughness.shader":
+                elif socket_name == "specular_roughness.shader":
                     mtldata = get_references(shade)
                     if mtldata:
                         shinmap = get_texmap(mtldata[0])
@@ -1808,6 +1842,30 @@ def set_physical_emission(material, block, textures):
     material.set('emission_strength', strength)
 
 
+# Physical Material: reflectivity, roughness and its "inverted" switch,
+# metalness and transparency, and the map slots of roughness and metalness.
+PHYS_REFLECTIVITY, PHYS_ROUGHNESS, PHYS_ROUGHNESS_INV, PHYS_METALNESS, PHYS_TRANSPARENCY = 3, 4, 5, 6, 30
+PHYS_ROUGHNESS_MAP, PHYS_METALNESS_MAP = 4, 5
+
+
+def set_physical_surface(material, block, textures):
+    """Roughness, metalness, reflectivity and transparency of a Physical Material."""
+    values = max_texmaps.paramblock2_params(block)
+    roughness = values.get(PHYS_ROUGHNESS, 0.0)
+    if values.get(PHYS_ROUGHNESS_INV):
+        roughness = 1.0 - roughness
+        if textures.get(PHYS_ROUGHNESS_MAP) is not None:
+            note("Material", "the roughness map holds glossiness; it is not inverted")
+    if textures.get(PHYS_METALNESS_MAP) is not None:
+        note("Material", "metalness map is not imported")
+    material.set('shinines', 1.0 - roughness)
+    material.set('metallic', values.get(PHYS_METALNESS, 0.0))
+    # Full reflectivity is the plain Fresnel reflection, 0.5 in Blender.
+    material.set('glossines', 0.5 * values.get(PHYS_REFLECTIVITY, 1.0))
+    # Transparency refracts, so it is no opacity; that comes from the cutout map.
+    material.set('transmission', values.get(PHYS_TRANSPARENCY, 0.0))
+
+
 def get_physical_material(phys):
     material = None
     try:
@@ -1825,11 +1883,8 @@ def get_physical_material(phys):
 
         bitmap, glossmap, shinmap, normalmap, transmap = map(read_map, (1, 2, 4, 21, 24))
         material.set('diffuse', get_rgb(colors, 0x02))
-        material.set('metallic', get_value(colors, 0x05))
-        material.set('shinines', 1.0 - get_value(colors, 0x03))
-        material.set('glossines', 1.0 - get_value(colors, 0x04))
-        material.set('opacity', 1.0 - get_value(colors, 0x06))
         material.set('specular', get_rgb(colors, 0x0A))
+        set_physical_surface(material, colors, textures)
         set_physical_emission(material, colors, textures)
         if (bitmap is not None):
             material.set('bitmap', bitmap)
@@ -1876,8 +1931,8 @@ def get_raytrace_material(rays):
                 if (color.types == 0x2) and color.get_first(0x3).data[0] == 14:
                     material.set('specular', color.get_first(0x102).data)
             set_raytrace_luminosity(material, colors)
-            material.set('shinines', get_value(values, 0x01))
-            material.set('metallic', get_value(values, 0x02))
+            # 14 specular color, 15 specular level, 16 glossiness, 17 soften
+            material.set('shinines', get_paramblock_values(colors).get(16, 0.4))
             material.set('glossines', get_value(values, 0x03))
             material.set('opacity', 1.0 - get_value(values, 0x04))
     except Exception as exc:
@@ -2545,6 +2600,7 @@ def build_material(resolver, obj, objMaterial, material):
     shader.roughness = objMaterial.roughness = 1.0 - material.get('shinines', 0.6)
     shader.alpha = objMaterial.diffuse_color[3] = material.get('opacity', 1.0)
     shader.metallic = objMaterial.metallic = material.get('metallic', 0.0)
+    shader.transmission = material.get('transmission', 0.0)
     shader.emission_color = material.get('emissive', (0.0, 0.0, 0.0))
     shader.emission_strength = material.get('emission_strength', 0.0)
     shader.ior = material.get('refraction', 1.45)

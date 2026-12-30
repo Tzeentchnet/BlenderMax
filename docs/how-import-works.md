@@ -190,11 +190,12 @@ of values, and `build_material()` sets up a Principled BSDF from them:
 | Read from the MAX material | Principled BSDF input |
 |---|---|
 | Diffuse or base color, and its map | Base Color |
-| Glossiness, and its map (renderer materials) | Roughness |
-| Specular level | Specular |
+| Roughness, or one minus the glossiness, and its map (renderer materials) | Roughness |
+| Reflectivity or specular level (not for Standard and Raytrace materials) | Specular |
 | Specular color, and the gloss map | Specular Tint |
 | Opacity, and its map | Alpha |
 | Metalness | Metallic |
+| Transparency of a Physical material | Transmission |
 | Index of refraction | IOR |
 | Self-illumination color, or amount of the diffuse color and its map | Emission Color and Emission Strength |
 | Normal map, or bump map | Normal, through a Normal Map or Bump node |

@@ -129,13 +129,28 @@ vertices, edges or faces.
 
 | Material | Status | Details |
 |---|---|---|
-| Standard | Partly | Colors, glossiness, opacity and IOR, and the maps listed below. The shader type, wire and two-sided options are ignored |
-| Physical, Arnold Standard Surface, V-Ray, Corona (standard, Physical, Skin, Hair) | Partly | Main colors and values, and the images for base color, roughness, specular, opacity and normal |
-| Raytrace, Arch & Design | Partly | Colors and values without images |
+| Standard | Partly | Colors, glossiness, opacity and IOR, and the maps listed below; metalness for the Strauss shader. The rest of the shader's behavior, the specular level, soften, and the wire and two-sided options are ignored |
+| Physical | Partly | Base color, reflectivity, roughness, metalness, transparency and emission, and the images for base color, reflectivity, roughness, cutout and normal. Not the base weight, IOR, transparency color, coating, sheen, subsurface scattering or anisotropy |
+| Arnold Standard Surface, V-Ray, Corona (standard, Physical, Skin, Hair) | Partly | Main colors and values, and the images for base color, roughness, specular, opacity and normal. No sample was available for Arnold and Corona |
+| Raytrace, Arch & Design | Partly | Colors and values without images. The specular level of Raytrace is not read |
 | Multi/Sub-Object | Yes | Sparse IDs included |
 | V-Ray 2-Sided, Shellac, Corona Layered | Partly | Each inner material becomes a slot of its own. They are not mixed |
 | Scripted materials (such as Halo's `BM!` and `!Phoenix Material`) | Partly | The standard material inside them |
 | Shell Material, Blend, Composite, Advanced Lighting Override, mental ray, DirectX Shader and others | No | The object gets no material. Inside a Multi/Sub-Object the slot holds a `BlenderMax Missing Material` |
+
+Glossiness, roughness and metalness have these limits:
+
+- An animated glossiness of a Standard material is not imported. The material
+  gets the default of 0.1, a roughness of 0.9, and the report says so.
+- A metalness map of a Physical material is not imported, which the report also
+  says. The metalness value is used.
+- When a Physical material has its roughness switched to glossiness, the value is
+  converted. A map is used as it is, and the report says so.
+- The transparency of a Physical material becomes Transmission, so glass
+  refracts and keeps its reflections. Only the cutout map makes a surface vanish.
+- Glossiness is taken as one minus roughness. The look of a highlight has not
+  been compared with a 3ds Max render.
+- The Multi-Layer shader gets the default glossiness, without a note.
 
 Self-illumination becomes emission:
 

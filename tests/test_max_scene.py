@@ -1949,6 +1949,117 @@ def pblock2(*parameters):
     return Node(0x0001, records, guid=0x82, super_id=0x82)
 
 
+class SurfaceTests(unittest.TestCase):
+    """Roughness, metalness and transparency come from their own parameters."""
+
+    GRAY = (0.5, 0.5, 0.5)
+
+    def setUp(self):
+        max_report.clear()
+
+    def tearDown(self):
+        max_report.clear()
+
+    def notes(self):
+        return [entry[3] for entry in max_report.entries()]
+
+    def standard(self, shader, *parameters):
+        extended = pblock2((1, 6, 0.75), (2, 2, self.GRAY), (5, 6, 1.0), (6, 0, 1.5))
+        refs = [None, Node(0x0005, guid=import_max.LEGACY_TEXMAPS), Node(0x0006, guid=shader, refs=[pblock2(*parameters)]),
+                None, extended]
+        with ExitStack() as stack:
+            stub_chunk_access(stack)
+            return import_max.get_standard_material(refs)
+
+    def test_standard_glossiness_of_each_shader(self):
+        # 11 is Blinn's soften, 0.1 in nearly every material.
+        blinn = self.standard(import_max.SHADER_BLINN, (1, 2, self.GRAY), (9, 6, 0.0), (10, 6, 0.25), (11, 0, 0.1))
+        self.assertEqual(blinn.get('shinines'), 0.25)
+        for shader, index in ((import_max.SHADER_OREN_NAYAR_BLINN, 5), (import_max.SHADER_ANISOTROPIC, 7),
+                              (import_max.SHADER_TRANSLUCENT, 5)):
+            material = self.standard(shader, (1, 2, self.GRAY), (index, 6, 0.75), (10, 4, 1), (11, 4, 1))
+            self.assertEqual(material.get('shinines'), 0.75)
+        self.assertEqual(self.notes(), [])
+        animated = self.standard(import_max.SHADER_BLINN, (1, 2, self.GRAY), (10, 6), (11, 0, 0.5))
+        self.assertEqual(animated.get('shinines'), import_max.DEFAULT_GLOSSINESS)
+        self.assertEqual(self.notes(), ["animated glossiness is not imported; the default is used"])
+
+    def test_only_strauss_is_metallic(self):
+        # Parameter 5 of the extended block is the opacity falloff.
+        self.assertIsNone(self.standard(import_max.SHADER_BLINN, (1, 2, self.GRAY), (10, 6, 0.25)).get('metallic'))
+        strauss = self.standard(import_max.SHADER_STRAUSS, (0, 2, (0.75, 0.5, 0.25)), (1, 6, 0.5), (2, 6, 0.25))
+        self.assertEqual(strauss.get('diffuse'), (0.75, 0.5, 0.25))
+        self.assertEqual((strauss.get('shinines'), strauss.get('metallic')), (0.5, 0.25))
+        self.assertIsNone(strauss.get('specular'))
+        self.assertEqual(strauss.get('opacity'), 0.75)
+
+    def physical(self, maps=None, **values):
+        values = {"reflectivity": 1.0, "roughness": 0.0, "inverted": 0, "metalness": 0.0, "transparency": 0.0, **values}
+        block = pblock2((2, 23, (0.25, 0.5, 0.75, 1.0)), (3, 0, values["reflectivity"]), (4, 0, values["roughness"]),
+                        (5, 4, values["inverted"]), (6, 0, values["metalness"]), (10, 23, (1.0, 1.0, 1.0, 1.0)),
+                        (30, 0, values["transparency"]))
+        with ExitStack() as stack:
+            stub_chunk_access(stack)
+            stack.enter_context(patch.object(import_max, "get_bitmap", return_value=None))
+            block.keyed = maps or {}
+            return import_max.get_physical_material([block])
+
+    def test_physical_metal_is_opaque(self):
+        metal = self.physical(metalness=1.0, roughness=0.25)
+        self.assertEqual((metal.get('metallic'), metal.get('shinines')), (1.0, 0.75))
+        self.assertEqual((metal.get('opacity', 1.0), metal.get('transmission')), (1.0, 0.0))
+        self.assertEqual(metal.get('glossines'), 0.5)
+        self.assertEqual(metal.get('diffuse'), (0.25, 0.5, 0.75))
+
+    def test_physical_transparency_refracts(self):
+        glass = self.physical(transparency=1.0)
+        self.assertEqual((glass.get('transmission'), glass.get('opacity', 1.0), glass.get('metallic')), (1.0, 1.0, 0.0))
+
+    def test_physical_roughness_may_be_inverted(self):
+        self.assertEqual(self.physical(roughness=0.25, inverted=1).get('shinines'), 0.25)
+        self.assertEqual(self.physical(reflectivity=0.5).get('glossines'), 0.25)
+        self.assertEqual(self.notes(), [])
+        self.physical(maps={4: Node(0x0007), 5: Node(0x0008)}, inverted=1)
+        self.assertEqual(self.notes(), ["the roughness map holds glossiness; it is not inverted",
+                                        "metalness map is not imported"])
+
+    def test_raytrace_glossiness(self):
+        # The antialiasing block holds a quality of 0.5 and a switch in 1 and 2.
+        antialiasing = pblock2((1, 0, 0.5), (2, 4, 0), (3, 0, 0.1), (4, 4, 1))
+        colors = Node(0x0001, [legacy_parameter(14, (1.0, 1.0, 1.0)), legacy_parameter(15, 0.5),
+                               legacy_parameter(16, 0.75), legacy_parameter(17, 0.25)])
+        engine = Node(0x0001, refs=[Node(0x0001, refs=[Node(0x0001)])])
+        with ExitStack() as stack:
+            stub_chunk_access(stack)
+            material = import_max.get_raytrace_material([colors, None, engine, engine, None, antialiasing])
+        self.assertEqual(self.notes(), [])
+        self.assertEqual(material.get('shinines'), 0.75)
+        self.assertIsNone(material.get('metallic'))
+
+    def test_arnold_roughness_is_the_specular_one(self):
+        def socket(name, value):
+            return Node(0x0001, [Node(1, data=name.encode("UTF-16-LE")), Node(3, data=bytes(6) + f32(value))])
+
+        tree = [socket("diffuse_roughness", 0.0), socket("specular_roughness", 0.25), socket("metalness", 1.0)]
+        with ExitStack() as stack:
+            stub_chunk_access(stack)
+            material = import_max.get_standard_surface([None, Node(0x0002, refs=tree)])
+        self.assertEqual((material.get('shinines'), material.get('metallic')), (0.75, 1.0))
+
+    def test_nodes(self):
+        material = import_max.Material()
+        for key, value in {'shinines': 0.75, 'metallic': 1.0, 'transmission': 0.5}.items():
+            material.set(key, value)
+        obj = bpy.data.objects.new("ball", bpy.data.meshes.new("ball"))
+        self.addCleanup(bpy.data.meshes.remove, obj.data)
+        target = bpy.data.materials.new("ball")
+        self.addCleanup(bpy.data.materials.remove, target)
+        import_max.build_material(None, obj, target, material)
+        inputs = next(node for node in target.node_tree.nodes if node.type == 'BSDF_PRINCIPLED').inputs
+        self.assertEqual([inputs[name].default_value for name in ('Roughness', 'Metallic', 'Transmission Weight', 'Alpha')],
+                         [0.25, 1.0, 0.5, 1.0])
+
+
 class EmissionTests(unittest.TestCase):
     """Self-illumination needs its switch, amount and color, not the color alone."""
 
@@ -1968,6 +2079,9 @@ class EmissionTests(unittest.TestCase):
         return material.get('emissive'), material.get('emission_strength'), bool(material.get('emission_from_base'))
 
     def standard(self, shader, parameters, mask=0, maps=None):
+        glossiness = import_max.GLOSSINESS_IDS[shader]
+        if glossiness not in {parameter[0] for parameter in parameters}:
+            parameters = (*parameters, (glossiness, 6, 0.1))
         texmaps = Node(0x0005, [Node(import_max.TEXMAP_ENABLED, data=u32(mask))], guid=import_max.LEGACY_TEXMAPS,
                        keyed=maps or {})
         extended = pblock2((1, 6, 1.0), (2, 2, self.GRAY), (5, 6, 0.0), (6, 0, 1.5))
