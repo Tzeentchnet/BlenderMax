@@ -118,14 +118,20 @@ texture discovery, and researcher-facing format documentation.
   its saved strength times the bump amount. A Checker texmap becomes a
   Checker Texture with its two colors and UV tiling.
 - A plain Bitmap in a Standard material's bump slot is a height map: it
-  drives a Bump node scaled by the slot's bump amount. Maps switched off in
-  the material are skipped.
+  drives a Bump node scaled by the slot's bump amount.
+- Specular level, glossiness, metalness, self-illumination, and opacity maps of
+  Standard materials in the slot order of each shader, mixed with the value by
+  the slot's amount, through the alpha or the brightness of the image as the
+  Bitmap is set. Roughness, metalness, emission weight, and cutout maps of
+  Physical materials follow the Bitmap too. Maps switched off in either material
+  are skipped.
 - Bitmap placement in Standard materials: UV offset, tiling, W rotation, tile
   and mirror flags, and the map channel the Bitmap reads, as a UV Map and
-  Mapping node in front of each diffuse, gloss, opacity, normal and bump image.
+  Mapping node in front of each image.
 - Scripted materials imported through their delegate material, including
   the Halo `BM!` material and the Halo Wars `!Phoenix Material`, whose
-  normal, gloss and opacity paths are read from its parameter block.
+  diffuse, normal, gloss, opacity and emissive paths are read from its parameter
+  block.
 - Multi/Sub-Object materials with preserved reference holes, sparse
   material-ID tables, and wrap-around of out-of-range dense IDs.
 - External texture lookup beside the MAX file, from an explicit texture root,
@@ -254,6 +260,10 @@ Get-ChildItem tests\test_*.py | ForEach-Object {
 & "D:\Blender Foundation\Blender 5.2\blender.exe" -c extension validate `
   dist\blender_3dsmax-2.4.0.zip
 ```
+
+To raise the version, change it in `source\blender_manifest.toml`,
+`source\__init__.py`, this file and `docs\coverage.md`.
+`tests\test_registration.py` fails while they differ.
 
 `tools\inspect_max.py` can dump bounded scene-node, geometry, modifier, and
 controller evidence for format research:

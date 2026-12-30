@@ -200,6 +200,11 @@ of values, and `build_material()` sets up a Principled BSDF from them:
 | Self-illumination color and its map, or amount of the diffuse color and its map | Emission Color and Emission Strength |
 | Normal map, or bump map | Normal, through a Normal Map or Bump node |
 
+A map of a number, such as the opacity, gives the alpha or the brightness of its
+image, as its Bitmap is set. In a Standard material the amount of the map mixes it
+with the value, through a Math node, or a Mix node for a self-illumination color.
+Maps that are switched off in a Standard or Physical material are left out.
+
 A Multi/Sub-Object material becomes one slot per sub-material. Material names get
 the name of their base-color image added, and equal materials are shared between
 the objects of one import. Materials already in the `.blend` file are never
@@ -223,7 +228,8 @@ looks for each image in this order and takes the first match:
 
 A file used for color and for a value, such as a base color image that is also a
 specular level map, becomes two images in Blender, because the color space belongs
-to the image. Reading only the alpha needs no second one.
+to the image. Reading only the alpha needs no second one, and neither does a
+self-illumination map, whose brightness is read as a color.
 
 XRef source scenes are found the same way.
 
@@ -313,7 +319,7 @@ These are useful in scripts, or to find imported data again:
 
 | Module | Contains |
 |---|---|
-| [`source/__init__.py`](../source/__init__.py) | Operator, options, preference, drag and drop |
+| [`source/__init__.py`](../source/__init__.py) | Operator, options, preference, drag and drop, reloading of the other modules |
 | [`source/import_max.py`](../source/import_max.py) | Container, chunks, classes, nodes, meshes, stack evaluation, materials, XRefs, scene assembly |
 | [`source/max_animation.py`](../source/max_animation.py) | Controllers, key layouts, curve evaluation, Actions |
 | [`source/max_editpoly.py`](../source/max_editpoly.py) | Replay of an Edit Poly modifier's saved operations |
@@ -327,6 +333,6 @@ These are useful in scripts, or to find imported data again:
 | [`source/max_spline_render.py`](../source/max_spline_render.py) | Meshes of renderable splines |
 | [`source/max_splines.py`](../source/max_splines.py) | Spline sampling, Lathe, Extrude, Bevel |
 | [`source/max_sweep.py`](../source/max_sweep.py) | Sweep |
-| [`source/max_texmaps.py`](../source/max_texmaps.py) | RGB Tint, Normal Bump, Checker, bitmap placement, bump |
+| [`source/max_texmaps.py`](../source/max_texmaps.py) | RGB Tint, Normal Bump, Checker, bitmap placement, the channel of a Bitmap, and the nodes for these, bump, and maps of a number or a color |
 | [`source/max_uvwmap.py`](../source/max_uvwmap.py) | UVW Map projections |
 | [`source/max_xref.py`](../source/max_xref.py) | XRef records |

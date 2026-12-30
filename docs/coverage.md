@@ -135,7 +135,7 @@ vertices, edges or faces.
 | Raytrace, Arch & Design | Partly | Colors and values without images. The transparency of Raytrace is not read |
 | Multi/Sub-Object | Yes | Sparse IDs included |
 | V-Ray 2-Sided, Shellac, Corona Layered | Partly | Each inner material becomes a slot of its own. They are not mixed |
-| Scripted materials (such as Halo's `BM!` and `!Phoenix Material`) | Partly | The standard material inside them. The diffuse, normal, gloss, opacity and emissive images of `!Phoenix Material` fill in what is missing there |
+| Scripted materials (such as Halo's `BM!` and `!Phoenix Material`) | Partly | The standard material inside them. The diffuse, normal, gloss and opacity images of `!Phoenix Material` fill in what is missing there, and its emissive image replaces the self-illumination |
 | Shell Material, Blend, Composite, Advanced Lighting Override, mental ray, DirectX Shader and others | No | The object gets no material. Inside a Multi/Sub-Object the slot holds a `BlenderMax Missing Material` |
 
 Highlights, roughness and metalness have these limits:
@@ -158,7 +158,9 @@ Highlights, roughness and metalness have these limits:
   its map are converted.
 - V-Ray, Corona and Corona Skin maps in the glossiness slot are inverted into a
   roughness, as the value is. No local scene has an image there, so this is not
-  checked, and neither is V-Ray's option to use roughness instead.
+  checked, and neither is V-Ray's option to use roughness instead. Which of
+  V-Ray's maps is the glossiness and which the reflection is not confirmed either,
+  so the two images may be swapped.
 - The transparency of a Physical material becomes Transmission, so glass
   refracts and keeps its reflections. Only the cutout map makes a surface vanish.
 - Glossiness is taken as one minus roughness. The look of a highlight has not
@@ -192,8 +194,9 @@ A self-illumination map works like the setting it belongs to:
   otherwise all of it. The luminance and the V-Ray multiplier still apply.
 - The brightness is read as a color, not as a plain value, because it is light.
   Middle gray in the image is a strength of about 0.2.
-- If the image is missing, or the map is not a Bitmap, the material does not glow.
-  The report says so.
+- If the map is not a Bitmap, the material does not glow. A missing image counts as
+  black, so only what the amount of the map leaves of the value glows. The report
+  names both.
 - In many Halo Wars scenes the standard material inside a `!Phoenix Material` has
   its opacity image in the self-illumination slot. That is not taken as a glow.
 

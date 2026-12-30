@@ -153,7 +153,11 @@ Before implementing a new class or chunk:
 9. Report what the decoder leaves out with `note()` from
    [`source/max_report.py`](../source/max_report.py), so the loss appears in the
    import report.
-10. Run every test suite (see
+10. If the decoder gets a module of its own, add it to the import and the reload
+    list in [`source/__init__.py`](../source/__init__.py), after the modules it
+    imports from, and to
+    [where the code lives](how-import-works.md#where-the-code-lives).
+11. Run every test suite (see
     [development checks](../README.md#development-checks)) and update
     [what is and is not imported](coverage.md).
 

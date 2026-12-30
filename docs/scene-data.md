@@ -1785,6 +1785,9 @@ losses that are not reported, see [what is and is not imported](coverage.md).
   other shape modifiers (Edit Spline without a Lathe, Extrude, Bevel or
   Sweep above it, Cap Holes, mesh modifiers that convert a shape).
 - Skin, Physique or Morpher on an XRef source object.
+- Animated material values, the Multi-Layer shader, where a 3ds Max 3 Bitmap keeps
+  the channel it gives a number slot, which reference of a V-Ray material holds
+  which map, and the level of Corona's self-illumination.
 - Exact renderer-material parity, and the material classes without a decoder
   listed under [Scripted materials](#scripted-materials).
 - Procedural textures other than Checker, Bitmap U/V angles and
