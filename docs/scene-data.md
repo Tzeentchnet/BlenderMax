@@ -1526,10 +1526,12 @@ The other materials:
 | CoronaMtl | Child 8 of the first block: color. The level is **unknown** | **Unverified**; no sample |
 
 Parameters 150 to 170 of a Physical material switch its maps in references 0 to 20
-on. **Observed** on 177 materials: they are 0 or 1, and the 21 maps in the
-references are the 21 generic maps in the order of the documented properties.
+on, and 180 to 183 those in 21 (bump), 22 (coat bump), 23 (displacement) and 24
+(cutout). **Observed** on 177 materials: they are 0 or 1, and their numbers fit the
+21 generic and 4 special maps in the order of the documented properties. The
+amounts 230 to 232 of bump, coat bump and displacement follow the same order.
 **Unverified**: that a map replaces its value and does not multiply it. No sample
-has a metalness or emission map.
+has a metalness or emission map, or an image in the roughness slot.
 
 BlenderMax divides the Physical luminance by 1500, the default Physical Scale of
 3ds Max's exposure controls, which is the luminance of 100% self-illumination.

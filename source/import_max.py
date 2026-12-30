@@ -1814,14 +1814,17 @@ def get_standard_material(refs):
     return material
 
 
-def set_metalness_map(material, found):
-    """Let a map, given as for ``set_emission_maps``, replace the metalness."""
+def set_value_map(material, key, found, label, value_key, full=1.0):
+    """Let a map, given as for ``set_emission_maps``, replace a number.
+
+    ``full`` is the number for a map that is 1 everywhere.
+    """
     if found is None:
         return
     if found[0] is None:
-        note("Material", "metalness map is not imported; the value is used")
-    elif not set_number_map(material, 'metalmap', *found):
-        material.set('metallic', 1.0)
+        note("Material", "%s map is not imported; the value is used" % label)
+    elif not set_number_map(material, key, *found):
+        material.set(value_key, full)
 
 
 def get_arnold_path(chunk):
@@ -1912,7 +1915,7 @@ def get_standard_surface(arnold):
                         normalmap = get_texmap(mtldata[0])
                         if normalmap:
                             material.set('normalmap', normalmap)
-            set_metalness_map(material, maps.get("metalness.shader"))
+            set_value_map(material, 'metalmap', maps.get("metalness.shader"), "metalness", 'metallic')
             weight_map, color_map = maps.get("emission.shader"), maps.get("emission_color.shader")
             if weight_map is not None:
                 material.set("emission_strength", 1.0)
@@ -1927,17 +1930,20 @@ def get_standard_surface(arnold):
 # and the map slots of the weight and the color.
 PHYS_EMISSION, PHYS_EMIT_COLOR, PHYS_EMIT_LUMINANCE, PHYS_EMIT_KELVIN = 50, 51, 52, 54
 PHYS_EMISSION_MAPS = (16, 17)
-# The switch of map n is parameter 150 + n, for the maps 0-20.
-PHYS_MAP_ON = 150
 # The default luminance, which is also the luminance 3ds Max gives to 100%
 # self-illumination (the "Physical Scale" of its exposure controls).
 PHYS_UNIT_LUMINANCE = 1500.0
 
 
+def is_physical_map_on(values, slot):
+    """The switch of a map: 150-170 for the generic maps 0-20, 180-183 for the special maps 21-24."""
+    return values.get(slot + (150 if slot <= 20 else 159), 1) != 0
+
+
 def get_physical_map(values, textures, slot):
     """``get_map_image`` of a map slot, or None when it is empty or switched off."""
     texmap = textures.get(slot)
-    return get_map_image(texmap) if texmap is not None and values.get(PHYS_MAP_ON + slot, 1) else None
+    return get_map_image(texmap) if texmap is not None and is_physical_map_on(values, slot) else None
 
 
 def set_physical_emission(material, block, textures):
@@ -1958,21 +1964,25 @@ def set_physical_emission(material, block, textures):
 
 
 # Physical Material: reflectivity, roughness and its "inverted" switch,
-# metalness and transparency, and the map slot of metalness.
+# metalness and transparency, and the map slots of roughness, metalness and cutout.
 PHYS_REFLECTIVITY, PHYS_ROUGHNESS, PHYS_ROUGHNESS_INV, PHYS_METALNESS, PHYS_TRANSPARENCY = 3, 4, 5, 6, 30
-PHYS_METALNESS_MAP = 5
+PHYS_ROUGHNESS_MAP, PHYS_METALNESS_MAP, PHYS_CUTOUT_MAP = 4, 5, 24
 
 
 def set_physical_surface(material, block, textures):
     """Roughness, metalness, reflectivity and transparency of a Physical Material."""
     values = max_texmaps.paramblock2_params(block)
     roughness = values.get(PHYS_ROUGHNESS, 0.0)
-    if values.get(PHYS_ROUGHNESS_INV):
+    inverted = bool(values.get(PHYS_ROUGHNESS_INV))
+    if inverted:
         roughness = 1.0 - roughness
         material.set('shinmap_inverted', True)
     material.set('shinines', 1.0 - roughness)
+    set_value_map(material, 'shinmap', get_physical_map(values, textures, PHYS_ROUGHNESS_MAP),
+                  "roughness", 'shinines', full=float(inverted))
     material.set('metallic', values.get(PHYS_METALNESS, 0.0))
-    set_metalness_map(material, get_physical_map(values, textures, PHYS_METALNESS_MAP))
+    set_value_map(material, 'metalmap', get_physical_map(values, textures, PHYS_METALNESS_MAP),
+                  "metalness", 'metallic')
     # Full reflectivity is the plain Fresnel reflection, 0.5 in Blender.
     material.set('glossines', 0.5 * values.get(PHYS_REFLECTIVITY, 1.0))
     # Transparency refracts, so it is no opacity; that comes from the cutout map.
@@ -1985,8 +1995,11 @@ def get_physical_material(phys):
         colors = phys[0]
         material = Material()
         textures = get_reference(colors)
+        values = max_texmaps.paramblock2_params(colors)
 
         def read_map(index):
+            if not is_physical_map_on(values, index):
+                return None
             try:
                 return get_bitmap(textures.get(index))
             except Exception as exc:
@@ -1994,7 +2007,7 @@ def get_physical_material(phys):
                 note("Material", "PhysicalMtl map %d could not be read: %s" % (index, exc))
                 return None
 
-        bitmap, glossmap, shinmap, normalmap, transmap = map(read_map, (1, 2, 4, 21, 24))
+        bitmap, glossmap, normalmap, transmap = map(read_map, (1, 2, 21, PHYS_CUTOUT_MAP))
         material.set('diffuse', get_rgb(colors, 0x02))
         material.set('specular', get_rgb(colors, 0x0A))
         set_physical_surface(material, colors, textures)
@@ -2003,10 +2016,8 @@ def get_physical_material(phys):
             material.set('bitmap', bitmap)
         if (glossmap is not None):
             material.set('glossmap', glossmap)
-        if (shinmap is not None):
-            material.set('shinmap', shinmap)
         if (transmap is not None):
-            cutout = texmap_info(textures.get(24))
+            cutout = texmap_info(textures.get(PHYS_CUTOUT_MAP))
             set_number_map(material, 'transmap', transmap, cutout and cutout.mono)
         if (normalmap is not None):
             material.set('normalmap', normalmap)

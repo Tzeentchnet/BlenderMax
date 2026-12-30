@@ -150,9 +150,10 @@ Highlights, roughness and metalness have these limits:
   replaces the value by its amount. The alpha of the image is used where the
   Bitmap is set to it. A map other than a Bitmap is left out, and the report says
   so.
-- A metalness map of a Physical or Arnold material replaces the value. No local
-  scene has one, so this is not checked against a file. Metalness maps of V-Ray
-  and Corona are not read, without a note.
+- Roughness and metalness maps of a Physical or Arnold material replace the value.
+  No local scene has an image there, so this is not checked against a file.
+  Metalness maps of V-Ray and Corona are not read, without a note.
+- Maps that are switched off in a Physical or Standard material are left out.
 - When a Physical material has its roughness switched to glossiness, the value and
   its map are converted.
 - V-Ray, Corona and Corona Skin maps in the glossiness slot are inverted into a
@@ -202,7 +203,7 @@ scene can look brighter than in 3ds Max.
 
 | Texture | Status | Details |
 |---|---|---|
-| Bitmap | Yes | Including UDIM sets and paths from the asset table. Cropping and output settings are ignored. The mono channel and alpha source count for the metalness, specular level, glossiness, self-illumination and opacity of Standard materials and the metalness, emission weight and cutout of Physical ones only |
+| Bitmap | Yes | Including UDIM sets and paths from the asset table. Cropping and output settings are ignored. The mono channel and alpha source count for the metalness, specular level, glossiness, self-illumination and opacity of Standard materials and the roughness, metalness, emission weight and cutout of Physical ones only |
 | Slots of a Standard material | Partly | Diffuse, metalness, specular level, glossiness, self-illumination, opacity and bump, in the order of each shader. Not ambient, specular color, filter, reflection, refraction and displacement |
 | Tiling, offset, W angle, mirror, mapping channel | Partly | Standard materials only. Not U and V angles, environment or planar mapping. Tiling or mirroring on one axis is applied to both |
 | RGB Tint, Normal Bump | Partly | Standard materials only. No channel mixing, flips or second bump map |

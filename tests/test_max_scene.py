@@ -2139,6 +2139,28 @@ class SurfaceTests(unittest.TestCase):
             self.assertEqual([material.get('transmap'), material.get('transmap_alpha')], expected)
             self.assertEqual(material.get('opacity', 1.0), 1.0)
 
+    def test_physical_maps_can_be_switched_off(self):
+        keys = {1: 'bitmap', 2: 'glossmap', 4: 'shinmap', 5: 'metalmap', 16: 'glowmap', 17: 'emitmap', 21: 'normalmap',
+                24: 'transmap'}
+        # The special maps 21-24 have their switches after a gap.
+        switches = {1: 151, 2: 152, 4: 154, 5: 155, 16: 166, 17: 167, 21: 180, 24: 183}
+
+        def maps(*off):
+            block = pblock2((2, 23, (0.25, 0.5, 0.75, 1.0)), (10, 23, (1.0, 1.0, 1.0, 1.0)), (50, 0, 1.0),
+                            *((switch, 4, int(switch not in off)) for switch in switches.values()))
+            block.keyed = {slot: Node(0x0007, data="%d.tga" % slot) for slot in keys}
+            with ExitStack() as stack:
+                stub_chunk_access(stack)
+                stack.enter_context(patch.object(import_max, "get_bitmap", side_effect=lambda chunk: chunk and chunk.data))
+                material = import_max.get_physical_material([block])
+            return {slot: material.get(key) for slot, key in keys.items()}
+
+        every = {slot: "%d.tga" % slot for slot in keys}
+        self.assertEqual(maps(), every)
+        for slot, switch in switches.items():
+            self.assertEqual(maps(switch), {**every, slot: None})
+        self.assertEqual(self.notes(), [])
+
     def test_only_strauss_is_metallic(self):
         # Parameter 5 of the extended block is the opacity falloff.
         self.assertIsNone(self.standard(import_max.SHADER_BLINN, (1, 2, self.GRAY), (10, 6, 0.25)).get('metallic'))
@@ -2190,6 +2212,26 @@ class SurfaceTests(unittest.TestCase):
         self.assertIsNone(self.physical(roughness=0.25).get('shinmap_inverted'))
         self.assertTrue(self.physical(maps={5: Node(0x0008)}, inverted=1).get('shinmap_inverted'))
         self.assertEqual(self.notes(), ["metalness map is not imported; the value is used"])
+
+    def test_physical_roughness_map(self):
+        def roughness(found, inverted=0):
+            material = import_max.Material()
+            with ExitStack() as stack:
+                stub_chunk_access(stack)
+                stack.enter_context(patch.object(import_max, "get_map_image", return_value=found))
+                import_max.set_physical_surface(material, pblock2((4, 0, 0.25), (5, 4, inverted)), {4: Node(0x0007)})
+            return [material.get(key) for key in ('shinmap', 'shinmap_alpha', 'shinmap_inverted', 'shinines')]
+
+        self.assertEqual(roughness(("rough.tga", "BRIGHTNESS")), ["rough.tga", False, None, 0.75])
+        self.assertEqual(roughness(("rough.tga", "ALPHA"), inverted=1), ["rough.tga", True, True, 0.25])
+        # Not every image tells its channel.
+        self.assertEqual(roughness(("rough.tga", None)), ["rough.tga", None, None, 0.75])
+        # 1 everywhere is fully rough, or fully glossy with the switch.
+        self.assertEqual(roughness(("rough.tga", "OPAQUE")), [None, None, None, 0.0])
+        self.assertEqual(roughness(("rough.tga", "OPAQUE"), inverted=1), [None, None, True, 1.0])
+        self.assertEqual(self.notes(), [])
+        self.assertEqual(roughness((None, None)), [None, None, None, 0.75])
+        self.assertEqual(self.notes(), ["roughness map is not imported; the value is used"])
 
     def test_physical_metalness_map(self):
         def metalness(found, switch=1):
