@@ -3721,19 +3721,24 @@ def shape_polylines(base, shape=None):
     return max_splines.sample_splines(curves, steps, optimize)
 
 
-def shape_render_settings(source):
-    """Renderer settings of a shape with Enable In Renderer on, else None.
-
-    Raises ValueError when the shape is renderable but its section cannot
-    be read.
-    """
+def shape_render_values(source):
+    """Values of a shape's rendering ParamBlock, or None."""
     if get_guid(source) not in SHAPE_TYPES or get_guid(source) == max_scene_objects.TEXT:
         return None
     refs = get_references(source)
     block = refs[max_spline_render.RENDER_PARAMS_REF] if refs else None
     if block is None or get_guid(block) != LEGACY_PARAMBLOCK:
         return None
-    return max_spline_render.render_settings(get_paramblock_values(block))
+    return get_paramblock_values(block)
+
+
+def shape_render_settings(source):
+    """Renderer settings of a shape with Enable In Renderer on, else None.
+
+    Raises ValueError when the shape is renderable but its section cannot
+    be read.
+    """
+    return max_spline_render.render_settings(shape_render_values(source))
 
 
 def is_render_spline(source):
@@ -3766,11 +3771,11 @@ def create_render_spline(context, settings, node, source, mat):
     return create_shape(context, settings, node, mesh, mat)
 
 
-def spline_generator(stack, base):
-    """Stack index of a Lathe, Extrude, Bevel or Sweep on a shape, or None.
+def lowest_shape_modifier(stack, base, classes):
+    """Stack index of the lowest modifier on a shape if it is in ``classes``, or None.
 
-    The generator must be the lowest modifier other than Edit Spline, whose
-    saved shape (see ``edited_shape``) then replaces the base shape.
+    Edit Spline does not count: its saved shape (see ``edited_shape``) takes
+    the place of the base shape.
     """
     uid = get_guid(base) if base is not None else None
     if uid not in SHAPE_TYPES or uid == max_scene_objects.TEXT or get_super_id(base) != 0x40:
@@ -3780,8 +3785,26 @@ def spline_generator(stack, base):
             uid = get_guid(stack[index])
             if uid == EDIT_SPLINE:
                 continue
-            return index if uid in max_splines.GENERATORS or uid == max_sweep.SWEEP else None
+            return index if uid in classes else None
     return None
+
+
+def spline_generator(stack, base):
+    """Stack index of a Lathe, Extrude, Bevel or Sweep on a shape, or None."""
+    return lowest_shape_modifier(stack, base, {*max_splines.GENERATORS, max_sweep.SWEEP})
+
+
+# Modifiers that work on meshes: 3ds Max fills a shape below them.
+SHAPE_FILLERS = {max_editpoly.EDIT_POLY, max_modifiers.SHELL}
+
+
+def shape_filler(stack, base):
+    """Stack index of a Shell or Edit Poly on a shape, or None.
+
+    A shape with Enable In Renderer on is left to ``create_render_spline``.
+    """
+    index = lowest_shape_modifier(stack, base, SHAPE_FILLERS)
+    return None if index is None or is_render_spline(base) else index
 
 
 def edited_shape(stack, mod_apps, generator):
@@ -3891,6 +3914,31 @@ def create_spline_mesh(context, settings, node, base, modifier, mod_app, mat, ed
     except (ValueError, TypeError, IndexError, np.linalg.LinAlgError) as exc:
         note("Modifier", "%s not applied: %s" % (get_cls_name(modifier).strip("'"), exc))
         return []
+    return create_generated_mesh(context, settings, node, mat, vertices, faces, materials, smoothing)
+
+
+def create_filled_shape(context, settings, node, base, mat, edits):
+    """A mesh object that fills a shape below a Shell or Edit Poly; [] if refused.
+
+    ``edits`` is (stack, mod_apps, index of that modifier), to find an Edit
+    Spline's saved shape below it.
+    """
+    try:
+        if max_spline_render.shown_as_mesh(shape_render_values(base)):
+            raise ValueError("Enable In Viewport gives its modifiers a swept mesh")
+        polylines = shape_polylines(base, edited_shape(*edits))
+        filled = max_splines.fill_mesh(polylines)
+    except (ValueError, TypeError, IndexError) as exc:
+        note("Shape", "not turned into a mesh: %s" % exc)
+        return []
+    open_count = sum(not closed for _, _, closed in polylines)
+    if open_count:
+        note("Shape", "%d open spline(s) left out of the filled mesh" % open_count)
+    return create_generated_mesh(context, settings, node, mat, *filled)
+
+
+def create_generated_mesh(context, settings, node, mat, vertices, faces, materials, smoothing):
+    """A mesh object from the arrays ``max_splines`` and ``max_sweep`` return."""
     mesh = Mesh3d()
     mesh.verts = vertices.astype(np.float32).ravel()
     mesh.faces = faces
@@ -4924,9 +4972,10 @@ def evaluate_stack(obj, stack, mod_apps, uv_enabled, node_name=None, generated=N
     A caller's ``used`` set is filled as modifiers are applied, so it is right
     even when a modifier raises.
 
-    ``generated`` is the index of a Lathe, Extrude or Bevel that already
-    built obj's mesh from a shape: evaluation continues above it, with the
-    stack's shape but neither MAX's vertex nor face order.
+    ``generated`` is the index of the modifier obj's mesh was built from: a
+    Lathe, Extrude, Bevel or Sweep, or the Edit Spline whose shape was filled
+    (``len(stack)`` when that was the base shape). Evaluation continues above
+    it, with the stack's shape but neither MAX's vertex nor face order.
 
     Modifiers are reproduced only while the mesh still equals the stack's
     state at that point; after any modifier that is not evaluated,
@@ -4950,7 +4999,8 @@ def evaluate_stack(obj, stack, mod_apps, uv_enabled, node_name=None, generated=N
     selection = mesh_selections.get(pointer, WHOLE_OBJECT)
     first = len(stack) - 1
     if generated is not None:
-        used.add(generated)
+        if generated < len(stack):
+            used.add(generated)
         first = generated - 1
         ordered = faces_ordered = False
         reordered = True
@@ -5277,6 +5327,14 @@ def create_shell(context, settings, node, shell, mat, mtx):
                                          (stack, mod_apps, generator))
             if not created:
                 generator = None
+        else:
+            # A Shell or Edit Poly works on the filled shape and is evaluated
+            # below, so the mesh stands for the stack up to the one beneath it.
+            filler = shape_filler(stack, msh)
+            if filler is not None:
+                created = create_filled_shape(context, settings, node, msh, mat, (stack, mod_apps, filler))
+                if created:
+                    generator = filler + 1
         if generator is None:
             object_list.clear()
             if (get_guid(msh) in {0x10, 0x14, 0x19} and 'PRIMITIVE' in settings[1] and not msh.get_first(0x08FE)

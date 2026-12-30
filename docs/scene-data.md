@@ -1101,6 +1101,32 @@ saved no shape`. The sub-object records are not read, so a saved shape that
 is stale (the base changed after the edit and was not re-evaluated) would be
 used as saved.
 
+### Shapes below mesh modifiers
+
+A modifier that works on meshes makes 3ds Max turn the shape below it into
+one. Nothing of that mesh is saved, but an Edit Poly saves the element counts
+of its result and the size of each selection. They show two cases:
+
+- **Enable In Viewport off** (flag 8 of the [rendering
+  block](#renderable-splines)): the closed splines are filled, one face per
+  outline, with the points of the interpolated spline as vertices. This is
+  **observed**: an Edit Poly without edits on a Circle saves 28 vertices, 28
+  edges and 1 face, and the first edits on two closed Lines select from 10
+  and 62 elements, their number of points.
+- **Enable In Viewport on**: the modifier gets the swept mesh, even with
+  Enable In Renderer off. This is **observed** on two shapes made of open
+  splines. For one with 38 points and 18 sides, Edit Poly saves 684 vertices,
+  1,320 edges and 642 faces: the tube, plus two faces at each open end.
+
+BlenderMax fills a shape when a Shell or Edit Poly is its lowest modifier
+other than Edit Spline, whose saved shape is then used. The faces look along
+local +Z and get material ID 1 and no smoothing group. The direction is
+**inferred** from a screenshot of a 3ds Max 2026 scene, where a Shell on a
+Rectangle rises to +Z. Splines inside others are holes, which makes the faces
+triangles. The vertex order is **unknown**, so no edit of the Edit Poly is
+replayed. The swept mesh of the second case is not built: the shape stays a
+curve, and the report says so.
+
 ### Edit Normals local data
 
 The Edit Normals modifier has one parameter-block reference. Its per-node
@@ -1782,8 +1808,10 @@ losses that are not reported, see [what is and is not imported](coverage.md).
 - Lathe, Extrude and Bevel mapping coordinates, shape material IDs, Bevel's
   curved sides and keep-lines-from-crossing, and MAX's exact patch
   tessellation; Sweep sections other than an unrotated built-in Cylinder;
-  other shape modifiers (Edit Spline without a Lathe, Extrude, Bevel or
-  Sweep above it, Cap Holes, mesh modifiers that convert a shape).
+  other shape modifiers (Edit Spline without a Lathe, Extrude, Bevel, Sweep,
+  Shell or Edit Poly above it, Cap Holes, mesh modifiers other than Shell and
+  Edit Poly that convert a shape), and the swept mesh a shape with Enable In
+  Viewport hands to its modifiers.
 - Skin, Physique or Morpher on an XRef source object.
 - Animated material values, the Multi-Layer shader, where a 3ds Max 3 Bitmap keeps
   the channel it gives a number slot, which reference of a V-Ray material holds

@@ -84,6 +84,7 @@ last column says. **Partly** means you get something usable that differs from
 |---|---|---|
 | Line, Editable Spline, Circle, Ellipse, Rectangle, NGon, Star, Donut | Yes | Curves. A shape without saved knots is rebuilt from its settings, without the NGon's and Star's corner rounding, the Star's distortion or a second Ellipse outline |
 | Enable In Renderer | Partly | A mesh, without real-world map size, material IDs per segment or the end caps of 3ds Max 2022 and later. A modifier between the shape and the render mesh is ignored |
+| Shape below a Shell or Edit Poly | Partly | A mesh: closed splines are filled, with splines inside them as holes. Open splines are left out, and a shape with nothing but open splines stays a curve. So does a shape with Enable In Viewport on but Enable In Renderer off, which 3ds Max turns into a tube. Other modifiers that need a mesh, such as Edit Mesh, UVW Map or Symmetry, leave the curve as it is |
 | Text, TextPlus | Partly | Text objects with the string, plus the size and font name of a Text. Font, layout, kerning and extrusion are Blender's defaults |
 | Helix, Arc, Section and other shapes | No | Skipped with a note |
 
@@ -96,7 +97,7 @@ it that needs the exact mesh is then left out too (see
 | | Status | Details |
 |---|---|---|
 | Edit Mesh | Partly | On Editable Mesh and Box. Moves, deletions, rebuilt faces and smoothing. Files with the later layout also give created vertices and faces, and material IDs. Not read: created geometry, material IDs and mapping edits in the 3ds Max 3 layout, and mapping edits of existing faces. On an Editable Poly only vertex moves of the later layout are applied. Not applied above a mesh made by Lathe, Extrude, Bevel or Sweep |
-| Edit Poly | Partly | Only when every operation in its history is a vertex move, a vertex or face deletion, a flip, Connect between vertices, a material ID or a smoothing group. On Editable Poly, Box, ChamferBox and ChamferCyl. On an Editable Mesh, edits to selected faces are left out, because 3ds Max joins its triangles into polygons first. See [the operations](scene-data.md#edit-poly-modifier) |
+| Edit Poly | Partly | Only when every operation in its history is a vertex move, a vertex or face deletion, a flip, Connect between vertices, a material ID or a smoothing group. On Editable Poly, Box, ChamferBox and ChamferCyl. On a shape the filled face is imported, but none of the edits. On an Editable Mesh, edits to selected faces are left out, because 3ds Max joins its triangles into polygons first. See [the operations](scene-data.md#edit-poly-modifier) |
 | UVW Map | Partly | Planar, box and cylindrical. Not spherical, shrink wrap or face. The result always goes to mapping channel 1 |
 | Unwrap UVW | Partly | Triangles only, when its faces match the mesh or the face selection below it. Not above Mirror, Symmetry or a live modifier, and not on primitives other than Box |
 | XForm | Partly | Not with a moved gizmo center |
@@ -104,10 +105,10 @@ it that needs the exact mesh is then left out too (see
 | Mirror | Partly | Along one axis, not two |
 | Symmetry | Yes | Above a live modifier it becomes a Mirror modifier |
 | TurboSmooth, MeshSmooth, Use NURMS Subdivision | Partly | Subdivision Surface, at most 3 levels in the viewport and 5 in renders. Classic and Quad Output become Catmull-Clark; MeshSmooth's smoothness and separation are ignored. Separation by material does nothing when the object has a single material |
-| Shell | Partly | Solidify with the inner and outer amount. No segments, bevels or edge options |
+| Shell | Partly | Solidify with the inner and outer amount, also on a closed shape. No segments, bevels or edge options |
 | Lathe, Extrude, Bevel | Partly | On shapes, also above Edit Spline. No mapping coordinates or material IDs from the shape. Patch and NURBS output become a mesh, and curved Bevel sides are straight |
 | Sweep | Partly | Only the built-in Cylinder section without offset, angle or mirror. No mapping coordinates |
-| Edit Spline | Partly | Only below Lathe, Extrude, Bevel or Sweep |
+| Edit Spline | Partly | Only below Lathe, Extrude, Bevel, Sweep, Shell or Edit Poly |
 | Mesh Select, STL-Check | Partly | Mesh Select on vertices or the whole object, STL-Check when it is switched off. Neither changes the mesh |
 | Edit Normals | Partly | Not above a modifier that changes the faces |
 | Everything else | No | Among them Bend, Taper, Noise, Displace, FFD, Push, Flex, Slice, Tessellate, Cap Holes, Turn to Poly, UVW XForm, VertexPaint, Projection, MultiRes, Path Deform and all plug-in modifiers |

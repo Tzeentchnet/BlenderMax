@@ -26,7 +26,7 @@ REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 if str(REPOSITORY_ROOT) not in sys.path:
     sys.path.insert(0, str(REPOSITORY_ROOT))
 
-from source import import_max, max_editpoly as ep, max_modifiers, max_splines  # noqa: E402
+from source import import_max, max_editpoly as ep, max_modifiers, max_scene_objects, max_splines  # noqa: E402
 from source.import_max import Mesh3d, create_shape, evaluate_stack  # noqa: E402
 
 sys.path.insert(0, str(REPOSITORY_ROOT / "tests"))
@@ -546,6 +546,7 @@ def edit_spline_data(splines, steps=(6,), optimize=1):
 
 
 SQUARE = [(0.0, 0.0, 0.0), (2.0, 0.0, 0.0), (2.0, 2.0, 0.0), (0.0, 2.0, 0.0)]
+INNER_SQUARE = [(0.5, 0.5, 0.0), (1.5, 0.5, 0.0), (1.5, 1.5, 0.0), (0.5, 1.5, 0.0)]
 # Profile from the axis (x = 0) out and up: a cup without a rim, drawn in XZ
 # for an axis along Z and in XY for an axis along Y.
 CUP = [(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (1.0, 0.0, 2.0)]
@@ -823,6 +824,39 @@ class SweepTests(unittest.TestCase):
         self.assertIsNone(max_splines.bevel_settings({**values, 10: 0.0, 13: 0.0, 16: 0.0}))
 
 
+class FillTests(unittest.TestCase):
+    def _fill(self, *splines):
+        curves = [([(Vector(point), Vector(point), Vector(point), True) for point in points], closed)
+                  for points, closed in splines]
+        return max_splines.fill_mesh(max_splines.sample_splines(curves, 6, True))
+
+    def test_a_closed_spline_becomes_one_face_up_whichever_way_it_runs(self):
+        for points in (SQUARE, SQUARE[::-1]):
+            vertices, faces, materials, smoothing = self._fill((points, True))
+            self.assertEqual((len(vertices), [len(face) for face in faces]), (4, [4]))
+            self.assertEqual((materials, smoothing), ([0], [0]))
+            mesh = build_mesh((vertices, faces))
+            self.assertAlmostEqual(mesh.polygons[0].normal.z, 1.0)
+
+    def test_a_spline_inside_another_is_a_hole(self):
+        mesh = build_mesh(self._fill((SQUARE, True), (INNER_SQUARE, True)))
+        self.assertEqual(len(mesh.vertices), 8)
+        self.assertAlmostEqual(sum(polygon.area for polygon in mesh.polygons), 3.0, places=5)
+        self.assertTrue(all(polygon.normal.z > 0.99 for polygon in mesh.polygons))
+        self.assertEqual(boundary_edges(mesh), 8)
+
+    def test_open_splines_are_left_out(self):
+        vertices, faces = self._fill((SQUARE, True), (CUP_XY, False))[:2]
+        self.assertEqual((len(vertices), len(faces)), (4, 1))
+        with self.assertRaisesRegex(ValueError, "no closed spline"):
+            self._fill((CUP_XY, False))
+
+    def test_an_upright_spline_is_refused(self):
+        upright = [(x, 0.0, y) for x, y, _ in SQUARE]
+        with self.assertRaisesRegex(ValueError, "upright"):
+            self._fill((upright, True))
+
+
 class SplineStackTests(unittest.TestCase):
     def setUp(self):
         import_max.face_sources.clear()
@@ -930,6 +964,105 @@ class SplineStackTests(unittest.TestCase):
             self.assertEqual(import_max.spline_generator([xform, lathe, edit_spline, edit_spline], shape), 1)
             self.assertIsNone(import_max.spline_generator([lathe, xform, edit_spline], shape))
             self.assertIsNone(import_max.spline_generator([edit_spline], shape))
+
+    def _rectangle(self):
+        return shape_object([spline_chunk(corner_polygon(SQUARE), True)], guid=max_scene_objects.RECTANGLE)
+
+    def _solid(self, inner=0.0, outer=3.0):
+        return Node(0xBF, guid=max_modifiers.SHELL, refs=[pb2_block({0: inner, 1: outer})])
+
+    def _heights(self, obj):
+        """The z range of obj with its Blender modifiers applied."""
+        evaluated = obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
+        zs = [vertex.co.z for vertex in evaluated.data.vertices]
+        return round(min(zs), 5), round(max(zs), 5)
+
+    def test_shell_on_a_rectangle_is_a_box_that_rises_from_it(self):
+        with patch.object(import_max, "note") as note:
+            created = self._shell([self._solid()], self._rectangle())
+        note.assert_not_called()
+        self.assertEqual([obj.type for obj in created], ['MESH'])
+        self.assertEqual((len(created[0].data.vertices), len(created[0].data.polygons)), (4, 1))
+        self.assertEqual([modifier.type for modifier in created[0].modifiers], ['SOLIDIFY'])
+        self.assertEqual(self._heights(created[0]), (0.0, 3.0))
+
+    def test_edit_poly_without_edits_on_a_rectangle_is_a_face(self):
+        with patch.object(import_max, "note") as note:
+            created = self._shell([Node(0x30, guid=ep.EDIT_POLY)], self._rectangle(),
+                                  local={0: [local_data([], (4, 4, 1))]})
+        note.assert_not_called()
+        self.assertEqual([obj.type for obj in created], ['MESH'])
+        self.assertEqual((len(created[0].data.vertices), len(created[0].data.polygons)), (4, 1))
+
+    def test_shell_follows_an_edit_poly_on_a_shape(self):
+        with patch.object(import_max, "note") as note:
+            obj = self._shell([self._solid(), Node(0x30, guid=ep.EDIT_POLY)], self._rectangle(),
+                              local={1: [local_data([], (4, 4, 1))]})[0]
+        note.assert_not_called()
+        self.assertEqual(self._heights(obj), (0.0, 3.0))
+
+    def test_edit_poly_with_edits_leaves_the_plain_face_and_is_reported(self):
+        # Which vertex of the filled shape is MAX's first is not known.
+        offsets = np.zeros((4, 3))
+        offsets[0, 2] = 1.0
+        with patch.object(import_max, "note") as note:
+            obj = self._shell([Node(0x30, guid=ep.EDIT_POLY)], self._rectangle(),
+                              local={0: [local_data([transform(offsets)], (4, 4, 1))]})[0]
+        self.assertEqual(obj.type, 'MESH')
+        self.assertEqual(self._heights(obj), (0.0, 0.0))
+        self.assertIn("not applied: 'Stub'", " ".join(str(call.args[1]) for call in note.call_args_list))
+
+    def test_shell_over_edit_spline_fills_its_saved_shape(self):
+        triangle = edit_spline_data([spline_chunk(corner_polygon(SQUARE[:3]), True)])
+        with patch.object(import_max, "note") as note:
+            obj = self._shell([self._solid(), Node(0x60, guid=import_max.EDIT_SPLINE)], self._rectangle(),
+                              local={1: [triangle]})[0]
+        note.assert_not_called()
+        self.assertEqual((len(obj.data.vertices), len(obj.data.polygons)), (3, 1))
+        self.assertEqual(self._heights(obj), (0.0, 3.0))
+
+    def test_shell_on_an_open_line_keeps_the_curve(self):
+        with patch.object(import_max, "note") as note:
+            created = self._shell([self._solid()], shape_object([spline_chunk(corner_polygon(CUP_XY), False)]))
+        self.assertEqual([obj.type for obj in created], ['CURVE'])
+        reported = " ".join(str(call.args[1]) for call in note.call_args_list)
+        self.assertIn("not turned into a mesh: no closed spline to fill", reported)
+        self.assertIn("not applied: 'Stub'", reported)
+
+    def test_a_shape_shown_as_a_tube_in_the_viewport_is_not_filled(self):
+        # Edit Poly then saves the element counts of the tube, not of a face.
+        for shown, kind in ((0, 'MESH'), (1, 'CURVE')):
+            shape = self._rectangle()
+            shape.refs = [legacy_block({0: 1.0, 1: 12, 2: 0.0, 6: 0, 7: 0, 8: shown, 9: 0, 10: 1})]
+            with patch.object(import_max, "note") as note:
+                created = self._shell([self._solid()], shape)
+            self.assertEqual([obj.type for obj in created], [kind])
+            reported = " ".join(str(call.args[1]) for call in note.call_args_list)
+            self.assertEqual("Enable In Viewport" in reported, bool(shown))
+
+    def test_open_splines_beside_a_filled_one_are_reported(self):
+        shape = shape_object([spline_chunk(corner_polygon(SQUARE), True),
+                              spline_chunk(corner_polygon(CUP_XY), False)])
+        with patch.object(import_max, "note") as note:
+            obj = self._shell([self._solid()], shape)[0]
+        self.assertEqual(len(obj.data.polygons), 1)
+        note.assert_called_once_with("Shape", "1 open spline(s) left out of the filled mesh")
+
+    def test_only_a_mesh_modifier_right_above_the_shape_fills_it(self):
+        shape, solid = self._rectangle(), self._solid()
+        edit_poly = Node(0x30, guid=ep.EDIT_POLY)
+        edit_spline = Node(0x60, guid=import_max.EDIT_SPLINE)
+        xform = Node(0x22, guid=max_modifiers.XFORM)
+        lathe = Node(0xB0, guid=max_splines.LATHE)
+        with ExitStack() as patches:
+            stub_chunks(patches)
+            self.assertEqual(import_max.shape_filler([solid, edit_poly], shape), 1)
+            self.assertEqual(import_max.shape_filler([xform, solid, edit_spline], shape), 1)
+            self.assertIsNone(import_max.shape_filler([solid, xform], shape))
+            self.assertIsNone(import_max.shape_filler([solid, lathe], shape))
+            self.assertIsNone(import_max.shape_filler([solid], Node(0x10, super_id=0x10)))
+            with patch.object(import_max, "is_render_spline", return_value=True):
+                self.assertIsNone(import_max.shape_filler([solid], shape))
 
     def test_unreadable_lathe_keeps_the_shape(self):
         lathe = Node(0xB0, guid=max_splines.LATHE, refs=[Node(0x2005, matrix=AXIS_Y), legacy_block({1: 1})])

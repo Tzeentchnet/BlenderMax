@@ -36,6 +36,7 @@ texture discovery, and researcher-facing format documentation.
 - Lathe, Extrude, and Bevel modifiers on those shapes as meshes, with the
   spline interpolation steps, caps, material IDs and smoothing groups MAX
   generates; modifiers above them are evaluated like on any other mesh.
+- Closed shapes below a Shell or Edit Poly as filled meshes, as in MAX.
 - Sweep modifiers with the built-in Cylinder section as capped tubes along
   the shape's splines, using the section circle's own interpolation.
 - Layers as Blender collections, shared instance meshes for MAX instances,
