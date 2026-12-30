@@ -1623,7 +1623,16 @@ GLOSSINESS_IDS = {
     SHADER_ANISOTROPIC: 7,
     SHADER_TRANSLUCENT: 5,
 }
-DEFAULT_GLOSSINESS = 0.1
+# Strauss has no specular level: its highlight follows from the other two values.
+SPECULAR_LEVEL_IDS = {
+    SHADER_PHONG: 9,
+    SHADER_BLINN: 9,
+    SHADER_METAL: 9,
+    SHADER_OREN_NAYAR_BLINN: 6,
+    SHADER_ANISOTROPIC: 5,
+    SHADER_TRANSLUCENT: 6,
+}
+DEFAULT_GLOSSINESS, DEFAULT_SPECULAR_LEVEL = 0.1, 0.0
 
 # Self-illumination: (use color, amount, color). Strauss has none.
 SELF_ILLUM_IDS = {
@@ -1636,16 +1645,26 @@ SELF_ILLUM_IDS = {
 }
 
 
+def get_shader_fraction(values, index, label, default):
+    """A shader value limited to 0-1; one driven by a controller becomes ``default``."""
+    value = values.get(index)
+    if not isinstance(value, float):
+        note("Material", "animated %s is not imported; the default is used" % label)
+        return default
+    return min(max(value, 0.0), 1.0)
+
+
 def set_standard_gloss(material, shader, parameter):
-    """Glossiness of a Standard material, and the color and metalness of Strauss."""
+    """Highlight of a Standard material, and the color and metalness of Strauss."""
     uid = get_guid(shader)
     values = max_texmaps.paramblock2_params(parameter)
-    glossiness = values.get(GLOSSINESS_IDS.get(uid))
-    if glossiness is None:
-        if uid in GLOSSINESS_IDS:
-            note("Material", "animated glossiness is not imported; the default is used")
-        glossiness = DEFAULT_GLOSSINESS
-    material.set('shinines', min(max(glossiness, 0.0), 1.0))
+    if uid in GLOSSINESS_IDS:
+        material.set('shinines', get_shader_fraction(values, GLOSSINESS_IDS[uid], "glossiness", DEFAULT_GLOSSINESS))
+    else:
+        material.set('shinines', DEFAULT_GLOSSINESS)
+    if uid in SPECULAR_LEVEL_IDS:
+        material.set('glossines', get_shader_fraction(values, SPECULAR_LEVEL_IDS[uid], "specular level",
+                                                      DEFAULT_SPECULAR_LEVEL))
     if uid == SHADER_STRAUSS:
         # 0 color, 1 glossiness, 2 metalness; it has no ambient or specular color.
         material.set('diffuse', values.get(0))
@@ -1707,6 +1726,7 @@ def get_standard_material(refs):
             transmap = texmap_path(trans)
             for key, info in (('bitmap', diffuse), ('glossmap', gloss), ('transmap', trans)):
                 set_placement(material, key, info)
+            set_specular_level_map(material, texmaps)
             set_bump(material, texmaps)
             material.set('ambient', get_color(parameter, 0x00))
             material.set('diffuse', get_color(parameter, 0x01))
@@ -1714,7 +1734,6 @@ def get_standard_material(refs):
             set_standard_gloss(material, colors, parameter)
             set_standard_self_illumination(material, texmaps, colors, parameter)
             parablock = refs[4]  # ParameterBlock2
-            material.set('glossines', get_value(parablock, 0x02))
             material.set('refraction', get_value(parablock, 0x06))
             material.set('opacity', get_value(parablock, 0x01))
             if (bitmap is not None):
@@ -1918,7 +1937,6 @@ def get_raytrace_material(rays):
         if (len(rays) >= 2):
             colors = rays[0]
             texmap = rays[2]
-            values = rays[5]
             material = Material()
             parameter = get_references(texmap)[0]
             attributes = get_references(parameter)[0]
@@ -1932,9 +1950,9 @@ def get_raytrace_material(rays):
                     material.set('specular', color.get_first(0x102).data)
             set_raytrace_luminosity(material, colors)
             # 14 specular color, 15 specular level, 16 glossiness, 17 soften
-            material.set('shinines', get_paramblock_values(colors).get(16, 0.4))
-            material.set('glossines', get_value(values, 0x03))
-            material.set('opacity', 1.0 - get_value(values, 0x04))
+            values = get_paramblock_values(colors)
+            material.set('glossines', min(max(values.get(15, 0.5), 0.0), 1.0))
+            material.set('shinines', min(max(values.get(16, 0.4), 0.0), 1.0))
     except Exception as exc:
         note("Material", "RaytraceMtl could not be read: %s" % exc)
     return material
@@ -2139,6 +2157,7 @@ LEGACY_TEXMAPS = 0x1200  # StdMtl Texmaps container
 # chunk 0x5100 + slot caches the amount and is saved only when it is not 1.0.
 TEXMAP_DIFFUSE = 1
 TEXMAP_GLOSS = 3
+TEXMAP_SPECULAR_LEVEL = 4
 TEXMAP_SELF_ILLUM = 5
 TEXMAP_OPACITY = 6
 TEXMAP_BUMP = 8
@@ -2256,6 +2275,23 @@ def get_texmap_amount(texmaps, slot):
     return 1.0
 
 
+def set_specular_level_map(material, texmaps):
+    """Keep the map of the specular level, which replaces the value at an amount of 100%."""
+    texmap = get_texmap_slot(texmaps, TEXMAP_SPECULAR_LEVEL)
+    amount = get_texmap_amount(texmaps, TEXMAP_SPECULAR_LEVEL)
+    if texmap is None or amount <= 0.0:
+        return
+    info = texmap_info(texmap)
+    path = texmap_path(info)
+    if path is None:
+        note("Material", "specular level map is not imported; the value is used")
+        return
+    if amount < 1.0:
+        note("Material", "the specular level map is used in full, not at its amount of %d%%" % round(amount * 100.0))
+    material.set('levelmap', path)
+    set_placement(material, 'levelmap', info)
+
+
 def set_bump(material, texmaps):
     """Keep the bump slot: a Normal Bump as a normal map, a Bitmap as a height map.
 
@@ -2313,6 +2349,7 @@ def get_legacy_standard_material(refs):
     if transmap:
         material.set('transmap', transmap)
         set_placement(material, 'transmap', trans)
+    set_specular_level_map(material, texmaps)
     set_bump(material, texmaps)
     return material
 
@@ -2450,7 +2487,7 @@ def remember_slot_map(obj, slot_map):
     return slot_map
 
 
-MATERIAL_MAPS = ("bitmap", "shinmap", "glossmap", "transmap", "normalmap", "bumpmap")
+MATERIAL_MAPS = ("bitmap", "shinmap", "glossmap", "levelmap", "transmap", "normalmap", "bumpmap")
 
 
 def material_content(resolver, obj, material):
@@ -2574,6 +2611,9 @@ def adjust_material(resolver, obj, mat, name=None, fallback_maps=None, depth=0):
             for key, path in (fallback_maps or {}).items():
                 if material.get(key) is None:
                     material.set(key, path)
+                    if key == 'glossmap' and not material.get('glossines'):
+                        # Without a highlight the wrapper's gloss map would not show.
+                        material.set('glossines', None)
             if name is not None:
                 mtl_name = name
         if (obj is not None) and isinstance(material, Material):
@@ -2630,6 +2670,12 @@ def build_material(resolver, obj, objMaterial, material):
         if (image is not None):
             shader.specular_tint_texture.image = image
             placed.append(('glossmap', shader.specular_tint_texture.node_image))
+    levelmap = material.get('levelmap', None)
+    if (levelmap is not None):
+        image = resolver.load(str(levelmap), data=True)
+        if (image is not None):
+            shader.specular_texture.image = image
+            placed.append(('levelmap', shader.specular_texture.node_image))
     if (normalmap is not None):
         shader.normalmap_strength = material.get('strength', 0.8)
         image = resolver.load(str(normalmap), data=True)

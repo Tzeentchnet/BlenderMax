@@ -1488,8 +1488,20 @@ depends on the shader:
 | Translucent | 5 | 6 | 7 diffuse level | **Observed** |
 | Multi-Layer | | | | **Unknown**; no sample |
 
-BlenderMax does not read the specular level. Parameter 5 of the extended
-block in reference 4 of the material is the opacity falloff, not a metalness.
+The specular level is a fraction too, but can exceed 1 (100%). It is 0, the
+default, in 9,186 of 12,643 used Phong, Blinn and Metal materials and above 1 in
+20. BlenderMax limits it to 0-1 and uses it as Specular, for this layout and the
+older one, where it is [parameter 4](#3ds-max-3-standard-material). The strength
+has not been compared with a 3ds Max render. An enabled map in Texmaps slot 4
+replaces the level: 39 of 16,004 used materials have one, 19 of them a Checker.
+
+Parameters 2 and 5 of the extended block in reference 4 of the material are the
+filter color and the opacity falloff, not a specular level or a metalness.
+
+A parameter without a value is driven by a controller. **Observed** on 37
+materials: the references of the ParamBlock2 are the controllers of these
+parameters in record order, a Bezier Color for each color and a Bezier Float for
+each number. BlenderMax does not read them.
 
 The other materials:
 

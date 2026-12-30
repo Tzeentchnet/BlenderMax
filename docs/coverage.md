@@ -129,19 +129,26 @@ vertices, edges or faces.
 
 | Material | Status | Details |
 |---|---|---|
-| Standard | Partly | Colors, glossiness, opacity and IOR, and the maps listed below; metalness for the Strauss shader. The rest of the shader's behavior, the specular level, soften, and the wire and two-sided options are ignored |
+| Standard | Partly | Colors, specular level, glossiness, opacity and IOR, and the maps listed below; metalness for the Strauss shader. The rest of the shader's behavior, soften, and the wire and two-sided options are ignored |
 | Physical | Partly | Base color, reflectivity, roughness, metalness, transparency and emission, and the images for base color, reflectivity, roughness, cutout and normal. Not the base weight, IOR, transparency color, coating, sheen, subsurface scattering or anisotropy |
 | Arnold Standard Surface, V-Ray, Corona (standard, Physical, Skin, Hair) | Partly | Main colors and values, and the images for base color, roughness, specular, opacity and normal. No sample was available for Arnold and Corona |
-| Raytrace, Arch & Design | Partly | Colors and values without images. The specular level of Raytrace is not read |
+| Raytrace, Arch & Design | Partly | Colors and values without images. The transparency of Raytrace is not read |
 | Multi/Sub-Object | Yes | Sparse IDs included |
 | V-Ray 2-Sided, Shellac, Corona Layered | Partly | Each inner material becomes a slot of its own. They are not mixed |
 | Scripted materials (such as Halo's `BM!` and `!Phoenix Material`) | Partly | The standard material inside them |
 | Shell Material, Blend, Composite, Advanced Lighting Override, mental ray, DirectX Shader and others | No | The object gets no material. Inside a Multi/Sub-Object the slot holds a `BlenderMax Missing Material` |
 
-Glossiness, roughness and metalness have these limits:
+Highlights, roughness and metalness have these limits:
 
-- An animated glossiness of a Standard material is not imported. The material
-  gets the default of 0.1, a roughness of 0.9, and the report says so.
+- The specular level becomes Specular, where 100% and more is a value of 1. Many
+  Standard materials have a level of 0, the 3ds Max default. They have no
+  highlight in 3ds Max and get none in Blender.
+- An animated specular level or glossiness of a Standard material is not
+  imported. The material gets the default, a level of 0 or a glossiness of 0.1,
+  and the report says so.
+- A map of the specular level replaces the value. Its amount is not applied
+  unless it is 0, and a map other than a Bitmap is left out. The report mentions
+  both.
 - A metalness map of a Physical material is not imported, which the report also
   says. The metalness value is used.
 - When a Physical material has its roughness switched to glossiness, the value is
@@ -150,7 +157,8 @@ Glossiness, roughness and metalness have these limits:
   refracts and keeps its reflections. Only the cutout map makes a surface vanish.
 - Glossiness is taken as one minus roughness. The look of a highlight has not
   been compared with a 3ds Max render.
-- The Multi-Layer shader gets the default glossiness, without a note.
+- The Multi-Layer shader gets the default glossiness and Blender's default
+  Specular of 0.5, without a note. Strauss has no specular level and gets 0.5 too.
 
 Self-illumination becomes emission:
 
@@ -172,7 +180,7 @@ scene can look brighter than in 3ds Max.
 | Texture | Status | Details |
 |---|---|---|
 | Bitmap | Yes | Including UDIM sets and paths from the asset table. Cropping, output settings and alpha source are ignored |
-| Slots of a Standard material | Partly | Diffuse, opacity and bump; glossiness too, except in the older layout that 3ds Max 3 files use. Not ambient, specular color and level, self-illumination, filter, reflection, refraction and displacement |
+| Slots of a Standard material | Partly | Diffuse, specular level, opacity and bump; glossiness too, except in the older layout that 3ds Max 3 files use. Not ambient, specular color, self-illumination, filter, reflection, refraction and displacement |
 | Tiling, offset, W angle, mirror, mapping channel | Partly | Standard materials only. Not U and V angles, environment or planar mapping. Tiling or mirroring on one axis is applied to both |
 | RGB Tint, Normal Bump | Partly | Standard materials only. No channel mixing, flips or second bump map |
 | Checker | Partly | In the diffuse slot of Standard materials. The two colors, without the maps in them or soften |
