@@ -2,14 +2,15 @@
 #
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-"""Meshes generated from spline shapes by Lathe, Extrude and Bevel.
+"""Meshes generated from spline shapes by Lathe, Extrude and Bevel, and filled shapes.
 
 These modifiers turn a shape into a mesh, so the shape's saved Bezier knots
 are sampled the way 3ds Max interpolates splines (uniform steps per segment,
 none on straight segments when optimized) and the mesh is rebuilt from the
-modifier's legacy ParamBlock. Functions here are pure: they take knots and
-parameter values and return vertex, face, material ID and smoothing group
-arrays for ``import_max.create_shape``.
+modifier's legacy ParamBlock. A modifier that works on meshes, such as Shell,
+fills the shape instead (see ``fill_mesh``). Functions here are pure: they take
+knots and parameter values and return vertex, face, material ID and smoothing
+group arrays for ``import_max.create_shape``.
 """
 
 import math
@@ -40,6 +41,9 @@ MAX_SEGMENTS = 10000
 # Bevel and Extrude caps project the shape on its XY plane; a miter longer
 # than this many outline distances is clamped.
 MAX_MITER = 3.0
+# A closed spline covering less than this part of its squared size on the XY
+# plane is seen edge-on and cannot be filled there.
+MIN_FILL = 1e-6
 # Material IDs (0-based) of generated faces: start cap, end cap, sides.
 CAP_START_ID, CAP_END_ID, SIDE_ID = 0, 1, 2
 
@@ -429,6 +433,27 @@ def _cap_faces(rings, upward):
             face.reverse()
         faces.append(tuple(face))
     return faces
+
+
+def fill_mesh(polylines):
+    """Fill the closed splines, as 3ds Max does below a modifier that needs a mesh.
+
+    Splines inside others are holes. The faces look along local +Z. Open
+    splines enclose nothing and are left out. Returns (vertices (N, 3), faces,
+    material IDs, smoothing groups); raises ValueError when nothing is filled.
+    """
+    vertices, rings = [], []
+    for points, _, closed in polylines:
+        if not closed or len(points) < 3:
+            continue
+        if abs(_polygon_area(points[:, :2])) <= MIN_FILL * float(np.ptp(points, axis=0).max()) ** 2:
+            raise ValueError("a spline stands upright on the shape's XY plane")
+        rings.append((list(range(len(vertices), len(vertices) + len(points))), points))
+        vertices.extend(map(tuple, points))
+    faces = _cap_faces(rings, upward=True)
+    if not faces:
+        raise ValueError("no closed spline to fill")
+    return np.asarray(vertices, dtype=np.float64), faces, [0] * len(faces), [0] * len(faces)
 
 
 def sweep_mesh(polylines, settings):

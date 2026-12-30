@@ -81,6 +81,17 @@ def render_settings(values):
     return settings
 
 
+def shown_as_mesh(values):
+    """Whether Enable In Viewport is on in a shape's rendering ParamBlock values.
+
+    The modifiers above then get the swept mesh instead of the filled shape.
+    """
+    if not isinstance(values, dict):
+        return False
+    return (all(isinstance(values.get(index), int) for index in (RENDERABLE, GEN_UVS, DISPLAY_RENDER_MESH))
+            and bool(values[DISPLAY_RENDER_MESH]))
+
+
 def section(settings):
     """Section outline as (N, 2) offsets along the (up, side) axes.
 
