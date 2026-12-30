@@ -1,5 +1,9 @@
 # Research workflow
 
+This page is for people who want to decode something BlenderMax does not read
+yet. [What is and is not imported](coverage.md) lists the gaps, and
+[Known gaps](scene-data.md#known-gaps) the open questions about the format.
+
 ## Inspecting a file
 
 Run the bounded inspector through Blender so `bpy` and `mathutils` are
@@ -33,6 +37,24 @@ An empty `nodes` array does not prove that a source scene is empty. First
 verify that the correct class-directory stream was located and decoded. A
 failed class table prevents Scene chunk indices from resolving to node
 superclasses.
+
+## Checking many files
+
+`tools\run_corpus.py` imports a folder of scenes, one Blender process at a time,
+and writes a JSON report for each plus a `summary.json`:
+
+```powershell
+python tools\run_corpus.py --corpus scenes --output results --all
+```
+
+Without `--all` it takes a sample of 12 files (`--limit`). `--skip-existing`
+continues an interrupted run. An import that takes more than 300 seconds
+(`--timeout`) or 4 GB of memory (`--memory-limit`) is stopped and counted, so
+one damaged file cannot take the machine down. Keep those limits when you write
+a harness of your own.
+
+Run it before and after a change and compare the reports: a new decoder should
+change only the scenes that use it.
 
 ## Recommended experiment design
 
@@ -128,11 +150,17 @@ Before implementing a new class or chunk:
 6. Add a focused synthetic test for the binary layout.
 7. Verify that malformed lengths fail explicitly.
 8. Run an import and check semantic output, not just parser completion.
+9. Report what the decoder leaves out with `note()` from
+   [`source/max_report.py`](../source/max_report.py), so the loss appears in the
+   import report.
+10. Run every test suite (see
+    [development checks](../README.md#development-checks)) and update
+    [what is and is not imported](coverage.md).
 
-The executable layout examples in
-[`tests/test_max_animation.py`](../tests/test_max_animation.py) show the
-preferred pattern: construct exact bytes, decode them, and assert values and
-coordinate conversion.
+The test suites show the preferred pattern: construct exact bytes, decode them,
+and assert values and coordinate conversion. The
+[suite list](README.md#primary-implementation-references) says which one covers
+what.
 
 ## Comparing geometry
 
@@ -149,6 +177,11 @@ For a geometry decoder, verify at least:
 - Bone identities, per-vertex influence counts, normalized weights, and
   unweighted vertices when testing a skin decoder.
 - Object pivot and parent transform.
+
+For a modifier there is a check that needs no exported file: the ModApp of the
+modifier above saves the bounds of the mesh it received in `0x2511`. Compare them
+with the bounds of the evaluated stack (see
+[derived objects and modifier data](scene-data.md#derived-objects-and-modifier-data)).
 
 A scene that opens without an exception is not sufficient evidence. A wrong
 class directory or a skipped object can otherwise look like a successful
@@ -170,7 +203,8 @@ For an animation decoder, verify:
 
 Describe curve reconstruction as exact only for corroborated fields. The
 current baked evaluator covers Bezier tangent slopes and TCB
-tension/continuity/bias/ease, but not weighted Bezier handle lengths or TCB
+tension/continuity/bias/ease, and weighted handle lengths on Bezier Float keys.
+It does not cover weighted handles on Bezier Position and Scale keys, or TCB
 multi-revolution rotation metadata.
 
 ## Handling unknown data
@@ -187,22 +221,24 @@ Prefer an explicit unknown over a guessed value:
 This discipline is especially important for plug-in classes whose parameter
 blocks can change independently of the 3ds Max release.
 
-## Evidence required for Skin and explicit normals
+## Extending Skin and explicit normals
 
 BlenderMax decodes native Skin weights, Morpher channels, and saved normal
-specifications with layouts adapted from FengLvv/io_scene_max (see
-[scene data](scene-data.md#native-skin)). All three are confirmed on Halo
-corpus scenes. Without 3ds Max output to compare against, the Skin check rests
-on internal consistency (exact table lengths, unit weight sums, saved node and
-object transforms that agree through the object offset) and on each vertex's
-dominant bone lying near it at the bind pose. The comparison sets below remain
-the way to confirm the rest.
+specifications, including Edit Normals, with layouts adapted from
+FengLvv/io_scene_max (see [scene data](scene-data.md#native-skin)). All three are
+confirmed on production scenes. Without 3ds Max output to compare against, the
+Skin check rests on internal consistency (exact table lengths, unit weight sums,
+saved node and object transforms that agree through the object offset) and on
+each vertex's dominant bone lying near it at the bind pose.
+
+What is still open needs controlled files: Skin envelopes and bones that are not
+scene nodes, and normals edited above a modifier that changes the topology. The
+sets below are the minimum for that work.
 
 Native Skin (`0x000156660095C723`) and Character Studio Physique are distinct
 modifier classes with distinct local-data formats. Physique is class
 `(0x100, 0)` with superclass `0x810`; its documented `0x2506 -> 0x0989`
-records must not be used to infer native Skin. A minimum authorized Skin
-comparison set is:
+records must not be used to infer native Skin. A minimum Skin comparison set is:
 
 1. A mesh and bone hierarchy without Skin.
 2. The same mesh with one vertex weighted 100% to one bone.
@@ -220,11 +256,10 @@ For explicit normals, use a minimal triangle or cube:
    again.
 
 Record whether the change appears in the Edit Normals ModApp's poly-mesh
-`0x0240` or tri-mesh `0x0250` payload. Chunk `0x0260` bit `0x08` identifies
-tri-mesh mode; its lower three bits are transient undo markers. A valid
-decoder must establish normal-vector storage, explicit/specified flags,
-per-face-corner normal IDs, and version boundaries before calling Blender's
-custom split-normal API.
+`0x0240` or tri-mesh `0x0250` payload. The known chunks are listed under
+[Edit Normals local data](scene-data.md#edit-normals-local-data); a change to that
+decoder must keep the normal vectors, the explicit flags and the per-corner
+normal IDs consistent before it sets Blender's custom split normals.
 
 ## Legal and privacy considerations
 

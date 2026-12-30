@@ -1,5 +1,10 @@
 # Scene data, geometry, and materials
 
+This page records what the objects in the `Scene` stream look like and how each
+layout was established. For the order in which the importer uses them, see
+[how BlenderMax imports a `.max` file](how-import-works.md); for a list of what is
+supported, see [what is and is not imported](coverage.md).
+
 ## Scene nodes
 
 The importer recognizes scene-node chunks by their resolved class and
@@ -50,10 +55,16 @@ The table uses the combined 64-bit form
 | `0x0000000000001015` | Target direct light |
 | `0x0000000000001020` | Camera target |
 | `0x0000000000876234` | Dummy helper |
+| `0x0000000000002013` | Point helper |
+| `0x06AAFA23024C2C25` | Marker helper |
 | `0x0000000000009125` | Character Studio Biped object |
 | `0x2ECCA84028BF6E8D` | Bone object (Max 4 and later) |
 | `0x00000000008A63C0` | Bone helper (Max 3 and earlier, superclass `0x50`) |
 | `0x1DBA1DF07E9858FE` | Layer (Max 5 and later) |
+| `0x0000000000000010` | [Box](#box) primitive |
+| `0x0000000000000011` | Sphere primitive |
+| `0x0000000000000012` | Cylinder primitive |
+| `0x0000000000000020` | Torus primitive |
 | `0x77566F65081F1DFC` | Plane primitive |
 | `0x00000000A86C23DD` | Cone primitive |
 | `0x00007F9E00000000` | GeoSphere primitive |
@@ -77,11 +88,12 @@ The table uses the combined 64-bit form
 
 Photometric lights use eight class IDs, two per emitter shape (rectangle,
 disk, sphere, point); see `PHOTOMETRIC_SHAPES` in
-`source/max_scene_objects.py`.
+[`source/max_scene_objects.py`](../source/max_scene_objects.py).
 
 Geometry classes that BlenderMax does not rebuild are imported from their
 cached mesh when their `0x08FE` container holds a complete Editable Mesh
-(`0x0914` and `0x0912`) or Editable Poly (`0x0100` and `0x011A`) layout. Bone
+(`0x0914` and `0x0912`) or Editable Poly layout (`0x0100` with faces in `0x011A`,
+`0x0108`, `0x0118` or `0x0310`). Bone
 objects are excluded, because their cached mesh is only the display shape.
 Other geometry-superclass (`0x10`) classes with no cached mesh, such as
 plug-in helpers saved as geometry objects, become empties carrying the class
@@ -100,6 +112,8 @@ are centered on the pivot, and GeoSphere is unless its Base To Pivot flag is
 set. Box is built in MAX's own order (see [Box](#box)). Blender's add operators
 center Cylinder and Cone, so their mesh is moved up by half the signed height;
 these objects are also added at the world origin rather than the 3D cursor.
+Sphere, Cylinder, Cone, Torus and Plane take only their size from the file:
+segments, sides, slice, smoothing and mapping are those of the Blender operator.
 
 **Confirmed** on four models: a stand's pole runs from its foot to the head it
 carries, a chaise's crossbars span its legs, a wall lamp's back plate meets the
@@ -293,9 +307,9 @@ controls them. A nonmanifold edge is sharp if any adjacent pair is
 incompatible. Blender then derives per-corner split normals from these face
 and edge settings.
 
-This reconstructs normals implied by smoothing groups. It does not decode
-authored `MeshNormalSpec`/`MNNormalSpec` data or apply the Edit Normals
-modifier.
+This reconstructs normals implied by smoothing groups. Normals saved explicitly
+in the mesh or by an Edit Normals modifier take precedence; see
+[Edit Normals local data](#edit-normals-local-data).
 
 ### Modifier-local smoothing changes
 
@@ -467,10 +481,10 @@ seven corpus scenes holding XRef materials (30 records), none is assigned to
 a node: all sit only in the Material Editor or the scene material library,
 so this path is covered by unit tests rather than corpus scenes.
 
-BlenderMax finds the source scene like a texture (stored path, then its
-directory tails under the importing scene's ancestors, then beside the
-scene), reads it once per import, and builds the named object with its own
-modifier stack and material. The class directory, scene list and asset table
+BlenderMax finds the source scene like a texture, with the same
+[search order](how-import-works.md#9-build-the-materials) and options, reads it
+once per import, and builds the named object with its own modifier stack and
+material. The class directory, scene list and asset table
 of the source scene are swapped in while its object is built. The XRef node
 keeps its own transform and object offset: Max copies the source node's
 object offset when it creates the XRef, and later pivot edits in the source
@@ -519,20 +533,25 @@ Relevant modifier class IDs are:
 | `0x491D29A70D727B3E` | TurboSmooth |
 | `0x00007F9E00000032` | MeshSmooth |
 | `0x6D84E8D03B9B1A16` | Shell |
+| `0x0000000000000060` | [Edit Spline](#edit-spline-below-a-generator) |
+| `0x00000000000000B0` | [Lathe](#lathe-extrude-and-bevel) |
+| `0x00000000000000A0` | [Extrude](#lathe-extrude-and-bevel) |
+| `0x00007F9E00001017` | [Bevel](#lathe-extrude-and-bevel) |
+| `0x1F88220F25EBC866` | [Sweep](#sweep) |
 
 BlenderMax imports the base object and then evaluates the stack from the
-bottom up. Edit Mesh, Edit Poly and UVW Map are applied while the mesh still equals the
-stack's state at that point, that is, while every modifier below them was
-evaluated. Unwrap UVW replaces the channel by face index, so it is
+bottom up. Edit Mesh, Edit Poly and UVW Map are applied while the mesh still
+equals the stack's state at that point, that is, while every modifier below them
+was evaluated. Unwrap UVW replaces the channel by face index, so it is
 applied whenever its face count matches the current mesh or the
 [face selection](#sub-object-selections) below it. Evaluation of
 geometry-dependent modifiers stops at the first modifier that cannot be
 reproduced; every modifier that was not applied is listed in the import
 report. A modifier that raises an error ends the evaluation there: the object
-keeps the mesh the modifiers below it made. Skin, Morpher, and Edit Normals are handled separately (see below)
-and do not stop the evaluation. Native Skin and Character Studio Physique use
-different formats and must not share a decoder merely because both represent
-deformation weights.
+keeps the mesh the modifiers below it made. Skin, Physique, Morpher, and Edit
+Normals are handled separately (see below) and do not stop the evaluation. Native
+Skin and Character Studio Physique use different formats and must not share a
+decoder merely because both represent deformation weights.
 
 MAX saves `0x2511` as the bounds of the modifier's **input**, in the context
 space of `0x2510`. The box of the modifier above therefore shows what a modifier
@@ -1361,6 +1380,20 @@ that BlenderMax does not decode, and whose first reference is a material, is
 imported as that delegate under the wrapper's name (`0x4000` > `0x4001`, or
 a top-level `0x4001`).
 
+The rule does not reach these classes, whose first reference is not a material.
+They give no material and no line in the import report (**observed** in local
+scenes):
+
+| Class ID | Material | First reference | Materials it holds |
+|---:|---|---|---|
+| `0x0000000000000255` | Shell Material | ParamBlock2 | References 1 and 2 |
+| `0x0000000000000250` | Blend | ParamBlock2 | References 1 and 2 |
+| `0x13640AF661DC0CD7` | Composite | ParamBlock2 | Not among its references in the samples |
+| `0x6CFF42F72914493D` | Advanced Lighting Override | ParamBlock2 | Reference 1 |
+
+`0x0250` is also the class ID of the Reflect/Refract map; the superclass tells
+them apart. mental ray and DirectX 9 Shader materials are not read either.
+
 The Halo Wars `!Phoenix Material` keeps its texture paths as string
 parameters of its ParamBlock2 (`0x000A` records of type 8: `uint16` ID,
 `uint32` type, four bytes, a `0x40` tag, a `uint32` byte count and the
@@ -1418,6 +1451,11 @@ Bump always in bump (17), Checker mostly in diffuse.
 | `0x63F6A014243E22C6` | Normal Bump | 0 ParamBlock2, 1 normal map, 2 bump map | 0: normal strength; 1: bump strength; 2-3: maps; 4-5: maps on; 6: method (0 tangent); 7-9: flip red, flip green, swap red/green |
 | `0x0200` | Checker | 0 Placement, 1 ParamBlock2, 2-3 sub-maps | 0: soften; 1-2: colors; 3-4: maps; 5-6: maps on |
 
+RGB Tint's output is `r * red + g * green + b * blue`. Every observed tint
+was diagonal; 148 were all black (unanimated, on marker and collision
+materials). In ParamBlock2 records, a color value is the record's final 12
+bytes (`0x000A` records have an 11-byte header, `0x000E` a 15-byte one).
+
 Checker shares class ID `0x0200` with the Multi/Sub-Object material; its
 superclass is `0x0C10` (texmap) instead of `0x0C00`. Its Placement (StdUVGen
 `0x0100`) holds a legacy parameter block whose indices 0-1 are the U/V
@@ -1460,16 +1498,14 @@ mirrored map shows itself and its mirror image per tiling unit; that and
 the direction of W rotation have not been checked against 3ds Max renders.
 A placement with a mapping source other than 0 is left on map channel 1.
 
-RGB Tint's output is `r * red + g * green + b * blue`. Every observed tint
-was diagonal; 148 were all black (unanimated, on marker and collision
-materials). In ParamBlock2 records, a color value is the record's final 12
-bytes (`0x000A` records have an 11-byte header, `0x000E` a 15-byte one).
+### Renderer materials
 
 Property-block layouts for renderer materials are only partially understood.
 The importer extracts a common approximation: base color, specular color,
 roughness/shininess, metallic, opacity, emission, refraction/IOR, and selected
-texture paths. The resulting Principled BSDF is not evidence of exact renderer
-semantics.
+texture paths. RGB Tint, Normal Bump, Checker, bump amounts and bitmap placement
+are read for Standard materials only. The resulting Principled BSDF is not
+evidence of exact renderer semantics.
 
 ## Multi/Sub-Object materials
 
@@ -1570,6 +1606,10 @@ the holes' to within 1%.
 
 ## Known gaps
 
+These are the parts of the format that still need research or a decoder. For the
+same question from a user's point of view, including animation, materials and
+losses that are not reported, see [what is and is not imported](coverage.md).
+
 - Skin envelopes, Skin bones that are not scene nodes, and more than one Skin
   in a stack.
 - Character Studio Physique's spline deformation of deformable vertices,
@@ -1578,7 +1618,8 @@ the holes' to within 1%.
 - Tube, Capsule, and ChamferCyl slices, and MAX's own Text glyph layout.
 - ChamferBox smoothing with one fillet segment, and the real-world map size
   option of the chamfer primitives.
-- Sphere Hemisphere and Base To Pivot; spheres import whole and centered.
+- Segments, slices and mapping of Sphere, Cylinder, Cone, Torus and Plane, and
+  Sphere's Hemisphere and Base To Pivot; spheres import whole and centered.
 - Smoothing groups outside the confirmed Editable Mesh `0x0912` and Editable
   Poly `0x011A` variants.
 - N-gon boundary and hidden-edge semantics in every Editable Poly version.
@@ -1601,7 +1642,8 @@ the holes' to within 1%.
   other shape modifiers (Edit Spline without a Lathe, Extrude, Bevel or
   Sweep above it, Cap Holes, mesh modifiers that convert a shape).
 - Skin, Physique or Morpher on an XRef source object.
-- Exact renderer-material parity.
+- Exact renderer-material parity, and the material classes without a decoder
+  listed under [Scripted materials](#scripted-materials).
 - Procedural textures other than Checker, Bitmap U/V angles and
   environment or planar Bitmap mapping, and renderer plug-in objects.
 - Boolean evaluation (every operand is imported whole) and robust Boolean

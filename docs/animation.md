@@ -1,5 +1,9 @@
 # Transforms and animation
 
+This page describes how transforms and keys are stored and evaluated. For a list
+of what is imported, see
+[animation and controllers](coverage.md#animation-and-controllers).
+
 ## Matrix convention
 
 3ds Max SDK `Matrix3` values use row-vector composition. SDK behavior
@@ -85,9 +89,10 @@ Known combined class IDs:
 | Class ID | Controller | Status |
 |---:|---|---|
 | `0x0000000000002005` | Position/Rotation/Scale | Confirmed |
-| `0x0000000000002006` | Look At | Confirmed in part |
-| `0x000000004B4B1002` | Position List | Confirmed first active reference |
-| `0x000000004B4B1003` | Rotation List | Confirmed first active reference |
+| `0x0000000000002006` | Look At | Confirmed in part; rotation on cameras and lights only |
+| `0x000000004B4B1002` | Position List | First sub-controller only |
+| `0x000000004B4B1003` | Rotation List | First sub-controller only |
+| `0x000000004B4B1004` | Scale List | First sub-controller only, static value only |
 | `0xFFEE238A118F7E02` | Position XYZ | Confirmed, three float tracks |
 | `0x0000000000002012` | Euler XYZ | Confirmed, three float tracks |
 | `0x3A90416731381913` | Rotation Wire | Confirmed wrapper |
@@ -95,6 +100,9 @@ Known combined class IDs:
 | `0x0000000000009154` | Biped slave controller | Static transform only |
 | `0x0000000000009156` | Biped vertical/horizontal/turn | Detected, animation unknown |
 | `0x0000000000003011` | Biped footsteps | Detected, animation unknown |
+
+Classes that are known but not evaluated are listed under
+[controllers that are not decoded](#controllers-that-are-not-decoded).
 
 For a PRS controller, positional references are:
 
@@ -110,10 +118,12 @@ For the observed Look At controller:
 |---:|---|
 | `0` | Look-at target |
 | `1` | Position controller |
+| `2` | Roll controller, going by the SDK; not read |
 | `3` | Scale controller |
 
-Rotation is derived from the target constraint rather than a normal rotation
-track.
+Rotation is derived from the target rather than a normal rotation track:
+BlenderMax gives cameras and lights a Track To constraint. Any other object with
+a Look At controller keeps its position and scale but not its rotation.
 
 ## Static component controllers
 
@@ -130,9 +140,14 @@ The current static decoder recognizes:
 | Scale | `0x2004` | Linear Scale |
 
 List and wire controllers are unwrapped through their references before the
-component value is read. A Position XYZ or Scale XYZ class whose first
-reference is a whole-vector controller (Bezier/TCB Position, Position List,
-or a Bezier/TCB/Linear Scale) is treated as a wrapper around it.
+component value is read. For a list this is always its first sub-controller:
+which one is active and the list's weights are not read, so a constraint further
+down the list has no effect. A Rotation List needs more than three references to
+be read this way; the one observed list with exactly three gives no rotation.
+
+A Position XYZ or Scale XYZ class whose first reference is a whole-vector
+controller (Bezier/TCB Position, Position List, or a Bezier/TCB/Linear Scale) is
+treated as a wrapper around it.
 
 Static controller values (`0x2501`, `0x2503`, `0x2504`, `0x2505`) are the
 controller's value cached at the scene's **current tick** (`Config` `0x0070`),
@@ -140,6 +155,46 @@ not at tick 0. On 154 animated nodes in four corpus scenes, the decoded curves
 evaluated at the current tick reproduce these cached values exactly, including
 two scenes saved with the time slider at the end of the animation. Animation
 samples are therefore rebased from the curve value at the current tick.
+
+### Controllers that are not decoded
+
+These classes were found on nodes in local scenes. BlenderMax does not evaluate
+them, except for the keys of the two Linear ones, and the import report does not
+mention them. The class names come from the
+files' own class tables; the reference layouts are **observed** and have not been
+checked with controlled files.
+
+Whole-transform controllers. The node gets an identity transform, so it lands on
+its parent's origin:
+
+| Class ID | Controller | Observed references |
+|---:|---|---|
+| `0x717F99A40E6F5815` | IKControl | 0: ParamBlock2, 1: PRS controller |
+| `0x008A4FD978724378` | IKChainControl | |
+| `0x692D0DD721C71167` | SplineIKChain | |
+| `0xAABE8601873FE764` | Link Constraint | 0: PRS controller, 2: ParamBlock2 |
+
+The PRS controllers inside IKControl and Link Constraint are ordinary ones that
+BlenderMax can read. Whether they hold the node's evaluated pose is
+**unverified**.
+
+Component controllers. The position counts as zero and the rotation as none:
+
+| Class ID | Controller | Observed layout |
+|---:|---|---|
+| `0x2002` | Linear Position | Static value in `0x2503`. Its keys (`0x2513`) are read, the static value is not |
+| `0x2003` | Linear Rotation | Static quaternion in `0x2504`. Its keys (`0x2514`) are read, the static value is not |
+| `0x2011` | Path Constraint | |
+| `0x2019` | Position Constraint | Reference 0: ParamBlock2; `0x1001` to `0x1003` hold 12 bytes each |
+| `0x2020` | Orientation Constraint | Reference 0: ParamBlock2; `0x1001` to `0x1003` hold 16 bytes each |
+| `0x2021` | LookAt Constraint | |
+| `0x2018` | Local Euler XYZ | References 0 to 2: Bezier Float |
+| `0xF2B8A1C879697D2A` | Spring | Reference 0: Bezier Position |
+| `0x683A42A55065767B` | Position Script | |
+| `0x2016` | Scale Expression | The scale counts as 1 |
+
+The sizes of `0x1001` to `0x1003` fit a position and a quaternion. Their meaning
+is **unknown**.
 
 ## XYZ component controllers
 
@@ -295,13 +350,13 @@ writing Blender keys. **Source Keys** intentionally writes only the native key
 times and uses linear Blender interpolation, so it preserves values and timing
 but not nonlinear segment shapes.
 
-Weighted Bezier handle-length fields are applied for Bezier Float keys only;
-the vector Bezier Position and Scale layouts still use one-third handles. TCB rotation currently
-uses the absolute key quaternions; the stored relative angle-axis metadata
-needed to retain explicit multi-revolution segments is not evaluated. For
-animated scale, tangent/TCB interpolation applies to the three scale values;
-the scale-axis quaternion follows the eased segment parameter before Blender
-matrix decomposition.
+Weighted handle lengths are applied to Bezier Float keys only; the vector Bezier
+Position and Scale layouts still use one-third handles. TCB rotation uses the
+absolute key quaternions; the stored relative angle-axis metadata needed to
+retain explicit multi-revolution segments is not evaluated. For animated scale,
+tangent/TCB interpolation applies to the three scale values; the scale-axis
+quaternion follows the eased segment parameter before Blender matrix
+decomposition.
 
 ## Character Studio Biped
 
@@ -309,10 +364,12 @@ Biped object and controller classes are detectable, and a static transform can
 sometimes be recovered through referenced subcontrollers. Full animation is
 not decoded. Biped parts that are Character Studio Physique links are placed
 at the transform Physique saved for them at initialization (see
-`scene-data.md`).
+[Character Studio Physique](scene-data.md#character-studio-physique)).
 
 The main obstacle is a proprietary monolithic subanimation stream rather than
-the ordinary PRS key arrays documented above.
+the ordinary PRS key arrays documented above. It must not be scanned for
+ordinary key chunk IDs without structural evidence; coincidental byte patterns
+would produce plausible but invalid motion.
 
 Structure observed so far (format versions 2, 5, 6, 9 and 10):
 
@@ -331,16 +388,17 @@ Structure observed so far (format versions 2, 5, 6, 9 and 10):
   `w = 1`, and a plane normal. Compared with exported per-frame skeletons, the
   quaternions match neither the node's local rotation nor its world, center
   of mass or pelvis-relative rotation at the key time, so they are expressed
-  in Biped's internal limb frames. It must not be scanned for
-ordinary key chunk IDs without structural evidence; coincidental byte patterns
-would produce plausible but invalid motion.
+  in Biped's internal limb frames.
 
 ## Research priorities
 
-1. Decode and validate weighted handle lengths on vector Bezier keys.
-2. Preserve TCB rotation relative angle-axis and multi-revolution segments.
-3. Establish active-controller selection rules for list controllers.
-4. Map additional constraint classes and their target/reference slots.
-5. Characterize Biped subanimation framing with controlled synthetic files.
-6. Preserve animated affine shear through a matrix-capable representation or
+1. Find where IK, Spline IK and Link Constraint nodes keep their evaluated
+   transform, starting with the PRS controller in their references.
+2. Establish active-controller selection rules for list controllers.
+3. Decode the position, orientation, path and look-at constraints and their
+   target references.
+4. Decode and validate weighted handle lengths on vector Bezier keys.
+5. Preserve TCB rotation relative angle-axis and multi-revolution segments.
+6. Characterize Biped subanimation framing with controlled synthetic files.
+7. Preserve animated affine shear through a matrix-capable representation or
    a documented approximation.
