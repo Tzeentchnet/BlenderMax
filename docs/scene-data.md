@@ -1041,10 +1041,10 @@ are relative to the level below and grow the filled region of the shape, so
 a spline inside an odd number of others (a hole) shrinks. Smoothing groups
 follow the spline: the sides between two corners (knots where the tangent
 breaks) share a group, and Bevel levels get separate groups unless they are
-smoothed across. Caps are n-gons, or triangles where splines nest. With
-Generate Material IDs on, caps get IDs 1 and 2 and sides 3, as on Lathe;
-Bevel has no such switch
-and always gets them (**Unknown** whether MAX does the same).
+smoothed across. Each outline gets a cap of its own: an n-gon, or triangles
+where it has holes. With Generate Material IDs on, caps get IDs 1 and 2 and
+sides 3, as on Lathe; Bevel has no such switch and always gets them
+(**Unknown** whether MAX does the same).
 
 ### Sweep
 
@@ -1137,10 +1137,10 @@ BlenderMax fills a shape when a Shell, Edit Poly or UVW Map is its lowest
 modifier other than Edit Spline, whose saved shape is then used. The faces look
 along local +Z and get material ID 1 and no smoothing group. The direction is
 **inferred** from a screenshot of a 3ds Max 2026 scene, where a Shell on a
-Rectangle rises to +Z. Splines inside others are holes, which makes the faces
-triangles. The vertex order is **unknown**, so no edit of the Edit Poly is
-replayed. The swept mesh of the second case is not built: the shape stays a
-curve, and the report says so.
+Rectangle rises to +Z. Splines inside others are holes, and a spline with holes
+is filled with triangles. The vertex order is **unknown**, so no edit of the
+Edit Poly is replayed. The swept mesh of the second case is not built: the shape
+stays a curve, and the report says so.
 
 ### Edit Normals local data
 

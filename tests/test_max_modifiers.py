@@ -553,6 +553,11 @@ CUP = [(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (1.0, 0.0, 2.0)]
 CUP_XY = [(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (1.0, 2.0, 0.0)]
 
 
+def square(x, y, size):
+    """A square's corners from its lower left one."""
+    return [(x, y, 0), (x + size, y, 0), (x + size, y + size, 0), (x, y + size, 0)]
+
+
 def build_mesh(result):
     vertices, faces = result[:2]
     mesh = bpy.data.meshes.new("generated")
@@ -799,6 +804,16 @@ class SweepTests(unittest.TestCase):
         self.assertTrue(all(len(p.vertices) == 3 for p in caps))
         self.assertAlmostEqual(sum(p.area for p in caps), 2 * 12.0, places=5)
 
+    def test_text_like_outlines_are_capped_one_by_one(self):
+        # Three letters, the middle one with a hole, as in the text of issue 15.
+        outlines = [square(0, 0, 4), square(6, 0, 4), square(7, 1, 2), square(12, 0, 4)]
+        result = max_splines.sweep_mesh(self._polylines(*outlines), max_splines.extrude_settings({0: 1.0}))
+        mesh = build_mesh(result)
+        self.assertEqual(boundary_edges(mesh), 0)
+        self.assertAlmostEqual(signed_volume(mesh), 44.0, places=5)
+        caps = [p for p, m in zip(mesh.polygons, result[2]) if m != max_splines.SIDE_ID]
+        self.assertAlmostEqual(sum(p.area for p in caps), 2 * 44.0, places=5)
+
     def test_bevel_levels_and_outlines(self):
         values = {0: 1, 1: 1, 2: 0, 3: 0, 4: 1, 5: 0, 6: 0, 7: 0, 8: 1.0,
                   9: -0.1, 10: 0.1, 11: 0.1, 12: 1, 13: 1.0, 14: 0.0, 15: 1, 16: 0.1, 17: -0.1}
@@ -844,6 +859,36 @@ class FillTests(unittest.TestCase):
         self.assertAlmostEqual(sum(polygon.area for polygon in mesh.polygons), 3.0, places=5)
         self.assertTrue(all(polygon.normal.z > 0.99 for polygon in mesh.polygons))
         self.assertEqual(boundary_edges(mesh), 8)
+
+    def _areas(self, *outlines):
+        """{corner count: area} of the faces that fill closed outlines; all look up."""
+        mesh = build_mesh(self._fill(*((points, True) for points in outlines)))
+        self.assertTrue(all(polygon.normal.z > 0.99 for polygon in mesh.polygons))
+        areas = {}
+        for polygon in mesh.polygons:
+            areas[len(polygon.vertices)] = areas.get(len(polygon.vertices), 0.0) + polygon.area
+        return {corners: round(area, 4) for corners, area in areas.items()}
+
+    def test_a_hole_does_not_join_separate_splines(self):
+        # Splines without a hole stay one face each.
+        ring = [square(0, 0, 4), square(1, 1, 2)]
+        for beside in ([square(6, 0, 4)], [square(0, 6, 4)], [square(6, 0, 4), square(-6, 0, 4)]):
+            for outlines in (ring + beside, beside + ring[::-1]):
+                self.assertEqual(self._areas(*outlines), {3: 12.0, 4: 16.0 * len(beside)})
+
+    def test_each_hole_belongs_to_the_spline_around_it(self):
+        outlines = [square(0.5, 0.5, 1), square(0, 0, 4), square(7, 1, 2), square(2.5, 2.5, 1), square(6, 0, 4)]
+        self.assertEqual(self._areas(*outlines), {3: 14.0 + 12.0})
+
+    def test_a_spline_inside_a_hole_is_filled_again(self):
+        outlines = [square(0, 0, 10), square(1, 1, 8), square(2, 2, 6), square(3, 3, 2), square(20, 0, 1)]
+        self.assertEqual(self._areas(*outlines), {3: 36.0 + 32.0, 4: 1.0})
+
+    def test_crossing_splines_that_start_inside_each_other_are_filled(self):
+        first, second = square(0, 0, 4), square(2, 2, 4)
+        faces = self._fill((first[2:] + first[:2], True), (second, True), (square(9, 0, 1), True))[1]
+        self.assertGreater(len(faces), 1)
+        self.assertIn(tuple(range(8, 12)), faces)
 
     def test_open_splines_are_left_out(self):
         vertices, faces = self._fill((SQUARE, True), (CUP_XY, False))[:2]

@@ -403,35 +403,56 @@ def _offset(points, delta, closed, sign):
     return points + miter * (delta / cosine)[:, None]
 
 
+def _filled_regions(flats):
+    """Split closed 2D polylines into the regions they fill, as lists of indices.
+
+    A region is an outline (a polyline inside an even number of others) and
+    its holes: the polylines whose innermost outline it is.
+    """
+    starts = np.array([flat[0] for flat in flats])
+    low = np.array([flat.min(axis=0) for flat in flats])
+    high = np.array([flat.max(axis=0) for flat in flats])
+    around = [[int(other) for other in np.flatnonzero(((low <= start) & (start <= high)).all(axis=1))
+               if other != index and _inside(start, flats[other])]
+              for index, start in enumerate(starts)]
+    regions = {index: [index] for index, others in enumerate(around) if len(others) % 2 == 0}
+    for index, others in enumerate(around):
+        if index in regions:
+            continue
+        outlines = [other for other in others if other in regions]
+        if outlines:
+            regions[max(outlines, key=lambda other: len(around[other]))].append(index)
+        else:
+            # Crossing polylines can each start inside the other.
+            regions[index] = [index]
+    return [sorted(region) for region in regions.values()]
+
+
 def _cap_faces(rings, upward):
     """Cap faces over closed 2D-projected rings given as lists of vertex indices.
 
     ``rings`` is [(indices, coordinates (N, 3))]; nested rings are filled even-odd.
+    A ring without holes gives one face, and one with holes gives triangles.
     Faces are wound to face +Z when ``upward`` and -Z otherwise.
     """
     if not rings:
         return []
     projected = [coords[:, :2] for _, coords in rings]
-    nested = any(_inside(projected[a][0], projected[b])
-                 for a in range(len(rings)) for b in range(len(rings)) if a != b)
     faces = []
-    if not nested:
-        for (indices, coords), flat in zip(rings, projected):
-            face = list(indices)
-            if (_polygon_area(flat) > 0.0) != upward:
+    # tessellate_polygon joins outlines that lie apart, so each region is filled alone.
+    for region in _filled_regions(projected):
+        flat_index = [index for ring in region for index in rings[ring][0]]
+        flat_coords = np.vstack([projected[ring] for ring in region])
+        if len(region) == 1:
+            filled = [range(len(flat_index))]
+        else:
+            filled = mathutils.geometry.tessellate_polygon(
+                [[mathutils.Vector((x, y, 0.0)) for x, y in projected[ring]] for ring in region])
+        for corners in filled:
+            face = [flat_index[corner] for corner in corners]
+            if (_polygon_area(flat_coords[list(corners)]) > 0.0) != upward:
                 face.reverse()
             faces.append(tuple(face))
-        return faces
-    flat_index = [index for indices, _ in rings for index in indices]
-    flat_coords = np.vstack([coords for _, coords in rings])
-    triangles = mathutils.geometry.tessellate_polygon(
-        [[mathutils.Vector((x, y, 0.0)) for x, y in flat] for flat in projected])
-    for a, b, c in triangles:
-        triangle = flat_coords[[a, b, c], :2]
-        face = [flat_index[a], flat_index[b], flat_index[c]]
-        if (_polygon_area(triangle) > 0.0) != upward:
-            face.reverse()
-        faces.append(tuple(face))
     return faces
 
 
