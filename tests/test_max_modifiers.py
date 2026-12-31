@@ -553,6 +553,11 @@ CUP = [(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (1.0, 0.0, 2.0)]
 CUP_XY = [(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (1.0, 2.0, 0.0)]
 
 
+def square(x, y, size):
+    """A square's corners from its lower left one."""
+    return [(x, y, 0), (x + size, y, 0), (x + size, y + size, 0), (x, y + size, 0)]
+
+
 def build_mesh(result):
     vertices, faces = result[:2]
     mesh = bpy.data.meshes.new("generated")
@@ -653,9 +658,9 @@ class SplineSamplingTests(unittest.TestCase):
 
     def test_smoothing_runs_break_at_corners(self):
         sharp = np.array([True, False, True, False, False, True])
-        self.assertEqual(max_splines._smoothing_runs(sharp, True).tolist(), [1, 1, 2, 2, 2, 4])
-        self.assertEqual(max_splines._smoothing_runs(sharp, False).tolist(), [1, 1, 2, 2, 2])
-        self.assertEqual(max_splines._smoothing_runs(np.zeros(4, bool), True).tolist(), [1, 1, 1, 1])
+        self.assertEqual(max_splines.smoothing_runs(sharp, True).tolist(), [1, 1, 2, 2, 2, 4])
+        self.assertEqual(max_splines.smoothing_runs(sharp, False).tolist(), [1, 1, 2, 2, 2])
+        self.assertEqual(max_splines.smoothing_runs(np.zeros(4, bool), True).tolist(), [1, 1, 1, 1])
 
 
 class LatheTests(unittest.TestCase):
@@ -799,6 +804,16 @@ class SweepTests(unittest.TestCase):
         self.assertTrue(all(len(p.vertices) == 3 for p in caps))
         self.assertAlmostEqual(sum(p.area for p in caps), 2 * 12.0, places=5)
 
+    def test_text_like_outlines_are_capped_one_by_one(self):
+        # Three letters, the middle one with a hole, as in the text of issue 15.
+        outlines = [square(0, 0, 4), square(6, 0, 4), square(7, 1, 2), square(12, 0, 4)]
+        result = max_splines.sweep_mesh(self._polylines(*outlines), max_splines.extrude_settings({0: 1.0}))
+        mesh = build_mesh(result)
+        self.assertEqual(boundary_edges(mesh), 0)
+        self.assertAlmostEqual(signed_volume(mesh), 44.0, places=5)
+        caps = [p for p, m in zip(mesh.polygons, result[2]) if m != max_splines.SIDE_ID]
+        self.assertAlmostEqual(sum(p.area for p in caps), 2 * 44.0, places=5)
+
     def test_bevel_levels_and_outlines(self):
         values = {0: 1, 1: 1, 2: 0, 3: 0, 4: 1, 5: 0, 6: 0, 7: 0, 8: 1.0,
                   9: -0.1, 10: 0.1, 11: 0.1, 12: 1, 13: 1.0, 14: 0.0, 15: 1, 16: 0.1, 17: -0.1}
@@ -844,6 +859,36 @@ class FillTests(unittest.TestCase):
         self.assertAlmostEqual(sum(polygon.area for polygon in mesh.polygons), 3.0, places=5)
         self.assertTrue(all(polygon.normal.z > 0.99 for polygon in mesh.polygons))
         self.assertEqual(boundary_edges(mesh), 8)
+
+    def _areas(self, *outlines):
+        """{corner count: area} of the faces that fill closed outlines; all look up."""
+        mesh = build_mesh(self._fill(*((points, True) for points in outlines)))
+        self.assertTrue(all(polygon.normal.z > 0.99 for polygon in mesh.polygons))
+        areas = {}
+        for polygon in mesh.polygons:
+            areas[len(polygon.vertices)] = areas.get(len(polygon.vertices), 0.0) + polygon.area
+        return {corners: round(area, 4) for corners, area in areas.items()}
+
+    def test_a_hole_does_not_join_separate_splines(self):
+        # Splines without a hole stay one face each.
+        ring = [square(0, 0, 4), square(1, 1, 2)]
+        for beside in ([square(6, 0, 4)], [square(0, 6, 4)], [square(6, 0, 4), square(-6, 0, 4)]):
+            for outlines in (ring + beside, beside + ring[::-1]):
+                self.assertEqual(self._areas(*outlines), {3: 12.0, 4: 16.0 * len(beside)})
+
+    def test_each_hole_belongs_to_the_spline_around_it(self):
+        outlines = [square(0.5, 0.5, 1), square(0, 0, 4), square(7, 1, 2), square(2.5, 2.5, 1), square(6, 0, 4)]
+        self.assertEqual(self._areas(*outlines), {3: 14.0 + 12.0})
+
+    def test_a_spline_inside_a_hole_is_filled_again(self):
+        outlines = [square(0, 0, 10), square(1, 1, 8), square(2, 2, 6), square(3, 3, 2), square(20, 0, 1)]
+        self.assertEqual(self._areas(*outlines), {3: 36.0 + 32.0, 4: 1.0})
+
+    def test_crossing_splines_that_start_inside_each_other_are_filled(self):
+        first, second = square(0, 0, 4), square(2, 2, 4)
+        faces = self._fill((first[2:] + first[:2], True), (second, True), (square(9, 0, 1), True))[1]
+        self.assertGreater(len(faces), 1)
+        self.assertIn(tuple(range(8, 12)), faces)
 
     def test_open_splines_are_left_out(self):
         vertices, faces = self._fill((SQUARE, True), (CUP_XY, False))[:2]
@@ -971,6 +1016,13 @@ class SplineStackTests(unittest.TestCase):
     def _solid(self, inner=0.0, outer=3.0):
         return Node(0xBF, guid=max_modifiers.SHELL, refs=[pb2_block({0: inner, 1: outer})])
 
+    def _uvw_map(self, map_type=0):
+        """A UVW Map whose 2 x 2 gizmo is centered on SQUARE."""
+        return Node(0xF7, guid=import_max.UVW_MAP_MODIFIER, refs=[
+            Node(0x2005, matrix=translation(1, 1, 0)),
+            legacy_block({0: map_type, 1: 1.0, 2: 1.0, 3: 1.0, 4: 0, 5: 0, 6: 0, 7: 0, 8: 0,
+                          9: 2.0, 10: 2.0, 11: 2.0, 12: 2})])
+
     def _heights(self, obj):
         """The z range of obj with its Blender modifiers applied."""
         evaluated = obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
@@ -993,6 +1045,36 @@ class SplineStackTests(unittest.TestCase):
         note.assert_not_called()
         self.assertEqual([obj.type for obj in created], ['MESH'])
         self.assertEqual((len(created[0].data.vertices), len(created[0].data.polygons)), (4, 1))
+
+    def test_uvw_map_on_a_rectangle_is_a_mapped_face(self):
+        with patch.object(import_max, "note") as note:
+            created = self._shell([self._uvw_map()], self._rectangle())
+        note.assert_not_called()
+        self.assertEqual([obj.type for obj in created], ['MESH'])
+        mesh = created[0].data
+        self.assertEqual((len(mesh.vertices), len(mesh.polygons)), (4, 1))
+        self.assertEqual(sorted(tuple(round(c, 5) + 0.0 for c in loop.uv) for loop in mesh.uv_layers[0].data),
+                         [(0.0, 0.0), (0.0, 1.0), (1.0, 0.0), (1.0, 1.0)])
+
+    def test_an_unsupported_uvw_map_still_fills_the_shape_and_is_reported(self):
+        with patch.object(import_max, "note") as note:
+            created = self._shell([self._uvw_map(map_type=2)], self._rectangle())
+        self.assertEqual([obj.type for obj in created], ['MESH'])
+        note.assert_called_once_with("Modifier", "not applied: 'Stub'")
+
+    def test_uvw_map_that_leaves_a_curve_is_reported(self):
+        # An open line has nothing to fill, so there are no faces to map.
+        with patch.object(import_max, "note") as note:
+            created = self._shell([self._uvw_map()], shape_object([spline_chunk(corner_polygon(CUP_XY), False)]))
+        self.assertEqual([obj.type for obj in created], ['CURVE'])
+        self.assertIn("not applied: 'Stub'", [call.args[1] for call in note.call_args_list])
+
+    def test_shell_above_a_uvw_map_on_a_shape(self):
+        with patch.object(import_max, "note") as note:
+            obj = self._shell([self._solid(), self._uvw_map()], self._rectangle())[0]
+        note.assert_not_called()
+        self.assertEqual(len(obj.data.uv_layers), 1)
+        self.assertEqual(self._heights(obj), (0.0, 3.0))
 
     def test_shell_follows_an_edit_poly_on_a_shape(self):
         with patch.object(import_max, "note") as note:
@@ -1058,6 +1140,7 @@ class SplineStackTests(unittest.TestCase):
             stub_chunks(patches)
             self.assertEqual(import_max.shape_filler([solid, edit_poly], shape), 1)
             self.assertEqual(import_max.shape_filler([xform, solid, edit_spline], shape), 1)
+            self.assertEqual(import_max.shape_filler([solid, self._uvw_map()], shape), 1)
             self.assertIsNone(import_max.shape_filler([solid, xform], shape))
             self.assertIsNone(import_max.shape_filler([solid, lathe], shape))
             self.assertIsNone(import_max.shape_filler([solid], Node(0x10, super_id=0x10)))

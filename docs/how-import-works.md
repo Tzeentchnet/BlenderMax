@@ -149,8 +149,8 @@ takes one of four routes:
 
 - **Baked.** Edit Mesh, Edit Poly, UVW Map, Unwrap UVW, XForm, Material, Normal,
   Smooth, Mirror and Symmetry change the mesh data. Lathe, Extrude, Bevel and
-  Sweep turn a shape into a mesh. A Shell or Edit Poly directly on a closed
-  shape works on the filled shape.
+  Sweep turn a shape into a mesh. A Shell, Edit Poly or UVW Map directly on a
+  closed shape works on the filled shape.
 - **Live.** TurboSmooth and MeshSmooth become a Subdivision Surface modifier and
   Shell a Solidify modifier, so the base mesh stays editable. A Symmetry above
   one of them becomes a Mirror modifier. Use NURMS Subdivision in an Editable

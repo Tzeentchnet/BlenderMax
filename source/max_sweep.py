@@ -7,10 +7,10 @@
 Sweep moves a section shape along the shape below it. Its main ParamBlock2
 (reference 0) picks a built-in section or a custom shape. Each built-in
 section is a shape object of its own, kept at reference 2 + its index in the
-built-in list. Only the built-in Cylinder is supported so far, and only
-without section offsets, angle or mirroring: those are the Sweeps seen in the
-corpus (a cake stand and a wine rack). Anything else raises ValueError so
-the importer keeps the shape and reports the modifier.
+built-in list. Only the built-in Bar and Cylinder are supported so far, and
+only without section offsets, angle or mirroring: those are the Sweeps seen in
+sample scenes (a frame, a cake stand and a wine rack). Anything else raises
+ValueError so the importer keeps the shape and reports the modifier.
 
 Functions here are pure: they take parameter values and sampled polylines
 and return vertex, face, material ID and smoothing group arrays for
@@ -29,7 +29,7 @@ SWEEP = 0x1F88220F25EBC866
 # Built-in sections in the order of the Sweep panel's list.
 BUILTIN_SECTIONS = ("Angle", "Bar", "Channel", "Cylinder", "Half Round", "Pipe",
                     "Quarter Round", "Tee", "Tube", "Wide Flange")
-SUPPORTED_SECTIONS = {"Cylinder"}
+SUPPORTED_SECTIONS = {"Bar", "Cylinder"}
 SECTION_SLOT_BASE = 2
 
 # Main ParamBlock2 IDs: use custom section, built-in section index, mirror
@@ -94,28 +94,32 @@ def section_interpolation(values):
 
 
 def section_outline(polylines):
-    """(N, 2) section offsets along the (up, side) axes of the path frame.
+    """Section offsets (N, 2) along the (up, side) axes of the path frame, and
+    which of them (N,) are corners.
 
-    The section must be a single closed spline; its local X runs along the
-    up axis and its local Y along the side axis. The outline is wound like
-    ``max_spline_render.section`` (from up toward side) so side faces point
-    out whichever way the shape was drawn.
+    The section must be a single closed spline; its local Y runs along the
+    up axis and its local X along the side axis, so the Length of a Bar is
+    its height. The outline is wound like ``max_spline_render.section`` (from
+    up toward side) so side faces point out whichever way the shape was drawn.
     """
     if len(polylines) != 1 or not polylines[0][2] or len(polylines[0][0]) < 3:
         raise ValueError("section is not one closed spline")
     points = np.asarray(polylines[0][0], dtype=np.float64)
-    outline = points[:, :2].copy()
-    x, y = outline[:, 0], outline[:, 1]
-    if float(np.dot(x, np.roll(y, -1)) - np.dot(np.roll(x, -1), y)) < 0.0:
-        outline = outline[::-1]
-    return outline
+    outline, corners = points[:, 1::-1].copy(), np.asarray(polylines[0][1], dtype=np.bool_)
+    up, side = outline[:, 0], outline[:, 1]
+    if float(np.dot(up, np.roll(side, -1)) - np.dot(np.roll(up, -1), side)) < 0.0:
+        outline, corners = outline[::-1], corners[::-1]
+    return outline, corners
 
 
-def sweep_mesh(polylines, outline):
+def sweep_mesh(polylines, outline, corners=None):
     """Sweep ``outline`` along the path polylines, capping open paths.
 
+    With the ``corners`` of the outline, edges are hard there and at the
+    corners of the path; without them the sides are one smoothing group.
     Returns (vertices (V, 3), faces, material IDs, smoothing groups).
     """
     settings = {'threshold': None, 'gen_uvs': False}
-    vertices, faces, smoothing, _ = max_spline_render.sweep_mesh(polylines, settings, outline=outline, caps=True)
+    vertices, faces, smoothing, _ = max_spline_render.sweep_mesh(
+        polylines, settings, outline=outline, caps=True, outline_corners=corners)
     return vertices, faces, [0] * len(faces), smoothing

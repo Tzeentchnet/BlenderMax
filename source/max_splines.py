@@ -190,7 +190,7 @@ def sample_splines(curves, steps, optimize):
     return [(*sample_spline(knots, closed, steps, optimize), closed) for knots, closed in curves]
 
 
-def _smoothing_runs(sharp, closed):
+def smoothing_runs(sharp, closed):
     """Smoothing group per polyline edge; edge i runs from point i to i + 1.
 
     Edges between two corners share a group and neighbouring runs alternate
@@ -271,7 +271,7 @@ def lathe_mesh(polylines, settings, to_axis):
                 continue
             rows.append(list(range(len(vertices), len(vertices) + rotation_count)))
             vertices.extend(zip(x * cosines - y * sines, x * sines + y * cosines, [z] * rotation_count))
-        groups = (_smoothing_runs(sharp, closed) if settings['smooth']
+        groups = (smoothing_runs(sharp, closed) if settings['smooth']
                   else np.zeros(len(points) if closed else len(points) - 1, dtype=np.uint32))
         # 3ds Max winds a profile on the -X side of the axis the other way
         # round from the same profile mirrored to +X; Flip Normals inverts both.
@@ -403,35 +403,56 @@ def _offset(points, delta, closed, sign):
     return points + miter * (delta / cosine)[:, None]
 
 
+def _filled_regions(flats):
+    """Split closed 2D polylines into the regions they fill, as lists of indices.
+
+    A region is an outline (a polyline inside an even number of others) and
+    its holes: the polylines whose innermost outline it is.
+    """
+    starts = np.array([flat[0] for flat in flats])
+    low = np.array([flat.min(axis=0) for flat in flats])
+    high = np.array([flat.max(axis=0) for flat in flats])
+    around = [[int(other) for other in np.flatnonzero(((low <= start) & (start <= high)).all(axis=1))
+               if other != index and _inside(start, flats[other])]
+              for index, start in enumerate(starts)]
+    regions = {index: [index] for index, others in enumerate(around) if len(others) % 2 == 0}
+    for index, others in enumerate(around):
+        if index in regions:
+            continue
+        outlines = [other for other in others if other in regions]
+        if outlines:
+            regions[max(outlines, key=lambda other: len(around[other]))].append(index)
+        else:
+            # Crossing polylines can each start inside the other.
+            regions[index] = [index]
+    return [sorted(region) for region in regions.values()]
+
+
 def _cap_faces(rings, upward):
     """Cap faces over closed 2D-projected rings given as lists of vertex indices.
 
     ``rings`` is [(indices, coordinates (N, 3))]; nested rings are filled even-odd.
+    A ring without holes gives one face, and one with holes gives triangles.
     Faces are wound to face +Z when ``upward`` and -Z otherwise.
     """
     if not rings:
         return []
     projected = [coords[:, :2] for _, coords in rings]
-    nested = any(_inside(projected[a][0], projected[b])
-                 for a in range(len(rings)) for b in range(len(rings)) if a != b)
     faces = []
-    if not nested:
-        for (indices, coords), flat in zip(rings, projected):
-            face = list(indices)
-            if (_polygon_area(flat) > 0.0) != upward:
+    # tessellate_polygon joins outlines that lie apart, so each region is filled alone.
+    for region in _filled_regions(projected):
+        flat_index = [index for ring in region for index in rings[ring][0]]
+        flat_coords = np.vstack([projected[ring] for ring in region])
+        if len(region) == 1:
+            filled = [range(len(flat_index))]
+        else:
+            filled = mathutils.geometry.tessellate_polygon(
+                [[mathutils.Vector((x, y, 0.0)) for x, y in projected[ring]] for ring in region])
+        for corners in filled:
+            face = [flat_index[corner] for corner in corners]
+            if (_polygon_area(flat_coords[list(corners)]) > 0.0) != upward:
                 face.reverse()
             faces.append(tuple(face))
-        return faces
-    flat_index = [index for indices, _ in rings for index in indices]
-    flat_coords = np.vstack([coords for _, coords in rings])
-    triangles = mathutils.geometry.tessellate_polygon(
-        [[mathutils.Vector((x, y, 0.0)) for x, y in flat] for flat in projected])
-    for a, b, c in triangles:
-        triangle = flat_coords[[a, b, c], :2]
-        face = [flat_index[a], flat_index[b], flat_index[c]]
-        if (_polygon_area(triangle) > 0.0) != upward:
-            face.reverse()
-        faces.append(tuple(face))
     return faces
 
 
@@ -487,7 +508,7 @@ def sweep_mesh(polylines, settings):
             ring = np.column_stack([offset, points[:, 2] + height])
             rings.append((list(range(len(vertices), len(vertices) + len(ring))), ring))
             vertices.extend(map(tuple, ring))
-        groups = (_smoothing_runs(sharp, closed) if settings['smooth']
+        groups = (smoothing_runs(sharp, closed) if settings['smooth']
                   else np.zeros(len(points) if closed else len(points) - 1, dtype=np.uint32))
         # Outward-facing sides need the ring to run counter-clockwise around
         # the filled region while rising; flip otherwise.

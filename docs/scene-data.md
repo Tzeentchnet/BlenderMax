@@ -1041,10 +1041,10 @@ are relative to the level below and grow the filled region of the shape, so
 a spline inside an odd number of others (a hole) shrinks. Smoothing groups
 follow the spline: the sides between two corners (knots where the tangent
 breaks) share a group, and Bevel levels get separate groups unless they are
-smoothed across. Caps are n-gons, or triangles where splines nest. With
-Generate Material IDs on, caps get IDs 1 and 2 and sides 3, as on Lathe;
-Bevel has no such switch
-and always gets them (**Unknown** whether MAX does the same).
+smoothed across. Each outline gets a cap of its own: an n-gon, or triangles
+where it has holes. With Generate Material IDs on, caps get IDs 1 and 2 and
+sides 3, as on Lathe; Bevel has no such switch and always gets them
+(**Unknown** whether MAX does the same).
 
 ### Sweep
 
@@ -1055,7 +1055,10 @@ a shape object of its own at reference 2 + its index in the panel's list:
 Angle, Bar, Channel, Cylinder, Half Round, Pipe, Quarter Round, Tee, Tube,
 Wide Flange. The Cylinder section is a Circle whose legacy block holds the
 radius; its interpolation (steps, optimize, adaptive) is the legacy block
-at reference 2 of the Circle.
+at reference 2 of the Circle. The Bar section is a Rectangle: its legacy
+block holds length, width and corner radius (0, 1, 2), and its interpolation
+is at reference 2 too. The one sample of a Bar saves only that section and the
+Angle, the default.
 
 | ID | Parameter |
 | ---: | --- |
@@ -1069,17 +1072,26 @@ at reference 2 of the Circle.
 The IDs are **observed** on the 22 Sweeps of two production scenes (a
 cake stand and a wine rack), all of them a Cylinder with no offset,
 angle or mirror; IDs 5-9 are matched to the UI by their zero defaults
-only. A search of 10,120 production models found no other Sweep.
+only. A search of 10,120 production models found no other Sweep. A 3ds Max
+2026 test scene has one more, a Bar of 200 x 200 on a Rectangle, with the same
+values except ID 3.
 
-BlenderMax builds a Sweep only in that case. The Circle is sampled with its
-own interpolation, its local X taken as the path's up axis and Y as the
-side axis, and swept along the path's splines like a renderable spline's
-radial section (same frames and miters). Open paths get an n-gon cap at
-each end, facing out along the path; caps are smoothing group 0 and the
-sides one group. Every face uses material ID 1 and no mapping channel is
-generated. A custom section, any other built-in, a non-zero offset, angle
-or mirror, or a missing section shape keeps the shape as a curve and
-reports the reason.
+BlenderMax builds a Sweep only with one of these two sections and no offset,
+angle or mirror. The section is sampled with its own interpolation, its local
+Y taken as the path's up axis and X as the side axis, and swept along the
+path's splines like a renderable spline's section (same frames and miters).
+That the section is centered on the path is **observed** in a screenshot of the
+Bar. That the Length of a Bar is its height is from the 3ds Max help; the only
+sample is square. Open paths get an n-gon cap at each end, facing out along
+the path, with smoothing group 0.
+
+The edges of a Bar are hard at the corners of the section and of the path,
+even with Smooth Section and Smooth Path on. This is **observed** in the same
+screenshot, which shows both settings. The sides of a Cylinder are one group;
+how 3ds Max smooths them at a corner of the path is **unknown**. Every face
+uses material ID 1 and no mapping channel is generated. A custom section, any
+other built-in, a non-zero offset, angle or mirror, or a missing section shape
+keeps the shape as a curve and reports the reason.
 
 ### Edit Spline below a generator
 
@@ -1118,14 +1130,17 @@ of its result and the size of each selection. They show two cases:
   splines. For one with 38 points and 18 sides, Edit Poly saves 684 vertices,
   1,320 edges and 642 faces: the tube, plus two faces at each open end.
 
-BlenderMax fills a shape when a Shell or Edit Poly is its lowest modifier
-other than Edit Spline, whose saved shape is then used. The faces look along
-local +Z and get material ID 1 and no smoothing group. The direction is
+A UVW Map fills the shape too. This is **observed** in the thumbnail saved in a
+3ds Max 2026 scene, which shows a Rectangle with only a UVW Map as a face.
+
+BlenderMax fills a shape when a Shell, Edit Poly or UVW Map is its lowest
+modifier other than Edit Spline, whose saved shape is then used. The faces look
+along local +Z and get material ID 1 and no smoothing group. The direction is
 **inferred** from a screenshot of a 3ds Max 2026 scene, where a Shell on a
-Rectangle rises to +Z. Splines inside others are holes, which makes the faces
-triangles. The vertex order is **unknown**, so no edit of the Edit Poly is
-replayed. The swept mesh of the second case is not built: the shape stays a
-curve, and the report says so.
+Rectangle rises to +Z. Splines inside others are holes, and a spline with holes
+is filled with triangles. The vertex order is **unknown**, so no edit of the
+Edit Poly is replayed. The swept mesh of the second case is not built: the shape
+stays a curve, and the report says so.
 
 ### Edit Normals local data
 
@@ -1807,11 +1822,11 @@ losses that are not reported, see [what is and is not imported](coverage.md).
   with a moved center.
 - Lathe, Extrude and Bevel mapping coordinates, shape material IDs, Bevel's
   curved sides and keep-lines-from-crossing, and MAX's exact patch
-  tessellation; Sweep sections other than an unrotated built-in Cylinder;
-  other shape modifiers (Edit Spline without a Lathe, Extrude, Bevel, Sweep,
-  Shell or Edit Poly above it, Cap Holes, mesh modifiers other than Shell and
-  Edit Poly that convert a shape), and the swept mesh a shape with Enable In
-  Viewport hands to its modifiers.
+  tessellation; Sweep sections other than an unrotated built-in Bar or
+  Cylinder; other shape modifiers (Edit Spline without a Lathe, Extrude, Bevel,
+  Sweep, Shell, Edit Poly or UVW Map above it, Cap Holes, mesh modifiers other
+  than Shell, Edit Poly and UVW Map that convert a shape), and the swept mesh a
+  shape with Enable In Viewport hands to its modifiers.
 - Skin, Physique or Morpher on an XRef source object.
 - Animated material values, the Multi-Layer shader, where a 3ds Max 3 Bitmap keeps
   the channel it gives a number slot, which reference of a V-Ray material holds

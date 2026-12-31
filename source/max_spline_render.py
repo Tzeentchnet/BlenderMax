@@ -15,6 +15,8 @@ import math
 
 import numpy as np
 
+from . import max_splines
+
 # Reference of the shape's rendering ParamBlock on every ShapeObject.
 RENDER_PARAMS_REF = 0
 
@@ -233,6 +235,17 @@ def _groups(turns, threshold, side_count, side_smooth, closed):
     return (np.uint32(1) << (sides[None, :] + 3 * runs[:, None]).astype(np.uint32)).astype(np.uint32)
 
 
+def _corner_groups(path_corners, outline_corners, closed):
+    """Smoothing group per face, indexed [segment][side], broken at every corner.
+
+    Uses one bit for each pair of path run and section run, so faces on
+    either side of a corner never share one.
+    """
+    runs = np.log2(max_splines.smoothing_runs(path_corners, closed)).astype(np.int64)
+    sides = np.log2(max_splines.smoothing_runs(outline_corners, True)).astype(np.int64)
+    return (np.uint32(1) << (sides[None, :] + 3 * runs[:, None]).astype(np.uint32)).astype(np.uint32)
+
+
 def _cap(ring, outward):
     """A cap face over ring vertex indices, wound to face ``outward``."""
     face, points = ring
@@ -242,11 +255,12 @@ def _cap(ring, outward):
     return tuple(face) if float(np.dot(normal, outward)) >= 0.0 else tuple(reversed(face))
 
 
-def sweep_mesh(polylines, settings, outline=None, caps=False):
+def sweep_mesh(polylines, settings, outline=None, caps=False, outline_corners=None):
     """Sweep the section along sampled splines.
 
     ``polylines`` are ``(points (N, 3), sharp, closed)`` tuples in shape
-    space (``sharp`` is not used: Auto Smooth decides smoothing). Returns
+    space (``sharp`` is only used with ``outline_corners``: otherwise Auto
+    Smooth decides smoothing). Returns
     (vertices (V, 3), faces, smoothing groups, uv) where ``uv`` is None or
     (coordinates (T, 3), faces) for map channel 1: U wraps once around the
     section and V runs once along each spline.
@@ -254,7 +268,9 @@ def sweep_mesh(polylines, settings, outline=None, caps=False):
     ``outline`` replaces the section the settings describe, as (N, 2) offsets
     along the (up, side) axes wound from up toward side. ``caps`` closes the
     ends of open splines with one flat face each (smoothing group 0); it
-    needs ``gen_uvs`` off.
+    needs ``gen_uvs`` off. ``outline_corners`` flags the points of the
+    outline where its direction breaks; the smoothing then stops at those
+    corners and at the sharp points of each spline.
     """
     if caps and settings['gen_uvs']:
         raise ValueError("capped sweeps generate no mapping")
@@ -264,13 +280,14 @@ def sweep_mesh(polylines, settings, outline=None, caps=False):
     threshold = settings['threshold']
     side_smooth = threshold is None or side_turn <= threshold + 1e-6
     vertices, faces, smoothing, uv_coords, uv_faces = [], [], [], [], []
-    for points, _, closed in polylines:
+    for points, sharp, closed in polylines:
         points = np.asarray(points, dtype=np.float64)
         if len(points) < (3 if closed else 2):
             continue
         rings, before, after, lengths = _rings(points, closed, outline)
         turns = np.arccos(np.clip(np.einsum('ij,ij->i', before, after), -1.0, 1.0))
-        groups = _groups(turns, threshold, side_count, side_smooth, closed)
+        groups = (_groups(turns, threshold, side_count, side_smooth, closed) if outline_corners is None
+                  else _corner_groups(sharp, outline_corners, closed))
         base = len(vertices)
         vertices.extend(map(tuple, rings.reshape(-1, 3)))
         uv_base = len(uv_coords)
