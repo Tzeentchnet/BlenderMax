@@ -334,6 +334,6 @@ These are useful in scripts, or to find imported data again:
 | [`source/max_spline_render.py`](../source/max_spline_render.py) | Meshes of renderable splines |
 | [`source/max_splines.py`](../source/max_splines.py) | Spline sampling, Lathe, Extrude, Bevel |
 | [`source/max_sweep.py`](../source/max_sweep.py) | Sweep |
-| [`source/max_texmaps.py`](../source/max_texmaps.py) | RGB Tint, Normal Bump, Checker, bitmap placement, the channel of a Bitmap, and the nodes for these, bump, and maps of a number or a color |
+| [`source/max_texmaps.py`](../source/max_texmaps.py) | VRayBitmap, RGB Tint, Normal Bump, Mix, Color Correction, Checker, bitmap placement, the channel of a Bitmap, and the nodes for these, bump, and maps of a number or a color |
 | [`source/max_uvwmap.py`](../source/max_uvwmap.py) | UVW Map projections |
 | [`source/max_xref.py`](../source/max_xref.py) | XRef records |

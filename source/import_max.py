@@ -25,6 +25,7 @@ import struct
 import traceback
 import mathutils
 import numpy as np
+from dataclasses import replace
 from pathlib import Path, PureWindowsPath
 from types import SimpleNamespace
 from typing import NamedTuple
@@ -1499,7 +1500,19 @@ def get_property(properties, idx):
     return None
 
 
+def get_vray_bitmap_path(texmap):
+    """The file of a VRayBitmap: its first block keeps the asset GUID in ``0x000F`` > ``0x0002``."""
+    for block in get_references(texmap):
+        asset = block.get_first(0x000F) if block is not None else None
+        guid = asset.get_first(0x0002) if asset is not None and hasattr(asset, 'get_first') else None
+        if guid is not None:
+            return get_metadata(guid.data)
+    return None
+
+
 def get_bitmap(chunk):
+    if chunk is not None and get_guid(chunk) == max_texmaps.VRAY_BITMAP:
+        return get_vray_bitmap_path(chunk)
     if (chunk is not None):
         pathstring = matlib = None
         parameters = get_references(chunk)
@@ -1748,11 +1761,11 @@ def set_self_illumination_map(material, texmaps, slot, use_color, amount, color)
     if use_color:
         key = 'emitmap'
         material.set(key, path)
-        material.set('emissive', color)
+        mix = set_emission_color(material, info.mix, color, mix)
         material.set('emission_strength', 1.0)
     else:
         key = 'glowmap'
-        if not set_number_map(material, key, path, info.mono):
+        if not set_number_map(material, key, path, info.mono, info.mix):
             set_self_illumination(material, use_color, amount + (1.0 - amount) * mix, color)
             return True
         material.set('emissive', material.get('diffuse', (0.8, 0.8, 0.8)))
@@ -1763,10 +1776,25 @@ def set_self_illumination_map(material, texmaps, slot, use_color, amount, color)
     return True
 
 
+def set_emission_color(material, mix, color, amount=1.0):
+    """Keep the color that shows beside an emission map; return the share of the map.
+
+    That is the ``mix`` of a TexmapInfo and, where the amount of the slot is
+    below 1, the material's own ``color``.
+    """
+    if mix is not None:
+        shade, weight = mix
+        rest = weight * amount + 1.0 - amount
+        color = max_texmaps.blend_colors(shade, color or (0.0, 0.0, 0.0), (1.0 - amount) / rest)
+        amount = 1.0 - rest
+    material.set('emissive', color)
+    return amount
+
+
 def get_map_image(texmap):
-    """(path, number channel) of a renderer material's map; the path is None if it is not read."""
+    """(path, number channel, mixed color) of a renderer material's map; the path is None if it is not read."""
     info = texmap_info(texmap)
-    return texmap_path(info) or get_legacy_bitmap_path(texmap), info and info.mono
+    return texmap_path(info) or get_legacy_bitmap_path(texmap), info and info.mono, info and info.mix
 
 
 def set_emission_maps(material, weight_map, color_map):
@@ -1782,7 +1810,10 @@ def set_emission_maps(material, weight_map, color_map):
     if weight_map is not None and set_number_map(material, 'glowmap', *weight_map):
         material.set('glowmap_scale', material.get('emission_strength'))
     if color_map is not None:
-        material.set('emitmap', color_map[0])
+        path, _, *mix = color_map
+        material.set('emitmap', path)
+        if any(mix):
+            material.set('emitmap_amount', set_emission_color(material, mix[0], None))
 
 
 def get_standard_material(refs):
@@ -1794,9 +1825,7 @@ def get_standard_material(refs):
             material = Material()
             parameter = get_references(colors)[0]
             slots = SHADER_SLOTS.get(get_guid(colors), MapSlots())
-            diffuse = set_texmap_extras(material, texmap_info(get_texmap_slot(texmaps, slots.diffuse)))
-            bitmap = texmap_path(diffuse)
-            set_placement(material, 'bitmap', diffuse)
+            set_diffuse_map(material, get_texmap_slot(texmaps, slots.diffuse))
             set_bump(material, texmaps, slots.bump)
             material.set('ambient', get_color(parameter, 0x00))
             material.set('diffuse', get_color(parameter, 0x01))
@@ -1807,8 +1836,6 @@ def get_standard_material(refs):
             material.set('refraction', get_value(parablock, 0x06))
             material.set('opacity', get_value(parablock, 0x01))
             set_number_maps(material, texmaps, slots)
-            if (bitmap is not None):
-                material.set('bitmap', bitmap)
     except Exception as exc:
         note("Material", "StandardMtl could not be read: %s" % exc)
     return material
@@ -1997,17 +2024,20 @@ def get_physical_material(phys):
         textures = get_reference(colors)
         values = max_texmaps.paramblock2_params(colors)
 
-        def read_map(index):
+        def read_map(index, label, rest="the value is used"):
             if not is_physical_map_on(values, index):
                 return None
             try:
-                return get_bitmap(textures.get(index))
+                return get_noted_bitmap(textures.get(index), label, rest)
             except Exception as exc:
                 # The other maps and the colors are still read.
                 note("Material", "PhysicalMtl map %d could not be read: %s" % (index, exc))
                 return None
 
-        bitmap, glossmap, normalmap, transmap = map(read_map, (1, 2, 21, PHYS_CUTOUT_MAP))
+        bitmap = read_map(1, "base color", "the color is used")
+        glossmap = read_map(2, "reflectivity")
+        normalmap = read_map(21, "bump", "the surface is smooth")
+        transmap = read_map(PHYS_CUTOUT_MAP, "cutout", "the material is opaque")
         material.set('diffuse', get_rgb(colors, 0x02))
         material.set('specular', get_rgb(colors, 0x0A))
         set_physical_surface(material, colors, textures)
@@ -2064,10 +2094,33 @@ def get_raytrace_material(rays):
     return material
 
 
-def set_vray_self_illumination(material, vray):
-    """Self-illumination of a VRayMtl: 0x51 color, 0x53 multiplier; reference 24 is its map."""
-    values = max_texmaps.paramblock2_params(vray.get(1))
-    color_map = vray.get(24)
+# VRayMtl keeps map i in reference 7 + i. Its block in reference 4 holds a switch
+# for each, 0x96 + i, and an amount in percent, 0xC8 + i.
+VRAY_FIRST_MAP, VRAY_MAP_BLOCK, VRAY_MAP_ON, VRAY_MAP_AMOUNT = 7, 4, 0x96, 0xC8
+VRAY_DIFFUSE, VRAY_REFLECTION, VRAY_BUMP, VRAY_GLOSSINESS, VRAY_OPACITY, VRAY_SELF_ILLUM = 0, 1, 3, 4, 12, 17
+# The other maps, which are not imported. Those after 17 are not known by name.
+VRAY_OTHER_MAPS = {2: "refraction", 5: "refraction glossiness", 6: "displacement", 7: "environment",
+                   8: "translucency", 9: "refraction IOR", 10: "highlight glossiness", 11: "reflection IOR",
+                   13: "roughness", 14: "anisotropy", 15: "anisotropy rotation", 16: "fog color"}
+
+
+def get_vray_maps(vray):
+    """{index: (map, amount)} of the maps a VRayMtl uses; an amount of 1.0 is 100%."""
+    values = max_texmaps.paramblock2_params(vray.get(VRAY_MAP_BLOCK))
+    maps = {}
+    for reference, texmap in sorted(vray.items()):
+        index = reference - VRAY_FIRST_MAP
+        if index < 0 or texmap is None or get_super_id(texmap) != max_texmaps.TEXMAP_SUPER_ID:
+            continue
+        amount = values.get(VRAY_MAP_AMOUNT + index, 30.0 if index == VRAY_BUMP else 100.0) / 100.0
+        if values.get(VRAY_MAP_ON + index, 1) and amount:
+            maps[index] = texmap, amount
+    return maps
+
+
+def set_vray_self_illumination(material, block, color_map=None):
+    """Self-illumination of a VRayMtl: 0x51 color, 0x53 multiplier. A map replaces the color."""
+    values = max_texmaps.paramblock2_params(block)
     set_self_illumination(material, True, None, values.get(0x51) if color_map is None else (1.0, 1.0, 1.0))
     if material.get('emission_strength') is not None:
         material.set('emission_strength', values.get(0x53, 1.0))
@@ -2075,39 +2128,59 @@ def set_vray_self_illumination(material, vray):
         set_emission_maps(material, None, get_map_image(color_map))
 
 
+def set_vray_reflection_map(material, texmap, amount):
+    """The reflection map colors the highlight."""
+    info = texmap_info(texmap)
+    path = texmap_path(info)
+    if path is None:
+        note_unread_map("reflection", texmap)
+        return
+    if amount < 1.0 or info.tint is not None or info.mix is not None:
+        note("Material", "the reflection map is used without its amount and the colors mixed into it")
+    material.set('glossmap', path)
+    set_placement(material, 'glossmap', info)
+
+
+def set_vray_bump_map(material, texmap, amount):
+    """The bump map: also a VRayNormalMap, whose first block refers to its image."""
+    info = texmap_info(texmap)
+    if info is None:
+        block = next(iter(get_references(texmap)), None)
+        image = texmap_info(next(iter(get_references(block)), None))
+        if texmap_path(image) is not None:
+            info = replace(image, normal_strength=1.0)
+    set_bump_map(material, texmap, info, amount)
+
+
 def get_vray_material(vray):
     material = Material()
     try:
         parameter = vray.get(1)
-        bitmap = get_bitmap(vray.get(7))
-        shinmap = get_bitmap(vray.get(8))
-        material.set('shinmap_inverted', True)  # a glossiness, as the value is
-        glossmap = get_bitmap(vray.get(11))
-        transmap = get_bitmap(vray.get(19))
-        normal = get_references(vray.get(10))
+        maps = get_vray_maps(vray)
         material.set('diffuse', get_color(parameter, 0x01))
         material.set('specular', get_color(parameter, 0x02))
         material.set('shinines', get_value(parameter, 0x03))
-        set_vray_self_illumination(material, vray)
         material.set('glossines', get_value(parameter, 0x06))
         material.set('metallic', get_value(parameter, 0x19))
         material.set('refraction', get_value(parameter, 0x09))
         material.set('opacity', 1.0 - get_value(parameter, 0x1D))
-        if (bitmap is not None):
-            material.set('bitmap', bitmap)
-        if (shinmap is not None):
-            material.set('shinmap', shinmap)
-        if (glossmap is not None):
-            material.set('glossmap', glossmap)
-        if (transmap is not None):
-            material.set('transmap', transmap)
-        if (normal and len(normal) > 0):
-            material.set('strength', get_value(parameter, 0x06))
-            refs = get_references(normal[0])
-            if refs:
-                normalmap = get_bitmap(refs[0])
-                if (normalmap is not None):
-                    material.set('normalmap', normalmap)
+        set_vray_self_illumination(material, parameter, maps.pop(VRAY_SELF_ILLUM, (None,))[0])
+        for index, read in ((VRAY_DIFFUSE, set_diffuse_map), (VRAY_REFLECTION, set_vray_reflection_map),
+                            (VRAY_BUMP, set_vray_bump_map)):
+            if index in maps:
+                read(material, *maps.pop(index))
+        for index, target in ((VRAY_GLOSSINESS, ('shinmap', 'shinines', 1.0, "reflection glossiness")),
+                              (VRAY_OPACITY, ('transmap', 'opacity', 1.0, "opacity"))):
+            if index in maps:
+                texmap, amount = maps.pop(index)
+                info = texmap_info(texmap)
+                if info is not None and info.bitmap is texmap:
+                    # Which channel V-Ray takes from an image is not known.
+                    info = replace(info, mono=None)
+                replace_number(material, target, info, min(amount, 1.0))
+        if maps:
+            names = [VRAY_OTHER_MAPS.get(index, "slot %d" % (index + 1)) for index in sorted(maps)]
+            note("Material", "V-Ray maps not imported: %s" % ", ".join(names))
     except Exception as exc:
         note("Material", "VrayMtl could not be read: %s" % exc)
     return material
@@ -2118,11 +2191,11 @@ def get_corona_material(mtl):
     try:
         corona = mtl[0].children
         parameter = get_reference(mtl[0])
-        bitmap = get_bitmap(parameter.get(0))
-        shinmap = get_bitmap(parameter.get(1))
+        bitmap = get_noted_bitmap(parameter.get(0), "diffuse", "the color is used")
+        shinmap = get_noted_bitmap(parameter.get(1), "glossiness")
         material.set('shinmap_inverted', True)  # a glossiness, as the value is
-        glossmap = get_bitmap(parameter.get(2))
-        transmap = get_bitmap(parameter.get(5))
+        glossmap = get_noted_bitmap(parameter.get(2), "reflection")
+        transmap = get_noted_bitmap(parameter.get(5), "opacity")
         normal = get_references(parameter.get(6))
         material.set('diffuse', get_parameter(corona[0x03], 1))
         material.set('specular', get_parameter(corona[0x05], 1))
@@ -2144,7 +2217,7 @@ def get_corona_material(mtl):
             values = normal[0].children
             refs = get_references(normal[0])
             if refs:
-                normalmap = get_bitmap(refs[0])
+                normalmap = get_noted_bitmap(refs[0], "normal", "the surface is smooth")
                 material.set('strength', get_parameter(values[0x03], 2))
                 if (normalmap is not None):
                     material.set('normalmap', normalmap)
@@ -2158,11 +2231,11 @@ def get_skinhair_material(mtl):
     try:
         corona = mtl[0].children
         parameter = get_reference(mtl[0])
-        bitmap = get_bitmap(parameter.get(0))
-        shinmap = get_bitmap(parameter.get(1))
+        bitmap = get_noted_bitmap(parameter.get(0), "diffuse", "the color is used")
+        shinmap = get_noted_bitmap(parameter.get(1), "glossiness")
         material.set('shinmap_inverted', True)  # a glossiness, as the value is
-        glossmap = get_bitmap(parameter.get(5))
-        transmap = get_bitmap(parameter.get(2))
+        glossmap = get_noted_bitmap(parameter.get(5), "reflection")
+        transmap = get_noted_bitmap(parameter.get(2), "opacity")
         normal = get_references(parameter.get(6))
         material.set('diffuse', get_parameter(corona[0x03], 1))
         material.set('specular', get_parameter(corona[0x0A], 1))
@@ -2182,7 +2255,7 @@ def get_skinhair_material(mtl):
             values = normal[0].children
             refs = get_references(normal[0])
             if refs:
-                normalmap = get_bitmap(refs[0])
+                normalmap = get_noted_bitmap(refs[0], "normal", "the surface is smooth")
                 material.set('strength', get_parameter(values[0x03], 2))
                 if (normalmap is not None):
                     material.set('normalmap', normalmap)
@@ -2200,8 +2273,8 @@ def get_corophysical_material(mtl):
         color = get_references(parameter.get(2))
         bitmap = get_bitmap(ambient[0])
         if bitmap is None:
-            bitmap = get_bitmap(parameter.get(0))
-        shinmap = get_bitmap(parameter.get(18))
+            bitmap = get_noted_bitmap(parameter.get(0), "base color", "the color is used")
+        shinmap = get_noted_bitmap(parameter.get(18), "roughness")
         specmap = get_bitmap(get_reference(color[0]).get(0)) if color else None
         normal = get_references(parameter.get(20))
         material.set('diffuse', get_parameter(corona[0x52], 1))
@@ -2222,7 +2295,7 @@ def get_corophysical_material(mtl):
             material.set('strength', get_parameter(values[0x03], 2))
             refs = get_references(normal[0])
             if refs:
-                normalmap = get_bitmap(refs[0])
+                normalmap = get_noted_bitmap(refs[0], "normal", "the surface is smooth")
                 if (normalmap is not None):
                     material.set('normalmap', normalmap)
     except Exception as exc:
@@ -2313,7 +2386,7 @@ def get_legacy_bitmap_path(bitmap):
 
 
 def texmap_info(texmap):
-    """Follow RGB Tint and Normal Bump to their Bitmap; decode a Checker."""
+    """Follow RGB Tint, Normal Bump, Mix and Color Correction to their image; decode a Checker."""
     return max_texmaps.resolve(texmap, get_guid, get_super_id, get_references, get_paramblock_values)
 
 
@@ -2324,12 +2397,44 @@ def texmap_path(info):
     return get_legacy_bitmap_path(info.bitmap)
 
 
-def set_texmap_extras(material, info):
-    """Keep a diffuse slot's tint or checker on the material; return ``info``."""
-    if info is not None:
-        material.set('tint', info.tint)
-        material.set('checker', info.checker)
-    return info
+def note_unread_map(label, texmap, rest="the color is used"):
+    """Report a map of the material that gives no image; ``texmap`` may be None."""
+    if texmap is None:
+        return
+    name = get_cls_name(texmap).strip("'")
+    if get_guid(texmap) in {max_texmaps.BITMAP, max_texmaps.VRAY_BITMAP}:
+        note("Material", "%s map (%s) names no image; %s" % (label, name, rest))
+    else:
+        note("Material", "%s map (%s) is not imported; %s" % (label, name, rest))
+
+
+def get_noted_bitmap(texmap, label, rest="the value is used"):
+    """``get_bitmap`` of a renderer material's map, reported when it gives no image."""
+    path = get_bitmap(texmap)
+    if path is None:
+        note_unread_map(label, texmap, rest)
+    return path
+
+
+def set_diffuse_map(material, texmap, amount=1.0):
+    """Keep the map of the base color: an image with its tint and mix, or a Checker.
+
+    It replaces the diffuse color, which must be set for an ``amount`` below 1.
+    """
+    if texmap is None:
+        return
+    info = texmap_info(texmap)
+    path = texmap_path(info)
+    if path is None and (info is None or info.checker is None):
+        note_unread_map("diffuse", texmap)
+        return
+    if amount < 1.0:
+        info = max_texmaps.mix_color(info, material.get('diffuse', (0.8, 0.8, 0.8)), 1.0 - amount)
+    material.set('bitmap', path)
+    material.set('tint', info.tint)
+    material.set('mix', info.mix)
+    material.set('checker', info.checker)
+    set_placement(material, 'bitmap', info)
 
 
 def set_placement(material, key, info):
@@ -2389,11 +2494,15 @@ NUMBER_MAPS = (
 )
 
 
-def set_number_map(material, key, path, mono):
-    """Keep map ``key`` and the channel its Bitmap gives; False when that is always 1."""
+def set_number_map(material, key, path, mono, mix=None):
+    """Keep map ``key``, the channel its Bitmap gives and a color mixed into it.
+
+    False when the channel is always 1.
+    """
     if mono == max_texmaps.OPAQUE:
         return False
     material.set(key, path)
+    material.set(key + '_mix', mix)
     if mono is not None:
         material.set(key + '_alpha', mono == max_texmaps.ALPHA)
     return True
@@ -2411,37 +2520,46 @@ def set_number_maps(material, texmaps, slots):
         if texmap is None:
             continue
         amount = min(get_texmap_amount(texmaps, slot), 1.0)
-        if amount <= 0.0:
-            continue
-        info = texmap_info(texmap)
-        path = texmap_path(info)
-        if path is None and key == 'transmap' and material.get(value_key) == 0.0:
-            # The map replaces this 0, which would hide the object without it.
-            material.set(value_key, 1.0)
-            note("Material", "opacity map is not imported; the material is opaque")
-        elif path is None:
-            note("Material", "%s map is not imported; the value is used" % label)
-        elif set_number_map(material, key, path, info.mono):
-            material.set(key + '_amount', amount)
-            material.set(key + '_inverted', key == 'shinmap')
-            set_placement(material, key, info)
-        else:
-            value = material.get(value_key, default)
-            material.set(value_key, value + (1.0 - value) * amount)
+        if amount > 0.0:
+            replace_number(material, (key, value_key, default, label), texmap_info(texmap), amount)
+
+
+def replace_number(material, target, info, amount):
+    """Let the map ``info`` replace a number by ``amount``; ``target`` is a row of NUMBER_MAPS without its slot."""
+    key, value_key, default, label = target
+    path = texmap_path(info)
+    if path is None and key == 'transmap' and material.get(value_key) == 0.0:
+        # The map replaces this 0, which would hide the object without it.
+        material.set(value_key, 1.0)
+        note("Material", "opacity map is not imported; the material is opaque")
+    elif path is None:
+        note("Material", "%s map is not imported; the value is used" % label)
+    elif set_number_map(material, key, path, info.mono, info.mix):
+        material.set(key + '_amount', amount)
+        material.set(key + '_inverted', key == 'shinmap')
+        set_placement(material, key, info)
+    else:
+        value = material.get(value_key, default)
+        material.set(value_key, value + (1.0 - value) * amount)
 
 
 def set_bump(material, texmaps, slot):
-    """Keep the bump slot: a Normal Bump as a normal map, a Bitmap as a height map.
+    """Keep the bump slot of a Standard material."""
+    texmap = get_texmap_slot(texmaps, slot)
+    set_bump_map(material, texmap, texmap_info(texmap), get_texmap_amount(texmaps, slot))
+
+
+def set_bump_map(material, texmap, info, amount):
+    """Keep a bump map: a Normal Bump as a normal map, an image as a height map.
 
     3ds Max scales both by the slot amount.
     """
-    info = texmap_info(get_texmap_slot(texmaps, slot))
     path = texmap_path(info)
     if path is None:
-        if info is not None and info.checker is not None:
-            note("Material", "a Checker in the bump slot is not reproduced")
+        note_unread_map("bump", texmap, "the surface is smooth")
         return
-    amount = get_texmap_amount(texmaps, slot)
+    if info.mix is not None:
+        amount *= 1.0 - info.mix[1]  # a plain color has no slope
     if info.normal_strength is not None:
         key = 'normalmap'
         material.set('strength', info.normal_strength * amount)
@@ -2477,11 +2595,7 @@ def get_legacy_standard_material(refs):
     ior = values.get(10)
     if ior is not None and ior > 0.0:
         material.set('refraction', ior)
-    diffuse = set_texmap_extras(material, texmap_info(get_texmap_slot(texmaps, LEGACY_SLOTS.diffuse)))
-    bitmap = texmap_path(diffuse)
-    if bitmap:
-        material.set('bitmap', bitmap)
-        set_placement(material, 'bitmap', diffuse)
+    set_diffuse_map(material, get_texmap_slot(texmaps, LEGACY_SLOTS.diffuse))
     set_number_maps(material, texmaps, LEGACY_SLOTS)
     set_bump(material, texmaps, LEGACY_SLOTS.bump)
     return material
@@ -2760,6 +2874,8 @@ def adjust_material(resolver, obj, mat, name=None, fallback_maps=None, depth=0):
             return adjust_material(resolver, obj, get_scripted_delegate(mat),
                                    name=name or get_material_label(mat), fallback_maps=maps or fallback_maps,
                                    depth=depth + 1)
+        elif obj is not None:
+            note("Material", "%s is not supported; the object gets no material from it" % get_cls_name(mat).strip("'"))
         if isinstance(material, Material):
             if fallback_maps:
                 fill_maps(material, fallback_maps)
@@ -2814,6 +2930,11 @@ def link_number_map(resolver, shader, material, key, name, value, placed):
     amount = material.get(key + '_amount', 1.0)
     factor = amount * material.get(key + '_scale', 1.0)
     offset = value * (1.0 - amount)
+    mix = material.get(key + '_mix')
+    if mix is not None:
+        color, weight = mix
+        offset += factor * weight * sum(color) / 3.0
+        factor *= 1.0 - weight
     if material.get(key + '_inverted'):
         factor, offset = -factor, 1.0 - offset
     max_texmaps.link_number(shader, name, image_node, alpha, factor, offset)
@@ -2882,6 +3003,8 @@ def build_material(resolver, obj, objMaterial, material):
     tint = material.get('tint', None)
     if has_base_image and tint is not None and tint != max_texmaps.IDENTITY_TINT:
         max_texmaps.add_tint(shader, tint)
+    if has_base_image and material.get('mix') is not None:
+        max_texmaps.add_mix(shader, *material.get('mix'))
     link_number_map(resolver, shader, material, 'glowmap', "Emission Strength", emission_strength, placed)
     emitmap = material.get('emitmap')
     if emitmap is not None:

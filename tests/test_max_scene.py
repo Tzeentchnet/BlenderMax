@@ -2268,6 +2268,34 @@ class SurfaceTests(unittest.TestCase):
         self.assertEqual((bright.get('glossines'), bright.get('shinines')), (1.0, 1.0))
         self.assertEqual(self.notes(), [])
 
+    def test_unread_maps_are_reported(self):
+        def notes():
+            texts = self.notes()
+            max_report.clear()
+            return texts
+
+        self.with_maps(import_max.SHADER_BLINN, {1: None, 8: None}, (9, 6, 0.0), (10, 6, 0.1))
+        self.assertEqual(notes(), ["diffuse map (Stub) is not imported; the color is used",
+                                   "bump map (Stub) is not imported; the surface is smooth"])
+        self.with_maps(import_max.SHADER_BLINN, {1: None, 8: None}, (9, 6, 0.0), (10, 6, 0.1), enabled=0)
+        self.with_maps(import_max.SHADER_BLINN, {}, (9, 6, 0.0), (10, 6, 0.1))
+        self.assertEqual(notes(), [])
+        self.physical(maps={1: Node(0x0007), 2: Node(0x0007), 21: Node(0x0007), 24: Node(0x0007, guid=0x240)})
+        self.assertEqual(notes(), ["base color map (Stub) is not imported; the color is used",
+                                   "reflectivity map (Stub) is not imported; the value is used",
+                                   "bump map (Stub) is not imported; the surface is smooth",
+                                   "cutout map (Stub) names no image; the material is opaque"])
+        self.physical(maps={3: Node(0x0007)})
+        self.assertEqual(notes(), [])
+
+    def test_unsupported_material_is_reported(self):
+        obj = SimpleNamespace(data=SimpleNamespace(materials=[]))
+        with ExitStack() as stack:
+            stub_chunk_access(stack)
+            import_max.adjust_material(None, obj, Node(0x0001, guid=0x1234, super_id=0xC00))
+            import_max.adjust_material(None, obj, None)
+        self.assertEqual(self.notes(), ["Stub is not supported; the object gets no material from it"])
+
     def test_arnold_roughness_is_the_specular_one(self):
         def socket(name, value):
             return Node(0x0001, [Node(1, data=name.encode("UTF-16-LE")), Node(3, data=bytes(6) + f32(value))])
@@ -2560,7 +2588,7 @@ class EmissionTests(unittest.TestCase):
             material = self.last = import_max.Material()
             block = pblock2((0x33, 2, (1.0, 1.0, 1.0)), (0x51, 2, color), (0x52, 4, 1), (0x53, 0, multiplier))
             with patch.object(import_max, "get_map_image", side_effect=lambda path: (path or None, None)):
-                import_max.set_vray_self_illumination(material, {1: block, **({24: maps["map"]} if maps else {})})
+                import_max.set_vray_self_illumination(material, block, maps.get("map"))
             return self.emission(material)
 
         self.assertEqual(vray((0.0, 0.0, 0.0), 1.0), (None, None, False))
@@ -2696,6 +2724,159 @@ class EmissionTests(unittest.TestCase):
         self.assertEqual(inputs['Metallic'].links[0].from_socket.name, "Color")
         self.assertEqual(loads, [("sign.tga", False), ("glow.tga", True)])
         self.assertEqual(build(metalmap="missing.tga", metallic=0.25)['Metallic'].default_value, 0.25)
+
+
+class VRayMaterialTests(unittest.TestCase):
+    """VRayMtl maps: the slot order, switches and amounts, and VRayBitmap and Mix in them."""
+
+    GRAY = (0.5, 0.5, 0.5)
+    BLUE = (0.0, 0.25, 1.0)
+    FLOOR, WALL = b"floor-asset-guid", b"wall-asset-guid."
+
+    def setUp(self):
+        max_report.clear()
+        self.addCleanup(max_report.clear)
+
+    def notes(self):
+        return [entry[3] for entry in max_report.entries()]
+
+    def image(self, asset=FLOOR, tiling=(1.0, 1.0)):
+        """A VRayBitmap with the references 3ds Max 2026 saves."""
+        block = pblock2((1, 0, 1.0), (2, 1, 4), (9, 0, 1.0), (16, 4, 0))
+        block.children.append(Node(0x000F, [Node(0x0002, data=asset)]))
+        placement = Node(0x0001, guid=0x0100, super_id=0xC20,
+                         refs=[legacy_block({0: 0.0, 1: 0.0, 2: tiling[0], 3: tiling[1], 12: 0.0})])
+        return Node(0x0001, guid=import_max.max_texmaps.VRAY_BITMAP, super_id=0xC10, refs=[
+            block, pblock2((10, 1, 1000)), placement, pblock2((15, 0, 1.0)), Node(0x0001, guid=0x0100, super_id=0xC40),
+            pblock2((41, 1, 0))])
+
+    def mix(self, amount, inner, color=BLUE):
+        block = pblock2((0, 6, amount), (3, 4, 0), (4, 2, (0.0, 0.0, 0.0)), (5, 2, color), (9, 4, 1), (10, 4, 1), (11, 4, 1))
+        return Node(0x0001, guid=0x0230, super_id=0xC10, refs=[block, inner, None, None, None])
+
+    def other(self):
+        return Node(0x0001, guid=0x0234, super_id=0xC10)
+
+    def material(self, maps, *settings, opacity=0.0):
+        """The material with ``maps`` {slot: map}; ``settings`` are records of the block of the maps."""
+        surface = pblock2((1, 2, self.GRAY), (2, 2, self.BLUE), (3, 0, 0.75), (6, 0, 1.0), (9, 0, 1.6), (0x19, 0, 0.0),
+                          (0x1D, 0, opacity), (0x51, 2, (0.0, 0.0, 0.0)), (0x53, 0, 1.0))
+        refs = {0: None, 1: surface, 4: pblock2(*settings), 5: pblock2((0x29, 0, 0.25)),
+                **{7 + slot: texmap for slot, texmap in maps.items()}}
+        with ExitStack() as stack:
+            stub_chunk_access(stack)
+            stack.enter_context(patch.object(import_max, "META_DATA", {self.FLOOR: "X:\\floor.jpg", self.WALL: "X:\\wall.jpg"}))
+            return import_max.get_vray_material(refs)
+
+    def test_floor_with_a_mixed_vray_bitmap(self):
+        # The floor of issue #15: 88% image and 12% of a gray, tiled by its placement.
+        material = self.material({0: self.mix(0.12, self.image(tiling=(0.000333, 0.00025)), (0.632, 0.632, 0.632))},
+                                 (0x96, 4, 1), (0xC8, 0, 100.0))
+        self.assertEqual(material.get('bitmap'), "X:\\floor.jpg")
+        color, weight = material.get('mix')
+        self.assertAlmostEqual(weight, 0.12, places=6)
+        self.assertAlmostEqual(color[0], 0.632, places=6)
+        for value, expected in zip(material.get('bitmap_placement').tiling, (0.000333, 0.00025), strict=True):
+            self.assertAlmostEqual(value, expected, places=8)
+        self.assertEqual(material.get('diffuse'), self.GRAY)
+        self.assertEqual(self.notes(), [])
+
+    def test_slot_order(self):
+        material = self.material({0: self.image(), 1: self.image(self.WALL)})
+        self.assertEqual([material.get(key) for key in ('bitmap', 'glossmap', 'shinmap', 'transmap')],
+                         ["X:\\floor.jpg", "X:\\wall.jpg", None, None])
+        material = self.material({4: self.image(), 12: self.image(self.WALL)}, (0xCC, 0, 50.0))
+        self.assertEqual([material.get(key) for key in ('bitmap', 'glossmap', 'shinmap', 'transmap')],
+                         [None, None, "X:\\floor.jpg", "X:\\wall.jpg"])
+        # The slot holds a glossiness, like the value beside it.
+        self.assertEqual([material.get(key) for key in ('shinmap_inverted', 'shinmap_amount', 'shinines')], [True, 0.5, 0.75])
+        self.assertEqual([material.get(key) for key in ('transmap_inverted', 'transmap_amount', 'transmap_alpha')],
+                         [False, 1.0, None])
+        material = self.material({17: self.image()})
+        self.assertEqual((material.get('emitmap'), material.get('emission_strength')), ("X:\\floor.jpg", 1.0))
+        self.assertEqual(self.notes(), [])
+
+    def test_switches_and_amounts(self):
+        every = {slot: self.image() for slot in (0, 1, 3, 4, 12, 17)}
+        off = self.material(every, *((0x96 + slot, 4, 0) for slot in every))
+        keys = ('bitmap', 'glossmap', 'bumpmap', 'shinmap', 'transmap', 'emitmap')
+        self.assertEqual([off.get(key) for key in keys], [None] * 6)
+        none = self.material(every, *((0xC8 + slot, 0, 0.0) for slot in every if slot != 17), (0x96 + 17, 4, 0))
+        self.assertEqual([none.get(key) for key in keys], [None] * 6)
+        # The rest of the diffuse amount is the diffuse color.
+        self.assertEqual(self.material({0: self.image()}, (0xC8, 0, 75.0)).get('mix'), (self.GRAY, 0.25))
+        self.assertEqual(self.notes(), [])
+        self.assertEqual(self.material({1: self.image()}, (0xC9, 0, 50.0)).get('glossmap'), "X:\\floor.jpg")
+        self.assertEqual(self.notes(), ["the reflection map is used without its amount and the colors mixed into it"])
+
+    def test_bump(self):
+        # An image is a height map. The amount of the bump slot is 30% by default.
+        material = self.material({3: self.image(tiling=(2.0, 4.0))})
+        self.assertEqual((material.get('bumpmap'), material.get('bump_amount')), ("X:\\floor.jpg", 0.3))
+        self.assertEqual(material.get('bumpmap_placement').tiling, (2.0, 4.0))
+        self.assertIsNone(material.get('normalmap'))
+        half = self.material({3: self.mix(0.5, self.image())}, (0xCB, 0, 50.0))
+        self.assertEqual(half.get('bump_amount'), 0.25)
+        normal_bump = Node(0x0001, guid=import_max.max_texmaps.NORMAL_BUMP, super_id=0xC10,
+                           refs=[pblock2((0, 0, 0.5)), self.image(), None])
+        vray_normal = Node(0x0001, guid=0x1234, super_id=0xC10, refs=[Node(0x0001, guid=0x82, refs=[self.image()])])
+        for texmap, strength in ((normal_bump, 0.25), (vray_normal, 0.5)):
+            material = self.material({3: texmap}, (0xCB, 0, 50.0))
+            self.assertEqual((material.get('normalmap'), material.get('strength')), ("X:\\floor.jpg", strength))
+            self.assertIsNone(material.get('bumpmap'))
+        self.assertEqual(self.notes(), [])
+
+    def test_unread_maps_are_reported(self):
+        def notes(maps, **values):
+            max_report.clear()
+            self.material(maps, **values)
+            return self.notes()
+
+        self.assertEqual(notes({0: self.other()}), ["diffuse map (Stub) is not imported; the color is used"])
+        self.assertEqual(notes({0: self.image(b"unlisted-asset..")}), ["diffuse map (Stub) names no image; the color is used"])
+        self.assertEqual(notes({1: self.other()}), ["reflection map (Stub) is not imported; the color is used"])
+        self.assertEqual(notes({3: self.other()}), ["bump map (Stub) is not imported; the surface is smooth"])
+        self.assertEqual(notes({4: self.other()}), ["reflection glossiness map is not imported; the value is used"])
+        self.assertEqual(notes({12: self.other()}), ["opacity map is not imported; the value is used"])
+        self.assertEqual(notes({12: self.other()}, opacity=1.0), ["opacity map is not imported; the material is opaque"])
+        self.assertEqual(notes({17: self.other()}), ["emission map is not imported; the material does not glow"])
+        self.assertEqual(notes({2: self.image(), 6: self.other(), 21: self.image()}),
+                         ["V-Ray maps not imported: refraction, displacement, slot 22"])
+
+    def test_mixed_number_and_emission_maps(self):
+        material = self.material({4: self.mix(0.25, self.image()), 17: self.mix(0.25, self.image())})
+        self.assertEqual((material.get('shinmap_mix'), material.get('shinmap_alpha')), ((self.BLUE, 0.25), False))
+        self.assertEqual((material.get('emitmap_amount'), material.get('emissive')), (0.75, self.BLUE))
+        self.assertEqual(self.notes(), [])
+        # Half a map that is 3/4 image and 1/4 blue, and half the material's own gray.
+        half = import_max.Material()
+        self.assertEqual(import_max.set_emission_color(half, (self.BLUE, 0.25), self.GRAY, 0.5), 0.375)
+        for value, expected in zip(half.get('emissive'), (0.4, 0.45, 0.6), strict=True):
+            self.assertAlmostEqual(value, expected)
+
+    def test_nodes(self):
+        image = bpy.data.images.new("floor", 4, 4)
+        self.addCleanup(bpy.data.images.remove, image)
+        obj = bpy.data.objects.new("floor", bpy.data.meshes.new("floor"))
+        self.addCleanup(bpy.data.meshes.remove, obj.data)
+        target = bpy.data.materials.new("floor")
+        self.addCleanup(bpy.data.materials.remove, target)
+        resolver = SimpleNamespace(load=lambda path, data=False: image)
+        # 11 and 24 share a texture with the base color, like many real materials.
+        material = self.material({0: self.mix(0.25, self.image(tiling=(2.0, 4.0))),
+                                  4: self.mix(0.25, self.image())}, (0xCC, 0, 50.0))
+        import_max.build_material(resolver, obj, target, material)
+        inputs = next(node for node in target.node_tree.nodes if node.type == 'BSDF_PRINCIPLED').inputs
+        mix = inputs['Base Color'].links[0].from_node
+        self.assertEqual((mix.type, mix.inputs[0].default_value), ('MIX', 0.25))
+        self.assertEqual(tuple(mix.inputs[7].default_value), (*self.BLUE, 1.0))
+        texture = mix.inputs[6].links[0].from_node
+        self.assertEqual(texture.image, image)
+        self.assertEqual(tuple(texture.inputs['Vector'].links[0].from_node.inputs['Scale'].default_value), (2.0, 4.0, 1.0))
+        # The glossiness is 0.75 / 2 + (0.75 * image + 0.25 * blue's brightness) / 2, and the roughness the rest to 1.
+        numbers = [number.default_value for number in inputs['Roughness'].links[0].from_node.inputs]
+        self.assertAlmostEqual(numbers[1], -0.375, places=6)
+        self.assertAlmostEqual(numbers[2], 1.0 - 0.375 - 0.125 * 1.25 / 3.0, places=6)
 
 
 class HierarchyTests(unittest.TestCase):

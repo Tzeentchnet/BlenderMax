@@ -25,9 +25,10 @@ if str(REPOSITORY_ROOT) not in sys.path:
 
 from source import max_texmaps  # noqa: E402
 from source.max_texmaps import (  # noqa: E402
-    BITMAP, CHECKER, LEGACY_PARAMBLOCK, NORMAL_BUMP, PARAMBLOCK2, RGB_TINT, STD_UVGEN, TEXMAP_SUPER_ID,
-    UVGEN_SUPER_ID, Placement,
+    BITMAP, CHECKER, COLOR_CORRECTION, LEGACY_PARAMBLOCK, MIX, NORMAL_BUMP, PARAMBLOCK2, RGB_TINT, STD_UVGEN,
+    TEXMAP_SUPER_ID, UVGEN_SUPER_ID, VRAY_BITMAP, Placement,
 )
+from source import max_report  # noqa: E402
 
 
 def record(index, kind, value, chunk_type=0x000E):
@@ -232,6 +233,150 @@ class ResolveTests(unittest.TestCase):
         self.assertIsNone(info.tint)
 
 
+class ImageWrapperTests(unittest.TestCase):
+    """VRayBitmap, Mix and Color Correction."""
+
+    BLUE = (0.0, 0.25, 1.0)
+
+    def setUp(self):
+        max_report.clear()
+        self.addCleanup(max_report.clear)
+        self.bitmap = chunk(BITMAP)
+
+    def notes(self):
+        return [entry[3] for entry in max_report.entries()]
+
+    def output(self, amount=1.0, offset=0.0, level=1.0):
+        return chunk(0x0100, [chunk(LEGACY_PARAMBLOCK, values={0: amount, 1: offset, 2: level, 3: 0.5})], super_id=0xC40)
+
+    def vray_bitmap(self, *records, output=None):
+        blocks = [chunk(PARAMBLOCK2, children=[record(1, 0, 1.0), record(2, 1, 4), *records], super_id=0x82),
+                  chunk(PARAMBLOCK2, super_id=0x82)]
+        return chunk(VRAY_BITMAP, [*blocks, uvgen({**DEFAULT_UVGEN, 2: 0.25, 3: 0.5}), None, output or self.output()])
+
+    def mix(self, amount, first=None, second=None, mask=None, on=(1, 1, 1), colors=((0.0, 0.0, 0.0), BLUE), curve=0):
+        block = chunk(PARAMBLOCK2, children=[
+            record(0, 6, amount), record(1, 0, 0.3), record(2, 0, 0.7), record(3, 4, curve),
+            record(4, 2, colors[0]), record(5, 2, colors[1]), *(record(9 + i, 4, flag) for i, flag in enumerate(on))])
+        return chunk(MIX, [block, first, second, mask, None])
+
+    def assertMix(self, info, color, weight):
+        self.assertAlmostEqual(info.mix[1], weight, places=6)
+        for value, expected in zip(info.mix[0], color, strict=True):
+            self.assertAlmostEqual(value, expected, places=6)
+
+    def test_vray_bitmap_has_an_image_and_a_placement(self):
+        texmap = self.vray_bitmap()
+        info = resolve(texmap)
+        self.assertIs(info.bitmap, texmap)
+        self.assertEqual(info.placement.tiling, (0.25, 0.5))
+        self.assertIsNone(info.mono)
+        self.assertEqual(self.notes(), [])
+
+    def test_vray_bitmap_settings_that_are_not_applied(self):
+        self.assertEqual(resolve(self.vray_bitmap(record(16, 4, 1))).placement.tiling, (0.25, 0.5))
+        self.assertEqual(self.notes(), ["the crop of a VRayBitmap is not applied; the whole image is used"])
+        max_report.clear()
+        self.assertIsNotNone(resolve(self.vray_bitmap(record(9, 0, 2.0))).bitmap)
+        self.assertEqual(self.notes(), ["the multiplier of a VRayBitmap is not applied"])
+        max_report.clear()
+        self.assertIsNotNone(resolve(self.vray_bitmap(output=self.output(level=0.85))).bitmap)
+        self.assertEqual(self.notes(), ["the Output settings of a VRayBitmap are not applied; its colors may differ"])
+        max_report.clear()
+        info = resolve(self.vray_bitmap(record(2, 1, 2)))
+        self.assertIsNotNone(info.bitmap)
+        self.assertIsNone(info.placement)
+        self.assertEqual(len(self.notes()), 1)
+
+    def test_mix_of_an_image_and_a_color(self):
+        # An amount of 0 shows the first side and 1 the second.
+        info = resolve(self.mix(0.25, first=self.vray_bitmap()))
+        self.assertEqual(info.bitmap.uid, VRAY_BITMAP)
+        self.assertEqual(info.placement.tiling, (0.25, 0.5))
+        self.assertEqual(info.mono, max_texmaps.BRIGHTNESS)
+        self.assertMix(info, self.BLUE, 0.25)
+        self.assertMix(resolve(self.mix(0.25, second=self.bitmap, colors=(self.BLUE, (1.0, 1.0, 1.0)))), self.BLUE, 0.75)
+        self.assertIsNone(resolve(self.mix(0.0, first=self.bitmap)).mix)
+        # A map that is switched off shows its color.
+        self.assertMix(resolve(self.mix(0.25, self.bitmap, self.bitmap, on=(1, 0, 1))), self.BLUE, 0.25)
+        self.assertMix(resolve(self.mix(0.25, self.bitmap, mask=self.bitmap, on=(1, 1, 0))), self.BLUE, 0.25)
+        self.assertEqual(self.notes(), [])
+
+    def test_mix_without_an_image_to_show(self):
+        self.assertIsNone(resolve(self.mix(0.25)))
+        self.assertIsNone(resolve(self.mix(1.0, first=self.bitmap)))
+        self.assertIsNone(resolve(self.mix(0.25, first=self.bitmap, on=(0, 1, 1))))
+        self.assertIsNone(resolve(self.mix(0.25, first=chunk(0x1234), mask=self.bitmap)))
+        self.assertEqual(self.notes(), [])
+
+    def test_mix_of_two_maps_shows_the_stronger_one(self):
+        other = chunk(BITMAP)
+        for amount, shown in ((0.25, self.bitmap), (0.5, self.bitmap), (0.75, other)):
+            info = resolve(self.mix(amount, self.bitmap, other))
+            self.assertIs(info.bitmap, shown)
+            self.assertIsNone(info.mix)
+            self.assertEqual(self.notes(), ["a Mix of two maps is not reproduced; only one of them is used"])
+            max_report.clear()
+        # A map that is not read gives way to one that is, and nothing is lost at the ends.
+        self.assertIs(resolve(self.mix(0.25, chunk(0x1234), other)).bitmap, other)
+        self.assertEqual(len(self.notes()), 1)
+        max_report.clear()
+        self.assertIs(resolve(self.mix(0.0, self.bitmap, other)).bitmap, self.bitmap)
+        self.assertIs(resolve(self.mix(1.0, self.bitmap, other)).bitmap, other)
+        self.assertEqual(self.notes(), [])
+
+    def test_mix_with_a_mask_or_a_curve_is_reported(self):
+        info = resolve(self.mix(1.0, first=self.bitmap, mask=chunk(0x1234)))
+        self.assertIs(info.bitmap, self.bitmap)
+        self.assertIsNone(info.mix)
+        self.assertEqual(self.notes(), ["the mask of a Mix is not reproduced; one of its maps is shown alone"])
+        max_report.clear()
+        self.assertMix(resolve(self.mix(0.25, first=self.bitmap, curve=1)), self.BLUE, 0.25)
+        self.assertEqual(self.notes(), ["the mixing curve of a Mix is not applied"])
+        max_report.clear()
+        lighter = self.mix(0.25, first=self.bitmap)
+        lighter.refs[4] = self.output(offset=0.1)
+        self.assertMix(resolve(lighter), self.BLUE, 0.25)
+        self.assertEqual(self.notes(), ["the Output settings of a Mix are not applied; its colors may differ"])
+
+    def test_mix_inside_other_wrappers(self):
+        # 0.5 * (0.5 * image + 0.5 * white) + 0.5 * blue
+        inner = self.mix(0.5, first=self.bitmap, colors=((0.0, 0.0, 0.0), (1.0, 1.0, 1.0)))
+        nested = resolve(self.mix(0.5, first=inner))
+        self.assertMix(nested, ((0.25 + 0.0) / 0.75, (0.25 + 0.125) / 0.75, 1.0), 0.75)
+        rows = [record(0, 2, (0.5, 0.0, 0.0)), record(1, 2, (0.0, 0.5, 0.0)), record(2, 2, (0.0, 0.0, 0.5))]
+        tinted = resolve(chunk(RGB_TINT, [chunk(PARAMBLOCK2, children=rows), self.mix(0.25, first=self.bitmap)]))
+        self.assertEqual([tinted.tint[i][i] for i in range(3)], [0.5, 0.5, 0.5])
+        self.assertMix(tinted, (0.0, 0.125, 0.5), 0.25)
+        self.assertEqual(self.notes(), [])
+        bump = resolve(chunk(NORMAL_BUMP, [chunk(PARAMBLOCK2, children=[record(0, 0, 0.5)]),
+                                           self.mix(0.25, first=self.bitmap), None]))
+        self.assertEqual((bump.normal_strength, bump.mix), (0.5, None))
+        self.assertEqual(self.notes(), ["a color mixed into the normal map of a Normal Bump is not reproduced"])
+
+    def test_mix_of_a_checker_and_a_color(self):
+        block = chunk(PARAMBLOCK2, children=[record(1, 2, (0.0, 0.0, 0.0)), record(2, 2, (1.0, 1.0, 1.0))])
+        info = resolve(self.mix(0.25, first=chunk(CHECKER, [None, block, None, None])))
+        self.assertEqual(info.checker, ((0.0, 0.0625, 0.25), (0.75, 0.8125, 1.0), (1.0, 1.0)))
+        self.assertIsNone(info.mix)
+
+    def test_color_correction_shows_its_map(self):
+        defaults = [record(2, 1, 0), *(record(i, 1, i - 3) for i in range(3, 7)), record(7, 0, 0.0), record(8, 0, 0.0),
+                    record(12, 0, 0.0), *(record(i, 0, 100.0) for i in range(18, 22)),
+                    *(record(i, 0, 1.0) for i in range(22, 30)), record(34, 0, 5.0)]
+        plain = resolve(chunk(COLOR_CORRECTION, [chunk(PARAMBLOCK2, children=defaults), self.vray_bitmap()]))
+        self.assertEqual((plain.bitmap.uid, plain.placement.tiling), (VRAY_BITMAP, (0.25, 0.5)))
+        self.assertEqual(self.notes(), [])
+        # The gamma counts in the advanced mode of the lightness only.
+        for mode, gamma, corrected in ((0, 0.454, False), (1, 1.0, False), (1, 0.454, True)):
+            values = {**{i: 100.0 for i in range(18, 22)}, **{i: 1.0 for i in range(22, 30)}, 11: mode, 22: gamma}
+            self.assertEqual(max_texmaps.is_corrected(values), corrected)
+        values = [*defaults, record(8, 0, -17.5)]
+        self.assertIs(resolve(chunk(COLOR_CORRECTION, [chunk(PARAMBLOCK2, children=values), self.bitmap])).bitmap, self.bitmap)
+        self.assertEqual(self.notes(), ["the Color Correction of a map is not applied"])
+        self.assertIsNone(resolve(chunk(COLOR_CORRECTION, [chunk(PARAMBLOCK2), None])))
+
+
 class ShaderTests(unittest.TestCase):
     def setUp(self):
         self.material = bpy.data.materials.new("texmap test")
@@ -266,6 +411,20 @@ class ShaderTests(unittest.TestCase):
         max_texmaps.detach_tint(self.shader)
         self.assertEqual(self.base_color_source(), image_node)
         self.assertIsNone(self.material.node_tree.nodes.get(max_texmaps.TINT_NODE))
+
+    def test_mix_blends_a_color_over_the_tinted_image(self):
+        max_texmaps.add_mix(self.shader, (1.0, 0.5, 0.25), 0.25)
+        self.assertIsNone(self.base_color_source())  # nothing to blend it with
+        self.shader.base_color_texture.image = bpy.data.images.new("mix test", 4, 4)
+        image_node = self.shader.base_color_texture.node_image
+        max_texmaps.add_tint(self.shader, ((0.5, 0.0, 0.0), (0.0, 0.5, 0.0), (0.0, 0.0, 0.5)))
+        max_texmaps.add_mix(self.shader, (1.0, 0.5, 0.25), 0.25)
+        mix = self.base_color_source()
+        self.assertEqual((mix.name, mix.data_type, mix.blend_type), (max_texmaps.MIX_NODE, 'RGBA', 'MIX'))
+        self.assertEqual((mix.inputs[0].default_value, tuple(mix.inputs[7].default_value)), (0.25, (1.0, 0.5, 0.25, 1.0)))
+        tint = mix.inputs[6].links[0].from_node
+        self.assertEqual(tint.name, max_texmaps.TINT_NODE)
+        self.assertEqual(tint.inputs[6].links[0].from_node, image_node)
 
     def test_checker_on_uv_with_tiling(self):
         max_texmaps.add_checker(self.shader, ((0.0, 0.0, 0.0), (1.0, 1.0, 1.0), (10.0, 20.0)))

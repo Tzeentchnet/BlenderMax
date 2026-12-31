@@ -132,12 +132,13 @@ vertices, edges or faces.
 |---|---|---|
 | Standard | Partly | Colors, specular level, glossiness, opacity and IOR, and the maps listed below; metalness and its map for the Strauss shader. The rest of the shader's behavior, soften, and the wire and two-sided options are ignored |
 | Physical | Partly | Base color, reflectivity, roughness, metalness, transparency and emission, and the images for base color, reflectivity, roughness, metalness, emission, cutout and normal. Not the base weight, IOR, transparency color, coating, sheen, subsurface scattering or anisotropy |
-| Arnold Standard Surface, V-Ray, Corona (standard, Physical, Skin, Hair) | Partly | Main colors and values, and the images for base color, roughness, specular, opacity and normal; emission and metalness images for Arnold, and the self-illumination image for V-Ray. No sample was available for Arnold and Corona |
+| V-Ray | Partly | Main colors and values, and the maps for diffuse, reflection, reflection glossiness, bump, opacity and self-illumination, with their switches and amounts. The report names the other maps that are in use |
+| Arnold Standard Surface, Corona (standard, Physical, Skin, Hair) | Partly | Main colors and values, and the images for base color, roughness, specular, opacity and normal; emission and metalness images for Arnold. No sample was available |
 | Raytrace, Arch & Design | Partly | Colors and values without images. The transparency of Raytrace is not read |
 | Multi/Sub-Object | Yes | Sparse IDs included |
 | V-Ray 2-Sided, Shellac, Corona Layered | Partly | Each inner material becomes a slot of its own. They are not mixed |
 | Scripted materials (such as Halo's `BM!` and `!Phoenix Material`) | Partly | The standard material inside them. The diffuse, normal, gloss and opacity images of `!Phoenix Material` fill in what is missing there, and its emissive image replaces the self-illumination |
-| Shell Material, Blend, Composite, Advanced Lighting Override, mental ray, DirectX Shader and others | No | The object gets no material. Inside a Multi/Sub-Object the slot holds a `BlenderMax Missing Material` |
+| Shell Material, Blend, Composite, Advanced Lighting Override, mental ray, DirectX Shader, OpenPBR, V-Ray Switch and others | No | The object gets no material, and the report names the type. Inside a Multi/Sub-Object the slot holds a `BlenderMax Missing Material` |
 
 Highlights, roughness and metalness have these limits:
 
@@ -153,15 +154,17 @@ Highlights, roughness and metalness have these limits:
   so.
 - Roughness and metalness maps of a Physical or Arnold material replace the value.
   No local scene has an image there, so this is not checked against a file.
-  Metalness maps of V-Ray and Corona are not read, without a note.
-- Maps that are switched off in a Physical or Standard material are left out.
+  Metalness maps of V-Ray and Corona are not read. For Corona there is no note.
+- Maps that are switched off in a Physical, Standard or V-Ray material are left out.
 - When a Physical material has its roughness switched to glossiness, the value and
   its map are converted.
 - V-Ray, Corona and Corona Skin maps in the glossiness slot are inverted into a
   roughness, as the value is. No local scene has an image there, so this is not
-  checked, and neither is V-Ray's option to use roughness instead. Which of
-  V-Ray's maps is the glossiness and which the reflection is not confirmed either,
-  so the two images may be swapped.
+  checked, and neither is V-Ray's option to use roughness instead.
+- Up to version 2.4.1 the reflection and the glossiness image of a V-Ray material
+  were swapped. The order now follows V-Ray's own list of the maps.
+- The image in the reflection slot of a V-Ray material tints the highlight. Its
+  amount and the colors mixed into it are left out, and the report says so.
 - The transparency of a Physical material becomes Transmission, so glass
   refracts and keeps its reflections. Only the cutout map makes a surface vanish.
 - Glossiness is taken as one minus roughness. The look of a highlight has not
@@ -195,7 +198,7 @@ A self-illumination map works like the setting it belongs to:
   otherwise all of it. The luminance and the V-Ray multiplier still apply.
 - The brightness is read as a color, not as a plain value, because it is light.
   Middle gray in the image is a strength of about 0.2.
-- If the map is not a Bitmap, the material does not glow. A missing image counts as
+- If the map holds no image, the material does not glow. A missing image counts as
   black, so only what the amount of the map leaves of the value glows. The report
   names both.
 - In many Halo Wars scenes the standard material inside a `!Phoenix Material` has
@@ -207,12 +210,15 @@ scene can look brighter than in 3ds Max.
 
 | Texture | Status | Details |
 |---|---|---|
-| Bitmap | Yes | Including UDIM sets and paths from the asset table. Cropping and output settings are ignored. The mono channel and alpha source count for the metalness, specular level, glossiness, self-illumination and opacity of Standard materials and the roughness, metalness, emission weight and cutout of Physical ones only |
+| Bitmap | Yes | Including UDIM sets and paths from the asset table. Cropping and output settings are ignored, without a note. The mono channel and alpha source count for the metalness, specular level, glossiness, self-illumination and opacity of Standard materials and the roughness, metalness, emission weight and cutout of Physical ones only |
+| VRayBitmap (VRayHDRI) | Partly | The image, in every material type, and its tiling as below. Cropping, multipliers, output settings and environment mapping are reported, but not applied. Which channel it gives a number slot is not read. Checked against two scenes |
 | Slots of a Standard material | Partly | Diffuse, metalness, specular level, glossiness, self-illumination, opacity and bump, in the order of each shader. Not ambient, specular color, filter, reflection, refraction and displacement |
-| Tiling, offset, W angle, mirror, mapping channel | Partly | Standard materials only. Not U and V angles, environment or planar mapping. Tiling or mirroring on one axis is applied to both |
-| RGB Tint, Normal Bump | Partly | Standard materials only. No channel mixing, flips or second bump map |
-| Checker | Partly | In the diffuse slot of Standard materials. The two colors, without the maps in them or soften |
-| Gradient, Noise, Mix, Mask, Falloff, Cellular, Tiles, Output, Reflect/Refract and all other maps | No | Also when they contain a Bitmap |
+| Tiling, offset, W angle, mirror, mapping channel | Partly | Standard and V-Ray materials only. Not U and V angles, environment or planar mapping. Tiling or mirroring on one axis is applied to both |
+| RGB Tint, Normal Bump | Partly | Standard and V-Ray materials only. No channel mixing, flips or second bump map |
+| Mix | Partly | Standard and V-Ray materials only. One image blended with a color, by the amount. Of two maps only the stronger one is used, and with a mask only the first; the report says so. The mixing curve is not applied |
+| Color Correction | Partly | Standard and V-Ray materials only. Its image without the correction, which the report says |
+| Checker | Partly | In the diffuse slot of Standard and V-Ray materials. The two colors, without the maps in them or soften |
+| Gradient, Noise, Mask, Falloff, Cellular, Tiles, Output, Reflect/Refract and all other maps | No | Also when they contain a Bitmap. The report names the map and its slot |
 
 Images that cannot be found are listed in the report. Set **Texture Directory**
 and import again, or relink them in Blender.
