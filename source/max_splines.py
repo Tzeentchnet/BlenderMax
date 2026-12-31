@@ -190,7 +190,7 @@ def sample_splines(curves, steps, optimize):
     return [(*sample_spline(knots, closed, steps, optimize), closed) for knots, closed in curves]
 
 
-def _smoothing_runs(sharp, closed):
+def smoothing_runs(sharp, closed):
     """Smoothing group per polyline edge; edge i runs from point i to i + 1.
 
     Edges between two corners share a group and neighbouring runs alternate
@@ -271,7 +271,7 @@ def lathe_mesh(polylines, settings, to_axis):
                 continue
             rows.append(list(range(len(vertices), len(vertices) + rotation_count)))
             vertices.extend(zip(x * cosines - y * sines, x * sines + y * cosines, [z] * rotation_count))
-        groups = (_smoothing_runs(sharp, closed) if settings['smooth']
+        groups = (smoothing_runs(sharp, closed) if settings['smooth']
                   else np.zeros(len(points) if closed else len(points) - 1, dtype=np.uint32))
         # 3ds Max winds a profile on the -X side of the axis the other way
         # round from the same profile mirrored to +X; Flip Normals inverts both.
@@ -487,7 +487,7 @@ def sweep_mesh(polylines, settings):
             ring = np.column_stack([offset, points[:, 2] + height])
             rings.append((list(range(len(vertices), len(vertices) + len(ring))), ring))
             vertices.extend(map(tuple, ring))
-        groups = (_smoothing_runs(sharp, closed) if settings['smooth']
+        groups = (smoothing_runs(sharp, closed) if settings['smooth']
                   else np.zeros(len(points) if closed else len(points) - 1, dtype=np.uint32))
         # Outward-facing sides need the ring to run counter-clockwise around
         # the filled region while rising; flip otherwise.

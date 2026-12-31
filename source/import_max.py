@@ -3795,11 +3795,11 @@ def spline_generator(stack, base):
 
 
 # Modifiers that work on meshes: 3ds Max fills a shape below them.
-SHAPE_FILLERS = {max_editpoly.EDIT_POLY, max_modifiers.SHELL}
+SHAPE_FILLERS = {max_editpoly.EDIT_POLY, max_modifiers.SHELL, UVW_MAP_MODIFIER}
 
 
 def shape_filler(stack, base):
-    """Stack index of a Shell or Edit Poly on a shape, or None.
+    """Stack index of a Shell, Edit Poly or UVW Map on a shape, or None.
 
     A shape with Enable In Renderer on is left to ``create_render_spline``.
     """
@@ -3898,8 +3898,10 @@ def sweep_generator_mesh(base, modifier, shape=None):
     section = refs.get(settings['section_slot'])
     if section is None or get_guid(section) not in SHAPE_TYPES:
         raise ValueError(f"no {settings['section']} section shape")
-    outline = max_sweep.section_outline(sweep_section_polylines(section))
-    return max_sweep.sweep_mesh(shape_polylines(base, shape), outline)
+    outline, corners = max_sweep.section_outline(sweep_section_polylines(section))
+    if settings['section'] == "Cylinder":
+        corners = None  # Whether its sides break at corners of the path was not seen.
+    return max_sweep.sweep_mesh(shape_polylines(base, shape), outline, corners)
 
 
 def create_spline_mesh(context, settings, node, base, modifier, mod_app, mat, edits=None):
@@ -3918,7 +3920,7 @@ def create_spline_mesh(context, settings, node, base, modifier, mod_app, mat, ed
 
 
 def create_filled_shape(context, settings, node, base, mat, edits):
-    """A mesh object that fills a shape below a Shell or Edit Poly; [] if refused.
+    """A mesh object that fills a shape below one of SHAPE_FILLERS; [] if refused.
 
     ``edits`` is (stack, mod_apps, index of that modifier), to find an Edit
     Spline's saved shape below it.
@@ -5029,7 +5031,7 @@ def evaluate_stack(obj, stack, mod_apps, uv_enabled, node_name=None, generated=N
                 if result == 'REORDERED':
                     faces_ordered = False
                 continue
-        elif uid == UVW_MAP_MODIFIER and shaped and not live:
+        elif uid == UVW_MAP_MODIFIER and shaped and not live and obj.type == 'MESH':
             if not uv_enabled:
                 continue
             mapping = get_uvw_mapping(modifier, mod_app)
@@ -5328,8 +5330,8 @@ def create_shell(context, settings, node, shell, mat, mtx):
             if not created:
                 generator = None
         else:
-            # A Shell or Edit Poly works on the filled shape and is evaluated
-            # below, so the mesh stands for the stack up to the one beneath it.
+            # A Shell, Edit Poly or UVW Map works on the filled shape and is
+            # evaluated below, so the mesh stands for the stack beneath it.
             filler = shape_filler(stack, msh)
             if filler is not None:
                 created = create_filled_shape(context, settings, node, msh, mat, (stack, mod_apps, filler))

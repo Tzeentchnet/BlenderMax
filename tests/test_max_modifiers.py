@@ -653,9 +653,9 @@ class SplineSamplingTests(unittest.TestCase):
 
     def test_smoothing_runs_break_at_corners(self):
         sharp = np.array([True, False, True, False, False, True])
-        self.assertEqual(max_splines._smoothing_runs(sharp, True).tolist(), [1, 1, 2, 2, 2, 4])
-        self.assertEqual(max_splines._smoothing_runs(sharp, False).tolist(), [1, 1, 2, 2, 2])
-        self.assertEqual(max_splines._smoothing_runs(np.zeros(4, bool), True).tolist(), [1, 1, 1, 1])
+        self.assertEqual(max_splines.smoothing_runs(sharp, True).tolist(), [1, 1, 2, 2, 2, 4])
+        self.assertEqual(max_splines.smoothing_runs(sharp, False).tolist(), [1, 1, 2, 2, 2])
+        self.assertEqual(max_splines.smoothing_runs(np.zeros(4, bool), True).tolist(), [1, 1, 1, 1])
 
 
 class LatheTests(unittest.TestCase):
@@ -971,6 +971,13 @@ class SplineStackTests(unittest.TestCase):
     def _solid(self, inner=0.0, outer=3.0):
         return Node(0xBF, guid=max_modifiers.SHELL, refs=[pb2_block({0: inner, 1: outer})])
 
+    def _uvw_map(self, map_type=0):
+        """A UVW Map whose 2 x 2 gizmo is centered on SQUARE."""
+        return Node(0xF7, guid=import_max.UVW_MAP_MODIFIER, refs=[
+            Node(0x2005, matrix=translation(1, 1, 0)),
+            legacy_block({0: map_type, 1: 1.0, 2: 1.0, 3: 1.0, 4: 0, 5: 0, 6: 0, 7: 0, 8: 0,
+                          9: 2.0, 10: 2.0, 11: 2.0, 12: 2})])
+
     def _heights(self, obj):
         """The z range of obj with its Blender modifiers applied."""
         evaluated = obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
@@ -993,6 +1000,36 @@ class SplineStackTests(unittest.TestCase):
         note.assert_not_called()
         self.assertEqual([obj.type for obj in created], ['MESH'])
         self.assertEqual((len(created[0].data.vertices), len(created[0].data.polygons)), (4, 1))
+
+    def test_uvw_map_on_a_rectangle_is_a_mapped_face(self):
+        with patch.object(import_max, "note") as note:
+            created = self._shell([self._uvw_map()], self._rectangle())
+        note.assert_not_called()
+        self.assertEqual([obj.type for obj in created], ['MESH'])
+        mesh = created[0].data
+        self.assertEqual((len(mesh.vertices), len(mesh.polygons)), (4, 1))
+        self.assertEqual(sorted(tuple(round(c, 5) + 0.0 for c in loop.uv) for loop in mesh.uv_layers[0].data),
+                         [(0.0, 0.0), (0.0, 1.0), (1.0, 0.0), (1.0, 1.0)])
+
+    def test_an_unsupported_uvw_map_still_fills_the_shape_and_is_reported(self):
+        with patch.object(import_max, "note") as note:
+            created = self._shell([self._uvw_map(map_type=2)], self._rectangle())
+        self.assertEqual([obj.type for obj in created], ['MESH'])
+        note.assert_called_once_with("Modifier", "not applied: 'Stub'")
+
+    def test_uvw_map_that_leaves_a_curve_is_reported(self):
+        # An open line has nothing to fill, so there are no faces to map.
+        with patch.object(import_max, "note") as note:
+            created = self._shell([self._uvw_map()], shape_object([spline_chunk(corner_polygon(CUP_XY), False)]))
+        self.assertEqual([obj.type for obj in created], ['CURVE'])
+        self.assertIn("not applied: 'Stub'", [call.args[1] for call in note.call_args_list])
+
+    def test_shell_above_a_uvw_map_on_a_shape(self):
+        with patch.object(import_max, "note") as note:
+            obj = self._shell([self._solid(), self._uvw_map()], self._rectangle())[0]
+        note.assert_not_called()
+        self.assertEqual(len(obj.data.uv_layers), 1)
+        self.assertEqual(self._heights(obj), (0.0, 3.0))
 
     def test_shell_follows_an_edit_poly_on_a_shape(self):
         with patch.object(import_max, "note") as note:
@@ -1058,6 +1095,7 @@ class SplineStackTests(unittest.TestCase):
             stub_chunks(patches)
             self.assertEqual(import_max.shape_filler([solid, edit_poly], shape), 1)
             self.assertEqual(import_max.shape_filler([xform, solid, edit_spline], shape), 1)
+            self.assertEqual(import_max.shape_filler([solid, self._uvw_map()], shape), 1)
             self.assertIsNone(import_max.shape_filler([solid, xform], shape))
             self.assertIsNone(import_max.shape_filler([solid, lathe], shape))
             self.assertIsNone(import_max.shape_filler([solid], Node(0x10, super_id=0x10)))

@@ -84,7 +84,7 @@ last column says. **Partly** means you get something usable that differs from
 |---|---|---|
 | Line, Editable Spline, Circle, Ellipse, Rectangle, NGon, Star, Donut | Yes | Curves. A shape without saved knots is rebuilt from its settings, without the NGon's and Star's corner rounding, the Star's distortion or a second Ellipse outline |
 | Enable In Renderer | Partly | A mesh, without real-world map size, material IDs per segment or the end caps of 3ds Max 2022 and later. A modifier between the shape and the render mesh is ignored |
-| Shape below a Shell or Edit Poly | Partly | A mesh: closed splines are filled, with splines inside them as holes. Open splines are left out, and a shape with nothing but open splines stays a curve. So does a shape with Enable In Viewport on but Enable In Renderer off, which 3ds Max turns into a tube. Other modifiers that need a mesh, such as Edit Mesh, UVW Map or Symmetry, leave the curve as it is |
+| Shape below a Shell, Edit Poly or UVW Map | Partly | A mesh: closed splines are filled, with splines inside them as holes. Open splines are left out, and a shape with nothing but open splines stays a curve. So does a shape with Enable In Viewport on but Enable In Renderer off, which 3ds Max turns into a tube. Other modifiers that need a mesh, such as Edit Mesh or Symmetry, leave the curve as it is |
 | Text, TextPlus | Partly | Text objects with the string, plus the size and font name of a Text. Font, layout, kerning and extrusion are Blender's defaults |
 | Helix, Arc, Section and other shapes | No | Skipped with a note |
 
@@ -107,8 +107,8 @@ it that needs the exact mesh is then left out too (see
 | TurboSmooth, MeshSmooth, Use NURMS Subdivision | Partly | Subdivision Surface, at most 3 levels in the viewport and 5 in renders. Classic and Quad Output become Catmull-Clark; MeshSmooth's smoothness and separation are ignored. Separation by material does nothing when the object has a single material |
 | Shell | Partly | Solidify with the inner and outer amount, also on a closed shape. No segments, bevels or edge options |
 | Lathe, Extrude, Bevel | Partly | On shapes, also above Edit Spline. No mapping coordinates or material IDs from the shape. Patch and NURBS output become a mesh, and curved Bevel sides are straight |
-| Sweep | Partly | Only the built-in Cylinder section without offset, angle or mirror. No mapping coordinates |
-| Edit Spline | Partly | Only below Lathe, Extrude, Bevel, Sweep, Shell or Edit Poly |
+| Sweep | Partly | Only the built-in Bar and Cylinder sections without offset, angle or mirror. No mapping coordinates, and no material IDs from the section |
+| Edit Spline | Partly | Only below Lathe, Extrude, Bevel, Sweep, Shell, Edit Poly or UVW Map |
 | Mesh Select, STL-Check | Partly | Mesh Select on vertices or the whole object, STL-Check when it is switched off. Neither changes the mesh |
 | Edit Normals | Partly | Not above a modifier that changes the faces |
 | Everything else | No | Among them Bend, Taper, Noise, Displace, FFD, Push, Flex, Slice, Tessellate, Cap Holes, Turn to Poly, UVW XForm, VertexPaint, Projection, MultiRes, Path Deform and all plug-in modifiers |
