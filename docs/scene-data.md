@@ -1640,6 +1640,23 @@ was diagonal; 148 were all black (unanimated, on marker and collision
 materials). In ParamBlock2 records, a color value is the record's final 12
 bytes (`0x000A` records have an 11-byte header, `0x000E` a 15-byte one).
 
+The next three come from two scenes with V-Ray, one of 2017 and one of 3ds Max 2026.
+Both hold Color Correction and VRayBitmap maps, and the newer one a Mix:
+
+| Class ID | Texmap | References | ParamBlock2 parameters | Status |
+|---|---|---|---|---|
+| `0x0230` | Mix | 0 ParamBlock2, 1-2 maps, 3 mask, 4 Output | 0: amount; 1-2: lower and upper limit of the curve; 3: curve on; 4-5: colors; 6-8: maps and mask; 9-11: maps and mask on; 12: output | **Corroborated**: the types, and the defaults of 1, 2 and 3, are those of the documented properties |
+| `0x02D0` | Color Correction | 0 ParamBlock2, 1 map | 0: color; 1: map; 2: rewire mode; 3-6: channels; 7: hue; 8: saturation; 9-10: tint and its strength; 11: lightness mode; 12-13: brightness and contrast; 14-17: exposure mode and channels on; 18-21: gain; 22-25: gamma; 26-29: pivot; 30-33: lift; 34: printer lights | **Corroborated**: untouched settings have the documented defaults. Which of 12 and 13 is the brightness is **unknown** |
+| `0x02C1017D6769144B` | VRayBitmap, called VRayHDRI before V-Ray 5 | 0, 1, 3, 5 ParamBlock2; 2 Placement; 4 Output | Block 0: 0 file; 1 and 9 multipliers; 2 mapping type; 3-6 rotations and flips; 8 gamma; 16 crop on; 17 crop or place; 18-21 crop U, V, width, height | **Inferred** from the types and the order of the documented settings. All samples have mapping type 4, the fifth in the list, "3ds Max standard" |
+
+A Mix shows side 1 at an amount of 0 and side 2 at 1. A map replaces the color of
+its side, and the mask the amount. With one image, the base color becomes the image
+and a mix node with the color of the other side.
+
+A VRayBitmap uses its Placement only with the "3ds Max standard" mapping. Its file
+is an asset GUID in block 0, at `0x000F` > `0x0002`; the record of parameter 0
+(`0x200E`, type 9) then ends with -2 in place of a length.
+
 Checker shares class ID `0x0200` with the Multi/Sub-Object material; its
 superclass is `0x0C10` (texmap) instead of `0x0C00`. Its Placement (StdUVGen
 `0x0100`) holds a legacy parameter block whose indices 0-1 are the U/V
@@ -1667,7 +1684,7 @@ Angles are radians. The placement's own chunks:
 
 | Chunk | Content |
 |---|---|
-| `0x9002` | Flags: `0x1` U tile, `0x2` V tile, `0x4` U mirror, `0x8` V mirror; high bits (`0x10000000`, `0x40000000`, `0x08000000`) unknown |
+| `0x9002` | Flags: `0x1` U tile, `0x2` V tile, `0x4` U mirror, `0x8` V mirror; `0x08000000` "Use Real-World Scale" (see below); high bits `0x10000000` and `0x40000000` unknown |
 | `0x9003` | UV axis: 0 UV in every sample |
 | `0x9004` | Map channel in files without `0x900B`; the 11-parameter layout stores 0 or 1 for UVW 1 or UVW 2 |
 | `0x9005` | Mapping source: 0 explicit map channel (98%); 1 on about 230 placements |
@@ -1682,14 +1699,50 @@ mirrored map shows itself and its mirror image per tiling unit; that and
 the direction of W rotation have not been checked against 3ds Max renders.
 A placement with a mapping source other than 0 is left on map channel 1.
 
+With `0x08000000` set, the tiling is one over the size of the image in scene units.
+**Observed** on a floor of 5900 x 3200 mm: its texture coordinates span as many
+units, and a tiling of 1/3000 and 1/4000 shows the image about twice. BlenderMax maps
+it like any other tiling. Whether 3ds Max keeps the map center there is **unknown**,
+so the image may be shifted.
+
+### Maps of a V-Ray material
+
+A VRayMtl keeps map *i* in reference 7 + *i*. The ParamBlock2 in reference 4 holds
+the maps in parameters `0x64` + *i*, a switch for each in `0x96` + *i* and an amount
+in percent in `0xC8` + *i*:
+
+| Map | Reference | Map | Reference |
+|---|---:|---|---:|
+| Diffuse | 7 | Translucency | 15 |
+| Reflection | 8 | Refraction IOR | 16 |
+| Refraction | 9 | Highlight glossiness | 17 |
+| Bump | 10 | Reflection IOR | 18 |
+| Reflection glossiness | 11 | Opacity | 19 |
+| Refraction glossiness | 12 | Roughness | 20 |
+| Displacement | 13 | Anisotropy, its rotation | 21, 22 |
+| Environment | 14 | Fog color, self-illumination | 23, 24 |
+
+**Corroborated**: the parameters, switches and amounts are **observed** on 43
+materials of the same two scenes, and the order is the one in which V-Ray lists the
+map properties of the material. It fits the block in two places: only the fourth
+amount has the bump default of 30, and only the eighth map, the environment, has no
+amount. In the older scene 10 of 13 materials have a Falloff in reference 18, a
+common way to give a metal its reflection curve. The names from reference 21 on are
+**inferred**, and those after 24, which the older scene does not have, are
+**unknown**.
+
+An amount below 100 leaves the rest to the value of the material, as in a Standard
+material. That has not been checked for V-Ray. The bump map can be a VRayBitmap or a
+Bitmap itself, which is then a height map.
+
 ### Renderer materials
 
 Property-block layouts for renderer materials are only partially understood.
 The importer extracts a common approximation: base color, specular color,
 roughness/shininess, metallic, opacity, emission, refraction/IOR, and selected
-texture paths. RGB Tint, Normal Bump, Checker, bump amounts and bitmap placement
-are read for Standard materials only. The resulting Principled BSDF is not
-evidence of exact renderer semantics.
+texture paths. RGB Tint, Normal Bump, Mix, Color Correction, Checker, bump amounts
+and bitmap placement are read for Standard and V-Ray materials only. The resulting
+Principled BSDF is not evidence of exact renderer semantics.
 
 ## Multi/Sub-Object materials
 
@@ -1828,9 +1881,9 @@ losses that are not reported, see [what is and is not imported](coverage.md).
   than Shell, Edit Poly and UVW Map that convert a shape), and the swept mesh a
   shape with Enable In Viewport hands to its modifiers.
 - Skin, Physique or Morpher on an XRef source object.
-- Animated material values, the Multi-Layer shader, where a 3ds Max 3 Bitmap keeps
-  the channel it gives a number slot, which reference of a V-Ray material holds
-  which map, and the level of Corona's self-illumination.
+- Animated material values, the Multi-Layer shader, where a 3ds Max 3 Bitmap or a
+  VRayBitmap keeps the channel it gives a number slot, the V-Ray maps after
+  reference 24, and the level of Corona's self-illumination.
 - Exact renderer-material parity, and the material classes without a decoder
   listed under [Scripted materials](#scripted-materials).
 - Procedural textures other than Checker, Bitmap U/V angles and

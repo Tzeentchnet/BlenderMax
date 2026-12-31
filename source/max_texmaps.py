@@ -2,13 +2,13 @@
 #
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-"""Texmaps that wrap a Bitmap, and the Checker procedural.
+"""Texmaps that wrap a Bitmap or a VRayBitmap, and the Checker procedural.
 
-RGB Tint and Normal Bump are followed to the Bitmap inside them; the tint
-becomes a multiply node after the image, and the Normal Bump strength the
-normal-map strength. Checker becomes a Blender Checker Texture. ``resolve`` is
-pure apart from its chunk accessors, so it can be tested without a scene; the
-``add_*`` functions build shader nodes.
+RGB Tint, Normal Bump, Mix and Color Correction are followed to the image inside
+them. The tint becomes a multiply node after the image, the Normal Bump strength
+the normal-map strength, and a color in a Mix a mix node. Checker becomes a
+Blender Checker Texture. ``resolve`` is pure apart from its chunk accessors, so
+it can be tested without a scene; the ``add_*`` functions build shader nodes.
 """
 
 import math
@@ -18,11 +18,15 @@ from dataclasses import dataclass, replace
 from .max_report import note
 
 BITMAP = 0x0240
+VRAY_BITMAP = 0x02C1017D6769144B  # called VRayHDRI before V-Ray 5
 RGB_TINT = 0x0224
+MIX = 0x0230
+COLOR_CORRECTION = 0x02D0
 NORMAL_BUMP = 0x63F6A014243E22C6
 # Checker shares its class ID with the Multi/Sub-Object material (0x0C00).
 CHECKER = 0x0200
 TEXMAP_SUPER_ID = 0x0C10
+OUTPUT_SUPER_ID = 0x0C40
 PARAMBLOCK2 = 0x0082
 LEGACY_PARAMBLOCK = 0x0008
 
@@ -42,18 +46,20 @@ BRIGHTNESS, ALPHA, OPAQUE = 'BRIGHTNESS', 'ALPHA', 'OPAQUE'
 
 @dataclass(frozen=True)
 class TexmapInfo:
-    """What a texmap slot shows: an inner Bitmap and how it is modified."""
+    """What a texmap slot shows: an inner Bitmap or VRayBitmap and how it is modified."""
 
     bitmap: object = None
     # Rows for red, green and blue input: out = r*row0 + g*row1 + b*row2.
     tint: tuple = None
+    # (color, weight): the color a Mix blends over the tinted image, by 0 to 1.
+    mix: tuple = None
     normal_strength: float = None
     # (color 1, color 2, (U tiling, V tiling)).
     checker: tuple = None
     # The Bitmap's placement (StdUVGen), or None.
     placement: object = None
     # Its value in a number slot: BRIGHTNESS, ALPHA or OPAQUE (always 1), or None
-    # for a Bitmap without a ParamBlock2, whose setting is not known.
+    # for a Bitmap without a ParamBlock2 and a VRayBitmap, whose setting is not known.
     mono: str = None
 
 
@@ -101,6 +107,25 @@ def compose_tint(outer, inner):
 
 def tint_color(rows, color):
     return tuple(sum(color[k] * rows[k][j] for k in range(3)) for j in range(3))
+
+
+def blend_colors(color1, color2, weight):
+    """``color2`` over ``color1`` by ``weight``."""
+    return tuple(a + (b - a) * weight for a, b in zip(color1, color2, strict=True))
+
+
+def mix_color(info, color, weight):
+    """``info`` with ``color`` blended over all it shows, by ``weight`` (0 to 1)."""
+    if weight <= 0.0:
+        return info
+    if info.checker is not None:
+        color1, color2, tiling = info.checker
+        return replace(info, checker=(blend_colors(color1, color, weight), blend_colors(color2, color, weight), tiling))
+    if info.mix is not None:
+        # What the inner color still counts for below the outer one.
+        inner = info.mix[1] * (1.0 - weight)
+        color, weight = blend_colors(info.mix[0], color, weight / (weight + inner)), weight + inner
+    return replace(info, mix=(tuple(color), weight))
 
 
 def is_diagonal(rows, tolerance=1e-6):
@@ -214,6 +239,82 @@ def mono_output(values):
     return {1: BRIGHTNESS, 2: OPAQUE}.get(values.get(11, 0), ALPHA)
 
 
+def note_output(label, refs, get_super_id, get_references, legacy_values):
+    """Report an Output rollout that changes the colors: 0 output amount, 1 RGB offset, 2 RGB level."""
+    output = next((ref for ref in refs if ref is not None and get_super_id(ref) == OUTPUT_SUPER_ID), None)
+    block = next(iter(get_references(output)), None) if output is not None else None
+    values = legacy_values(block) if block is not None else {}
+    if any(abs(_number(values, index, default) - default) > 1e-4 for index, default in ((0, 1.0), (1, 0.0), (2, 1.0))):
+        note("Texmap", "the Output settings of a %s are not applied; its colors may differ" % label)
+
+
+def vray_bitmap_info(texmap, block, placement):
+    """TexmapInfo of a VRayBitmap; ``placement`` counts only for its "3ds Max standard" mapping.
+
+    Parameters: 1 and 9 multipliers, 2 mapping type (0 angular, 1 cubic, 2
+    spherical, 3 mirrored ball, 4 3ds Max standard), 16 crop or place on.
+    """
+    values = paramblock2_params(block)
+    if values.get(2, 4) != 4:
+        note("Texmap", "the environment mapping of a VRayBitmap is not reproduced; its image is mapped by the UVs")
+        placement = None
+    if values.get(16, 0):
+        note("Texmap", "the crop of a VRayBitmap is not applied; the whole image is used")
+    if any(abs(_number(values, i, 1.0) - 1.0) > 1e-4 for i in (1, 9)):
+        note("Texmap", "the multiplier of a VRayBitmap is not applied")
+    return TexmapInfo(bitmap=texmap, placement=placement)
+
+
+def mix_info(refs, inner):
+    """TexmapInfo of a Mix, or None; ``inner`` resolves a map in it.
+
+    Parameters: 0 amount (0 shows side 1, 1 side 2), 3 curve on, 4-5 colors,
+    9-10 maps on, 11 mask on. References 1 and 2 hold the maps, which replace
+    the colors, and 3 the mask, which replaces the amount.
+    """
+    values = paramblock2_params(refs[0])
+    colors = values.get(4, (0.0, 0.0, 0.0)), values.get(5, (1.0, 1.0, 1.0))
+    maps = [refs[1 + side] if _enabled(values, 9 + side) else None for side in (0, 1)]
+    if refs[3] is not None and _enabled(values, 11):
+        info = next((found for found in map(inner, maps) if found is not None), None)
+        if info is not None:
+            note("Texmap", "the mask of a Mix is not reproduced; one of its maps is shown alone")
+        return info
+    amount = min(max(float(_number(values, 0, 0.0)), 0.0), 1.0)
+    if values.get(3, 0) and 0.0 < amount < 1.0:
+        note("Texmap", "the mixing curve of a Mix is not applied")
+    weights = (1.0 - amount, amount)
+    found = {side: inner(maps[side]) for side in (0, 1) if weights[side] > 0.0}
+    shown = [side for side, info in found.items() if info is not None]
+    if not shown:
+        return None
+    side = max(shown, key=lambda index: weights[index])
+    if maps[1 - side] is None:
+        return mix_color(found[side], colors[1 - side], weights[1 - side])
+    if weights[1 - side] > 0.0:
+        note("Texmap", "a Mix of two maps is not reproduced; only one of them is used")
+    return found[side]
+
+
+# Color Correction parameters whose default is not 0: 4-6 channels, 18-21 gain, 22-25 gamma, 26-29 pivot.
+CORRECTION_DEFAULTS = {4: 1, 5: 2, 6: 3, **dict.fromkeys(range(18, 22), 100.0), **dict.fromkeys(range(22, 30), 1.0)}
+
+
+def is_corrected(values):
+    """True when a Color Correction with these parameters changes its map.
+
+    2 is the rewire mode and 3-6 its channels, 7 the hue, 8 the saturation and 10
+    the tint strength. With 11 off, 12-13 are the brightness and the contrast;
+    with it on, 18-33 are the gain, gamma, pivot and lift instead.
+    """
+    lightness = range(18, 34) if values.get(11) else (12, 13)
+    for index in (*range(2, 9), 10, *lightness):
+        default = CORRECTION_DEFAULTS.get(index, 0.0)
+        if abs(_number(values, index, default) - default) > 1e-4:
+            return True
+    return False
+
+
 def resolve(texmap, get_guid, get_super_id, get_references, legacy_values, depth=0):
     """TexmapInfo for a texmap chunk, or None when nothing usable is inside.
 
@@ -230,6 +331,13 @@ def resolve(texmap, get_guid, get_super_id, get_references, legacy_values, depth
         known = block is not None and get_guid(block) == PARAMBLOCK2
         return TexmapInfo(bitmap=texmap, placement=placement,
                           mono=mono_output(paramblock2_params(block)) if known else None)
+    if uid == VRAY_BITMAP:
+        refs = [ref for ref in get_references(texmap) if ref is not None]
+        block = next((ref for ref in refs if get_guid(ref) == PARAMBLOCK2), None)
+        placement = next((ref for ref in refs if get_super_id(ref) == UVGEN_SUPER_ID), None)
+        note_output("VRayBitmap", refs, get_super_id, get_references, legacy_values)
+        return vray_bitmap_info(texmap, block, read_placement(placement, get_guid, get_super_id, get_references,
+                                                              legacy_values))
 
     def inner(chunk):
         return resolve(chunk, get_guid, get_super_id, get_references, legacy_values, depth + 1)
@@ -248,7 +356,21 @@ def resolve(texmap, get_guid, get_super_id, get_references, legacy_values, depth
         if source.checker is not None:
             color1, color2, tiling = source.checker
             return replace(source, checker=(tint_color(rows, color1), tint_color(rows, color2), tiling))
-        return replace(source, tint=compose_tint(rows, source.tint), mono=BRIGHTNESS)
+        mix = source.mix and (tint_color(rows, source.mix[0]), source.mix[1])
+        return replace(source, tint=compose_tint(rows, source.tint), mix=mix, mono=BRIGHTNESS)
+    if uid == MIX:
+        source = mix_info(refs, inner)
+        if source is None:
+            return None
+        note_output("Mix", refs, get_super_id, get_references, legacy_values)
+        return replace(source, mono=BRIGHTNESS)
+    if uid == COLOR_CORRECTION:
+        source = inner(refs[1])
+        if source is None:
+            return None
+        if is_corrected(paramblock2_params(refs[0])):
+            note("Texmap", "the Color Correction of a map is not applied")
+        return replace(source, mono=BRIGHTNESS)
     if uid == NORMAL_BUMP:
         values = paramblock2_params(refs[0])
         if values.get(6, 0) != 0:
@@ -260,8 +382,10 @@ def resolve(texmap, get_guid, get_super_id, get_references, legacy_values, depth
         source = inner(refs[1]) if _enabled(values, 4) else None
         if source is None or source.bitmap is None:
             return None
+        if source.mix is not None:
+            note("Texmap", "a color mixed into the normal map of a Normal Bump is not reproduced")
         strength = values.get(0, 1.0)
-        return replace(source, normal_strength=strength if isinstance(strength, float) else 1.0)
+        return replace(source, mix=None, normal_strength=strength if isinstance(strength, float) else 1.0)
     if uid == CHECKER and get_super_id(texmap) == TEXMAP_SUPER_ID:
         if refs[1] is None or get_guid(refs[1]) != PARAMBLOCK2:
             note("Texmap", "Checker without a ParamBlock2 is not reproduced")
@@ -285,6 +409,7 @@ def resolve(texmap, get_guid, get_super_id, get_references, legacy_values, depth
 # Shader nodes -------------------------------------------------------------
 
 TINT_NODE = "MAX RGB Tint"
+MIX_NODE = "MAX Mix"
 CHECKER_NODE = "MAX Checker"
 CHECKER_MAPPING_NODE = "MAX Checker Mapping"
 CHECKER_UV_NODE = "MAX Checker UV"
@@ -337,6 +462,24 @@ def add_tint(shader, rows):
     mix.inputs[7].default_value = (rows[0][0], rows[1][1], rows[2][2], 1.0)
     tree.links.new(image_node.outputs['Color'], mix.inputs[6])
     tree.links.new(mix.outputs[2], bsdf.inputs['Base Color'])
+
+
+def add_mix(shader, color, weight):
+    """Blend ``color`` over what drives the base color, by ``weight``.
+
+    Call it after ``add_tint`` and every other use of the wrapper's base-color texture.
+    """
+    tree = shader.material.node_tree
+    bsdf = shader.node_principled_bsdf
+    base = bsdf.inputs['Base Color']
+    if not base.links:
+        return
+    mix = _node(tree.nodes, MIX_NODE, 'ShaderNodeMix', (bsdf.location.x - 200, bsdf.location.y + 350))
+    mix.data_type = 'RGBA'
+    mix.inputs[0].default_value = weight
+    mix.inputs[7].default_value = (*color, 1.0)
+    tree.links.new(base.links[0].from_socket, mix.inputs[6])
+    tree.links.new(mix.outputs[2], base)
 
 
 def placement_steps(placement):

@@ -115,20 +115,21 @@ texture discovery, and researcher-facing format documentation.
   Raytrace, V-Ray, and Corona material families where their native chunks are
   understood, including 3ds Max 3-era Standard materials that use legacy
   parameter blocks and Texmaps slots.
-- In Standard materials, RGB Tint and Normal Bump texmaps followed to their
-  Bitmap: the tint
-  multiplies the base-color image and Normal Bump drives the normal map at
-  its saved strength times the bump amount. A Checker texmap becomes a
-  Checker Texture with its two colors and UV tiling.
-- A plain Bitmap in a Standard material's bump slot is a height map: it
-  drives a Bump node scaled by the slot's bump amount.
+- In Standard and V-Ray materials, RGB Tint, Normal Bump, Mix and Color
+  Correction texmaps followed to their Bitmap or VRayBitmap: the tint
+  multiplies the base-color image, a color in a Mix is blended over it, and
+  Normal Bump drives the normal map at its saved strength times the bump
+  amount. A Checker texmap becomes a Checker Texture with its two colors and
+  UV tiling.
+- A plain image in the bump slot of a Standard or V-Ray material is a height
+  map: it drives a Bump node scaled by the slot's bump amount.
 - Specular level, glossiness, metalness, self-illumination, and opacity maps of
   Standard materials in the slot order of each shader, mixed with the value by
   the slot's amount, through the alpha or the brightness of the image as the
   Bitmap is set. Roughness, metalness, emission weight, and cutout maps of
   Physical materials follow the Bitmap too. Maps switched off in either material
   are skipped.
-- Bitmap placement in Standard materials: UV offset, tiling, W rotation, tile
+- Bitmap placement in Standard and V-Ray materials: UV offset, tiling, W rotation, tile
   and mirror flags, and the map channel the Bitmap reads, as a UV Map and
   Mapping node in front of each image.
 - Scripted materials imported through their delegate material, including
@@ -181,7 +182,7 @@ Support is necessarily class- and version-specific. The main gaps:
 - Booleans are not evaluated: every operand is imported whole.
 - Renderer-specific materials are approximated with a Principled BSDF. Shell
   Material, Blend, and Composite materials, and procedural textures other than
-  Checker, are not read.
+  Checker, are not read. The import report names them.
 - Particles, renderer proxies, space warps, patches, and NURBS surfaces are not
   reconstructed.
 - Scene units are not read; use **Scale** when a scene is not in the units you
